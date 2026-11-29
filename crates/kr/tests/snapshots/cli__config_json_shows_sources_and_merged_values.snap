@@ -8,6 +8,20 @@ expression: "serde_json::from_str::<serde_json::Value>(&sb.clean(json.to_string(
       "compilation_cache": {
         "limit": null
       },
+      "hold": {
+        "build": {
+          "max_hold": null,
+          "stall_after": null
+        },
+        "light": {
+          "max_hold": null,
+          "stall_after": null
+        },
+        "sim": {
+          "max_hold": null,
+          "stall_after": null
+        }
+      },
       "legacy": {
         "machine_lock": null,
         "poll": null,

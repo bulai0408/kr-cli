@@ -206,6 +206,12 @@ Do not change an existing legacy bridge until the owner confirms all callers mig
 | `remotes.<name>.dir` | Project clone directory on host; unset means ~/kr-remote. | `"~/kr-remote"` |
 | `remotes.<name>.kr` | Remote kr executable; unset means kr from SSH PATH. | `"kr"` |
 | `compilation_cache` | Size of each project's shared compilation cache; defaults below. `kr doctor` shows each cache's size and last use. | `[compilation_cache]` |
+| `hold` | When kr takes a slot back from a stuck or overlong holder, per resource (ADR 0030); defaults below. `kr lock --stall-after/--max-hold` override for one call. | `[hold.light]` |
+| `hold.build` | Limits on `build` holds: stall_after 10m, max_hold off. | `[hold.build]` |
+| `hold.sim` | Limits on `sim` holds: both off; simulator work runs outside kr's process tree. `kr pool lease` uses only max_hold. | `[hold.sim]` |
+| `hold.light` | Limits on `light` holds: stall_after 10m, max_hold off. | `[hold.light]` |
+| `hold.<resource>.stall_after` | End the command and give the slot back when its whole process tree used no CPU this long; a duration or "off". | `"10m"` |
+| `hold.<resource>.max_hold` | End the command and give the slot back after holding it this long; a duration or "off". | `"1h"` |
 | `compilation_cache.limit` | Per-project limit Xcode prunes the cache to: bytes, or a number ending in K, M, G or T (powers of 1024); "0" means no limit. Default min(20G, 5% of the disk). The cache can briefly exceed it by one generation. | `"30G"` |
 
 ## Complete machine example
@@ -237,4 +243,9 @@ dir = "~/kr-remote"
 kr = "kr"
 [compilation_cache]
 limit = "30G"
+[hold.light] # Take the slot back from a stuck or overlong module test.
+stall_after = "10m"
+max_hold = "1h"
+[hold.sim]
+max_hold = "2h"
 ```

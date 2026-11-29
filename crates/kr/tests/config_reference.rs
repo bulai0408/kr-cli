@@ -65,6 +65,8 @@ fn the_embedded_config_reference_documents_every_configuration_field() {
                 "Legacy" => "legacy.",
                 "LoadCheck" => "load.",
                 "CompilationCache" => "compilation_cache.",
+                "Hold" => "hold.",
+                "HoldLimits" => "hold.<resource>.",
                 "MachineOverride" => "machines.<host>.",
                 "Resources" => "resources.",
                 "Platform" | "Destination" => continue,

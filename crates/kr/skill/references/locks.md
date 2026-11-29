@@ -44,6 +44,19 @@ place for 10 minutes: run the same --task from the same worktree again and it go
 back to that place. Its place never holds others back while it is away. When `kr queue`
 estimates a wait longer than your tool's timeout, start kr lock in the background and
 poll it instead of letting the timeout kill it.
+kr takes a slot back from a stuck or overlong holder (ADR 0030). Stuck: the
+command's whole process tree used no CPU for `--stall-after` (default 10m for build
+and light, off for sim). Overlong: held for `--max-hold` (default off). Machine
+defaults live under `[hold.<resource>]`; each flag takes a duration or `off`. kr
+ends the tree (SIGTERM, SIGKILL 5s later), gives the slot back and exits 124 with
+the task, how long it was still or held, and how to raise the limit (`--json`:
+`{"reclaimed": {...}}` on stderr). If kr itself was killed and its command is
+stuck, the next waiter ends it the same way. kr only ends commands kr started.
+A long build or test that computes is never taken for stuck; pass `--stall-after
+off` only for a command that legitimately waits without CPU for that long (e.g. on
+the network). `kr pool lease --max-hold` has no stall limit: the simulator works
+outside kr's tree. `kr queue` marks holders without CPU progress as
+`suspected_stall`; `kr report` counts reclaimed slots.
 Nested locks re-enter only after checking that an ancestor owns the slot.
 Keep [legacy] until the migration checklist is confirmed: install the new kr on
 each machine, switch scripts, switch AGENTS.md, then remove [legacy].

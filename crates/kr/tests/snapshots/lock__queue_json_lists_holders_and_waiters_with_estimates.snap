@@ -12,11 +12,15 @@ expression: json
         {
           "child_pid": "<child_pid>",
           "held_seconds": "<held_seconds>",
+          "max_hold_seconds": null,
+          "no_progress_seconds": "<no_progress_seconds>",
           "orphan": false,
           "pid": "<pid>",
           "project": null,
           "slot": 1,
+          "stall_after_seconds": 600,
           "started": "<started>",
+          "suspected_stall": false,
           "task": "sh -c echo start holder >> \"$LOG\"; sleep 3; echo end holder >> \"$LOG\""
         }
       ],

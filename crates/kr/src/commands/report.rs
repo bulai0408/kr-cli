@@ -69,6 +69,7 @@ struct Report {
     time: Time,
     light_candidates: LightCandidates,
     same_commit_repeats: SameCommitRepeats,
+    reclaimed_slots: ReclaimedSlots,
     runs: Vec<Run>,
     rework: Rework,
     flaky: Vec<Flaky>,
@@ -129,6 +130,36 @@ struct LightCandidate {
     /// How long other runs waited for the same resource while the task held a slot.
     others_waited_ms: u64,
     suggestion: String,
+}
+
+/// Slots kr took back from stuck or overlong holders in the range (ADR 0030), whether
+/// or not the holder's run belongs to the batch: a stuck holder holds everyone up.
+#[derive(Debug, Serialize)]
+struct ReclaimedSlots {
+    count: usize,
+    /// Taken back because the holder's process tree used no CPU for `stall_after`.
+    stall: usize,
+    /// Taken back because the holder held the slot for `max_hold`.
+    max_hold: usize,
+    /// Of all of them, how many a waiter took back because the holder's kr was gone.
+    by_waiter: usize,
+    /// How long the holders had held their slots, in all.
+    held_ms: u64,
+    slots: Vec<ReclaimedSlot>,
+}
+
+#[derive(Debug, Serialize)]
+struct ReclaimedSlot {
+    ts: Timestamp,
+    project: Option<String>,
+    resource: String,
+    task: String,
+    /// "stall" or "max_hold".
+    reason: String,
+    held_ms: u64,
+    no_progress_ms: u64,
+    /// "holder" or "waiter".
+    by: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -600,11 +631,41 @@ fn report(filter: &Filter, events: &[Event], calls: &[Event]) -> Report {
         time,
         light_candidates: light_candidates(&runs, &summaries),
         same_commit_repeats: same_commit_repeats(&runs, &summaries),
+        reclaimed_slots: reclaimed_slots(filter, events),
         rework: rework(&runs),
         flaky: flaky(&runs),
         accuracy: accuracy(&runs, events),
         usage,
         runs: summaries,
+    }
+}
+
+fn reclaimed_slots(filter: &Filter, events: &[Event]) -> ReclaimedSlots {
+    let text = |e: &Event, key: &str| e.fields[key].as_str().unwrap_or_default().to_owned();
+    let ms = |e: &Event, key: &str| e.fields[key].as_u64().unwrap_or(0) * 1000;
+    let slots: Vec<ReclaimedSlot> = events
+        .iter()
+        .filter(|e| e.kind == EventKind::SlotReclaimed)
+        .filter(|e| e.ts >= filter.since && e.ts < filter.until)
+        .filter(|e| filter.project(e.project.as_deref()))
+        .map(|e| ReclaimedSlot {
+            ts: e.ts,
+            project: e.project.clone(),
+            resource: text(e, "resource"),
+            task: text(e, "task"),
+            reason: text(e, "reason"),
+            held_ms: ms(e, "held_seconds"),
+            no_progress_ms: ms(e, "no_progress_seconds"),
+            by: text(e, "by"),
+        })
+        .collect();
+    ReclaimedSlots {
+        count: slots.len(),
+        stall: slots.iter().filter(|r| r.reason == "stall").count(),
+        max_hold: slots.iter().filter(|r| r.reason == "max_hold").count(),
+        by_waiter: slots.iter().filter(|r| r.by == "waiter").count(),
+        held_ms: slots.iter().map(|r| r.held_ms).sum(),
+        slots,
     }
 }
 
@@ -1364,6 +1425,35 @@ fn human(r: &Report) -> String {
     }
     if c.tasks.len() > 10 {
         line(format!("  and {} more tasks", c.tasks.len() - 10));
+    }
+
+    let k = &r.reclaimed_slots;
+    line(String::new());
+    if k.count == 0 {
+        line("Reclaimed slots: none (no holder went over its stall or hold limit)".to_owned());
+    } else {
+        line(format!(
+            "Reclaimed slots: {} taken back from stuck or overlong holders ({} stalled, {} over max hold, {} by a waiter after the holder's kr was gone) · {} held before",
+            k.count,
+            k.stall,
+            k.max_hold,
+            k.by_waiter,
+            dur(k.held_ms)
+        ));
+    }
+    for x in k.slots.iter().take(10) {
+        line(format!(
+            "  {} {} {}: {} · held {} · no CPU progress for {}",
+            x.ts.strftime("%m-%d %H:%M"),
+            x.resource,
+            x.task,
+            x.reason,
+            dur(x.held_ms),
+            dur(x.no_progress_ms)
+        ));
+    }
+    if k.slots.len() > 10 {
+        line(format!("  and {} more", k.slots.len() - 10));
     }
 
     line(String::new());

@@ -6,11 +6,13 @@ use anyhow::Result;
 use clap::Args;
 use jiff::Timestamp;
 use kr_events::{Event, EventKind, EventLog};
+use kr_resource::hold::{Probe, SystemProbe, no_progress_for};
 use kr_resource::{Resource, Status, estimate_waits};
 use serde_json::{Value, json};
 
 use super::{human_duration, resource_parser};
 use crate::Ctx;
+use crate::hold::SUSPECT_AFTER;
 
 #[derive(Debug, Args)]
 pub struct QueueArgs {
@@ -181,6 +183,17 @@ fn view(status: &Status, avg: Option<Duration>, now: Timestamp) -> Value {
                 v["child_pid"] = json!(holder.child_pid);
                 v["started"] = json!(holder.started);
                 v["held_seconds"] = json!(since(now, holder.started).as_secs());
+                let limits = holder.limits.unwrap_or_default();
+                v["stall_after_seconds"] = json!(limits.stall_after_secs);
+                v["max_hold_seconds"] = json!(limits.max_hold_secs);
+                // Judged against a fresh sample: an orphan's record is only updated
+                // while someone waits, and a live holder writes at most every 5 s.
+                let still = holder.progress.as_ref().map(|p| {
+                    let sample = holder.child_pid.and_then(|pgid| SystemProbe.sample(pgid));
+                    no_progress_for(p, sample.as_ref(), now)
+                });
+                v["no_progress_seconds"] = json!(still.map(|d| d.as_secs()));
+                v["suspected_stall"] = json!(still.is_some_and(|d| suspected(d, &limits)));
             }
             v
         })
@@ -209,6 +222,14 @@ fn view(status: &Status, avg: Option<Duration>, now: Timestamp) -> Value {
     })
 }
 
+/// Still for [`SUSPECT_AFTER`], or for half the stall limit when that is shorter.
+fn suspected(still: Duration, limits: &kr_resource::hold::Limits) -> bool {
+    let half = limits
+        .stall_after_secs
+        .map_or(SUSPECT_AFTER, |s| Duration::from_secs(s) / 2);
+    still >= SUSPECT_AFTER.min(half)
+}
+
 fn print_human(v: &Value) {
     let holders = v["holders"].as_array().map_or(&[][..], Vec::as_slice);
     let waiters = v["waiters"].as_array().map_or(&[][..], Vec::as_slice);
@@ -233,8 +254,21 @@ fn print_human(v: &Value) {
         } else {
             ""
         };
+        let stall = if h["suspected_stall"] == true {
+            let limit = if h["stall_after_seconds"].is_null() {
+                "no stall limit".to_owned()
+            } else {
+                format!("taken back at {}", secs(&h["stall_after_seconds"]))
+            };
+            format!(
+                " · SUSPECTED STALL: no CPU progress for {} ({limit})",
+                secs(&h["no_progress_seconds"])
+            )
+        } else {
+            String::new()
+        };
         println!(
-            "  slot {}  {who} · {}{orphan}",
+            "  slot {}  {who} · {}{stall}{orphan}",
             h["slot"],
             secs(&h["held_seconds"])
         );

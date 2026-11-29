@@ -53,6 +53,12 @@ pub enum EventKind {
     /// adds `compilation_cache` (ADR 0028): enabled, and dir and xcconfig when on, or
     /// the reason it was ignored.
     SlotReleased,
+    /// kr took a slot back from a holder that went over a limit and ended its command
+    /// (ADR 0030). Fields: resource, slot, task, reason (`stall` or `max_hold`),
+    /// `limit_seconds`, `held_seconds`, `no_progress_seconds`, processes (how many were
+    /// ended), by (`holder`: the kr holding the slot; `waiter`: a waiter, because the
+    /// holder's kr was gone), pid and `child_pid` of the holder.
+    SlotReclaimed,
     /// A nested `kr lock` claimed a held slot it could not prove it owns.
     ReentryDenied,
     /// Heavy work is waiting because the machine is too busy. Fields include resource,
