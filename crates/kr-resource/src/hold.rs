@@ -163,15 +163,39 @@ impl Probe for SystemProbe {
     }
 }
 
-/// Sends `signal` to process group `pgid` and to each of `pids`. Only for the tree of a
-/// command kr started: the group is the one kr created for it, and `pids` come from a
-/// sample of that group.
-pub fn signal_tree(pgid: u32, pids: &[u32], signal: libc::c_int) {
+/// When process `pid` started, as the system reports it: microseconds since the epoch
+/// on macOS, clock ticks since boot on Linux. Only compared for equality, to tell a
+/// process from a later one that got the same ID. `None` if there is no such process.
+pub fn start_time(pid: u32) -> Option<u64> {
+    sys::started(pid)
+}
+
+/// The processes of a tree with their start times, taken when kr sends SIGTERM, so
+/// that SIGKILL later reaches only those that are still the same processes.
+pub fn snapshot(pids: &[u32]) -> Vec<(u32, u64)> {
+    pids.iter()
+        .filter_map(|p| Some((*p, start_time(*p)?)))
+        .collect()
+}
+
+/// The processes of `snapshot` that still run: same ID, same start time.
+pub fn still_running(snapshot: &[(u32, u64)]) -> Vec<u32> {
+    snapshot
+        .iter()
+        .filter(|(pid, started)| start_time(*pid) == Some(*started))
+        .map(|(pid, _)| *pid)
+        .collect()
+}
+
+/// Sends `signal` to process group `group`, if given, and to each of `pids`. Only for
+/// the tree of a command kr started: the caller makes sure the group is still the one
+/// kr created and the processes are still the ones it sampled.
+pub fn signal_tree(group: Option<u32>, pids: &[u32], signal: libc::c_int) {
     let send = |target: libc::pid_t| {
         // SAFETY: plain kill(2).
         unsafe { libc::kill(target, signal) };
     };
-    if let Ok(group) = libc::pid_t::try_from(pgid)
+    if let Some(group) = group.and_then(|g| libc::pid_t::try_from(g).ok())
         && group > 1
     {
         send(-group);
@@ -185,21 +209,35 @@ pub fn signal_tree(pgid: u32, pids: &[u32], signal: libc::c_int) {
     }
 }
 
+/// SIGKILL for what is left of a tree kr sent SIGTERM to: the tree sampled again now,
+/// plus the processes of `snapshot` that still run (they may have left the tree). The
+/// group itself is signalled only while it has processes, since an empty group's ID
+/// can be given to another group.
+pub fn kill_rest(probe: &dyn Probe, pgid: u32, snapshot: &[(u32, u64)]) {
+    let mut pids = still_running(snapshot);
+    let group = probe.sample(pgid).map(|s| {
+        pids.extend(s.pids);
+        pgid
+    });
+    pids.sort_unstable();
+    pids.dedup();
+    signal_tree(group, &pids, libc::SIGKILL);
+}
+
 /// Ends the tree of a command whose kr is gone: SIGTERM, then SIGKILL to whatever is
-/// left after `grace`. Returns once the group has no processes or after the SIGKILL.
+/// left after `grace`. The caller has checked that group `pgid` is still the one kr
+/// recorded. Returns once the group has no processes or after the SIGKILL.
 pub fn end_tree(probe: &dyn Probe, pgid: u32, pids: &[u32], grace: Duration) {
-    signal_tree(pgid, pids, libc::SIGTERM);
+    let snapshot = snapshot(pids);
+    signal_tree(Some(pgid), pids, libc::SIGTERM);
     let deadline = std::time::Instant::now() + grace;
     while std::time::Instant::now() < deadline {
-        if probe.sample(pgid).is_none() {
+        if probe.sample(pgid).is_none() && still_running(&snapshot).is_empty() {
             return;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let left = probe.sample(pgid).map(|s| s.pids).unwrap_or_default();
-    let mut all = pids.to_vec();
-    all.extend(left);
-    signal_tree(pgid, &all, libc::SIGKILL);
+    kill_rest(probe, pgid, &snapshot);
 }
 
 #[cfg(target_os = "macos")]
@@ -233,6 +271,22 @@ mod sys {
 
     pub fn children(pid: u32) -> Vec<u32> {
         list(PROC_PPID_ONLY, pid)
+    }
+
+    pub fn started(pid: u32) -> Option<u64> {
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        // SAFETY: the buffer is a properly sized, writable proc_bsdinfo.
+        let n = unsafe {
+            libc::proc_pidinfo(
+                libc::c_int::try_from(pid).ok()?,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&mut info as *mut libc::proc_bsdinfo).cast(),
+                size,
+            )
+        };
+        (n == size).then(|| info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
     }
 
     pub fn cpu(pid: u32) -> Option<u64> {
@@ -292,6 +346,11 @@ mod sys {
 
     pub fn cpu(pid: u32) -> Option<u64> {
         Some(field(pid, 11)? + field(pid, 12)?)
+    }
+
+    /// proc(5) field 22, starttime.
+    pub fn started(pid: u32) -> Option<u64> {
+        field(pid, 19)
     }
 }
 

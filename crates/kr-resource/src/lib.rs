@@ -95,6 +95,11 @@ pub struct Holder {
     /// The command kr runs while holding the slot. It leads its own process group,
     /// so this is also the group ID.
     pub child_pid: Option<u32>,
+    /// When the command's leader started ([`hold::start_time`]), so that a record left
+    /// behind is never taken for a later group that got the same ID. Missing in
+    /// records of older kr versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_started: Option<u64>,
     /// When the slot was taken, or for a waiter, when it joined the queue.
     pub started: Timestamp,
     /// Where the request came from. With `task`, it names a waiter's reservation.
@@ -374,12 +379,19 @@ impl Pool {
             let Some(mut holder) = read_holder(&path) else {
                 continue;
             };
-            let (Some(pgid), Some(limits)) = (holder.child_pid, holder.limits) else {
+            let pgid = match recorded_command(&holder) {
+                Recorded::Same(pgid) => pgid,
+                Recorded::Reused => {
+                    // Left by a kr that was killed; clear it, so the slot is free.
+                    file.set_len(0)?;
+                    continue;
+                }
+                // Only a group kr can prove it started is ever ended.
+                Recorded::Gone | Recorded::Unproven(_) => continue,
+            };
+            let Some(limits) = holder.limits.filter(|l| !l.is_off()) else {
                 continue;
             };
-            if limits.is_off() {
-                continue;
-            }
             let Some(sample) = probe.sample(pgid) else {
                 continue; // the command is gone, so the slot is free
             };
@@ -462,9 +474,40 @@ fn read_holder(path: &Path) -> Option<Holder> {
 
 /// True if the slot record names a command group that still has live processes.
 fn orphan_alive(path: &Path) -> bool {
-    read_holder(path)
-        .and_then(|h| h.child_pid)
-        .is_some_and(group_alive)
+    read_holder(path).is_some_and(|h| {
+        matches!(
+            recorded_command(&h),
+            Recorded::Same(_) | Recorded::Unproven(_)
+        )
+    })
+}
+
+/// What has become of the command group a slot record names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Recorded {
+    /// No command, or its group has no processes left.
+    Gone,
+    /// Its leader still runs: same process ID, same start time.
+    Same(u32),
+    /// The group's ID now belongs to a process that started at another time. A group
+    /// ID is not reused while the group lives, so kr's group is gone.
+    Reused,
+    /// The group has processes, but kr cannot prove it is the recorded one: the record
+    /// has no start time (older kr), or the leader has exited.
+    Unproven(u32),
+}
+
+fn recorded_command(h: &Holder) -> Recorded {
+    let Some(pgid) = h.child_pid else {
+        return Recorded::Gone;
+    };
+    let leader = hold::start_time(pgid);
+    match (h.child_started, leader) {
+        (Some(recorded), Some(now)) if recorded == now => Recorded::Same(pgid),
+        (Some(_), Some(_)) => Recorded::Reused,
+        _ if group_alive(pgid) => Recorded::Unproven(pgid),
+        _ => Recorded::Gone,
+    }
 }
 
 fn group_alive(pgid: u32) -> bool {
@@ -540,6 +583,7 @@ impl Slot {
     /// Records the PID of the command running under this slot, for `kr queue`.
     pub fn set_child_pid(&mut self, pid: u32) -> Result<()> {
         self.holder.child_pid = Some(pid);
+        self.holder.child_started = hold::start_time(pid);
         self.write_holder()
     }
 

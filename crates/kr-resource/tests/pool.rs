@@ -10,6 +10,7 @@ fn holder(task: &str) -> Holder {
         task: task.into(),
         pid: std::process::id(),
         child_pid: None,
+        child_started: None,
         started: Timestamp::now(),
         worktree: None,
         limits: None,

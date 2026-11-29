@@ -649,6 +649,7 @@ fn holder() -> kr_resource::Holder {
         task: "test".into(),
         pid: std::process::id(),
         child_pid: None,
+        child_started: None,
         started: jiff::Timestamp::now(),
         worktree: None,
         limits: None,

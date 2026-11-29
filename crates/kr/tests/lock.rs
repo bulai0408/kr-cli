@@ -1328,3 +1328,57 @@ fn a_bad_hold_limit_names_the_flag_or_the_config_key() {
         "{stderr}"
     );
 }
+
+#[test]
+fn a_waiter_leaves_alone_a_group_that_got_the_id_of_a_dead_orphan() {
+    // #90 review: kr is SIGKILLed, its command exits, and the OS gives the group's ID
+    // to an unrelated group. Stood in for by pointing the record at such a group.
+    use std::os::unix::process::CommandExt;
+    let m = Machine::new();
+    let holder = lock_with(
+        &m,
+        "light",
+        "stale",
+        &["--stall-after", "1s", "--max-hold", "1s"],
+        "echo started >> \"$LOG\"; sleep 60",
+    );
+    m.wait_for_line("started");
+    std::thread::sleep(Duration::from_millis(300));
+    let pgid = m.queue_json()["resources"][2]["holders"][0]["child_pid"]
+        .as_i64()
+        .unwrap();
+    kill9(holder);
+    kill_group(pgid);
+    let mut unrelated = Command::new("sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    let slot = m.dir.path().join("state/resources/light/slot-1.lock");
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&slot).unwrap()).unwrap();
+    assert!(record["child_started"].is_u64(), "{record}");
+    record["child_pid"] = unrelated.id().into();
+    std::fs::write(&slot, serde_json::to_vec(&record).unwrap()).unwrap();
+
+    let start = Instant::now();
+    let (code, stderr) = finish_with_stderr(
+        lock_with(&m, "light", "next", &[], "echo next >> \"$LOG\""),
+        Duration::from_secs(10),
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        unrelated.try_wait().unwrap().is_none(),
+        "kr ended a group it never started"
+    );
+    assert!(reclaimed(&m).is_empty(), "{:?}", reclaimed(&m));
+    unrelated.kill().unwrap();
+    unrelated.wait().unwrap();
+}

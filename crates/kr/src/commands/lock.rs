@@ -187,6 +187,15 @@ pub(crate) struct Reclaim {
     pub processes: usize,
 }
 
+/// A limit was reached: what was over, the tree then (each process with its start
+/// time) and how many processes it had, and when SIGTERM went.
+struct Ending {
+    over: Over,
+    snapshot: Vec<(u32, u64)>,
+    processes: usize,
+    since: Instant,
+}
+
 /// How often kr samples the command's process tree.
 const SAMPLE_EVERY: Duration = Duration::from_secs(1);
 /// How often the progress of a busy tree is written to the slot file.
@@ -245,8 +254,7 @@ pub(crate) fn run_command(
     let mut sampled = Instant::now();
     let mut recorded: Option<Instant> = None;
     let mut dirty = false;
-    // Set once a limit is reached: what was over, the tree then, and when SIGTERM went.
-    let mut ending: Option<(Over, Vec<u32>, Instant)> = None;
+    let mut ending: Option<Ending> = None;
     let mut killed = false;
     loop {
         if let Some(status) = child.try_wait()? {
@@ -254,25 +262,23 @@ pub(crate) fn run_command(
             let code = status
                 .code()
                 .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
-            let Some((over, pids, _)) = ending else {
+            let Some(Ending {
+                over,
+                snapshot,
+                processes,
+                ..
+            }) = ending
+            else {
                 return Ok(Finished {
                     code,
                     reclaimed: None,
                 });
             };
             // The leader is gone; end what is left of its tree.
-            let left = probe.sample(child.id()).map(|s| s.pids).unwrap_or_default();
-            tree::signal_tree(
-                child.id(),
-                &[pids.as_slice(), &left].concat(),
-                libc::SIGKILL,
-            );
+            tree::kill_rest(&probe, child.id(), &snapshot);
             return Ok(Finished {
                 code: hold::EXIT_RECLAIMED,
-                reclaimed: Some(Reclaim {
-                    over,
-                    processes: pids.len(),
-                }),
+                reclaimed: Some(Reclaim { over, processes }),
             });
         }
         let signal = pending.swap(0, Ordering::SeqCst);
@@ -280,10 +286,15 @@ pub(crate) fn run_command(
             // SAFETY: plain kill(2) on the child's process group.
             unsafe { libc::kill(-pgid, signal as libc::c_int) };
         }
-        if let Some((_, pids, since)) = &ending {
+        if let Some(Ending {
+            snapshot, since, ..
+        }) = &ending
+        {
             if !killed && since.elapsed() >= hold::GRACE {
                 killed = true;
-                tree::signal_tree(child.id(), pids, libc::SIGKILL);
+                // Sampled again: a process from the SIGTERM sample may be gone and its
+                // ID given to another.
+                tree::kill_rest(&probe, child.id(), snapshot);
             }
         } else if progress.is_none() || sampled.elapsed() >= SAMPLE_EVERY {
             sampled = Instant::now();
@@ -294,8 +305,15 @@ pub(crate) fn run_command(
                 moving = progress.as_ref() != Some(&next);
                 dirty |= moving;
                 if let Some(over) = tree::check(&limits, started, &next, now) {
-                    tree::signal_tree(child.id(), &next.sample.pids, libc::SIGTERM);
-                    ending = Some((over, next.sample.pids.clone(), Instant::now()));
+                    let snapshot = tree::snapshot(&next.sample.pids);
+                    // The leader is kr's own unreaped child, so the group is still ours.
+                    tree::signal_tree(Some(child.id()), &next.sample.pids, libc::SIGTERM);
+                    ending = Some(Ending {
+                        over,
+                        snapshot,
+                        processes: next.sample.pids.len(),
+                        since: Instant::now(),
+                    });
                 }
                 progress = Some(next);
             }

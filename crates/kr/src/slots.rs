@@ -94,6 +94,7 @@ fn take_in(
         task: task.to_owned(),
         pid: std::process::id(),
         child_pid: None,
+        child_started: None,
         started: Timestamp::now(),
         worktree: Some(
             loaded
