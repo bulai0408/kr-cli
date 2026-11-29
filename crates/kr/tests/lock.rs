@@ -518,6 +518,7 @@ fn queue_json_lists_holders_and_waiters_with_estimates() {
                 "held_seconds",
                 "waited_seconds",
                 "eta_seconds",
+                "no_progress_seconds",
             ] {
                 if item.get(field).is_some_and(|v| !v.is_null()) {
                     item[field] = serde_json::json!(format!("<{field}>"));
@@ -1065,4 +1066,265 @@ fn a_lock_without_the_flag_records_no_compilation_cache() {
     );
     assert_eq!(m.lines(), ["var=unset"]);
     assert!(released_cache_field(&m).is_null());
+}
+
+// Hold limits (ADR 0030, #89): kr takes a slot back from a stuck or overlong holder.
+
+/// `kr lock <res> --task <task> <flags> -- sh -c <script>` at capacity 1, stderr kept.
+fn lock_with(m: &Machine, res: &str, task: &str, flags: &[&str], script: &str) -> Child {
+    m.kr()
+        .args(["lock", res, "--task", task])
+        .args(flags)
+        .args(["--", "sh", "-c", script])
+        .env(format!("KR_RESOURCES__{}", res.to_uppercase()), "1")
+        .env("LOG", m.log())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+fn finish_with_stderr(child: Child, limit: Duration) -> (i32, String) {
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    let out = rx
+        .recv_timeout(limit)
+        .unwrap_or_else(|_| {
+            let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+            panic!("kr did not finish within {limit:?}")
+        })
+        .unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn group_alive(pgid: i64) -> bool {
+    Command::new("kill")
+        .args(["-0", &format!("-{pgid}")])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+fn reclaimed(m: &Machine) -> Vec<serde_json::Value> {
+    m.events()
+        .into_iter()
+        .filter(|e| e["type"] == "slot_reclaimed")
+        .map(|e| e["fields"].clone())
+        .collect()
+}
+
+#[test]
+fn a_holder_whose_processes_use_no_cpu_is_ended_after_the_configured_stall_limit() {
+    let m = Machine::new();
+    // The stall limit comes from the machine config, here as a KR_ variable.
+    let holder = m
+        .kr()
+        .args(["lock", "light", "--task", "stuck-test", "--"])
+        .args(["sh", "-c", "echo started >> \"$LOG\"; sleep 60"])
+        .env("KR_RESOURCES__LIGHT", "1")
+        .env("KR_HOLD__LIGHT__STALL_AFTER", "2s")
+        .env("LOG", m.log())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    m.wait_for_line("started");
+    let pgid = m.queue_json()["resources"][2]["holders"][0]["child_pid"]
+        .as_i64()
+        .unwrap();
+    let waiter = m.lock("light", 1, "echo next >> \"$LOG\"");
+
+    let start = Instant::now();
+    let (code, stderr) = finish_with_stderr(holder, Duration::from_secs(20));
+    assert_eq!(code, 124, "{stderr}");
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(
+        stderr.contains("kr took the light slot 1 back from task `stuck-test`")
+            && stderr.contains("used no CPU for 2s (limit 2s)")
+            && stderr.contains("--stall-after <duration|off>")
+            && stderr.contains("[hold.light]"),
+        "{stderr}"
+    );
+    assert!(!group_alive(pgid), "the stuck command must be gone");
+    assert_eq!(finish(waiter, Duration::from_secs(5)), 0);
+    assert!(m.lines().contains(&"next".to_owned()));
+
+    let r = reclaimed(&m);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0]["reason"], "stall");
+    assert_eq!(r[0]["by"], "holder");
+    assert_eq!(r[0]["task"], "stuck-test");
+    assert_eq!(r[0]["limit_seconds"], 2);
+    assert_eq!(r[0]["processes"], 2, "sh and sleep: {r:?}");
+    let released = m
+        .events()
+        .into_iter()
+        .find(|e| e["type"] == "slot_released" && e["fields"]["task"] == "stuck-test")
+        .unwrap();
+    assert_eq!(released["fields"]["exit_code"], 124);
+    assert_eq!(released["fields"]["reclaimed"], "stall");
+
+    let out = m
+        .kr()
+        .args(["report", "--json", "--since", "1h"])
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let slots = &report["reclaimed_slots"];
+    assert_eq!(slots["count"], 1, "{slots}");
+    assert_eq!(slots["stall"], 1);
+    assert_eq!(slots["max_hold"], 0);
+    assert_eq!(slots["slots"][0]["task"], "stuck-test");
+}
+
+#[test]
+fn a_busy_holder_is_not_taken_for_stuck_but_max_hold_still_ends_it() {
+    let m = Machine::new();
+    let holder = lock_with(
+        &m,
+        "build",
+        "busy",
+        &["--stall-after", "1s", "--max-hold", "4s"],
+        "echo started >> \"$LOG\"; while :; do :; done",
+    );
+    let start = Instant::now();
+    let (code, stderr) = finish_with_stderr(holder, Duration::from_secs(20));
+    assert_eq!(code, 124, "{stderr}");
+    assert!(
+        start.elapsed() >= Duration::from_secs(4),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(
+        stderr.contains("it held the slot for 4s (limit 4s)") && stderr.contains("--max-hold"),
+        "{stderr}"
+    );
+    let r = reclaimed(&m);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0]["reason"], "max_hold");
+}
+
+#[test]
+fn a_holder_that_works_within_its_limits_keeps_its_exit_code() {
+    let m = Machine::new();
+    let holder = lock_with(
+        &m,
+        "build",
+        "quick",
+        &["--stall-after", "1s"],
+        "sleep 0.3; exit 3",
+    );
+    let (code, stderr) = finish_with_stderr(holder, Duration::from_secs(10));
+    assert_eq!(code, 3, "{stderr}");
+    assert!(reclaimed(&m).is_empty());
+}
+
+#[test]
+fn a_waiter_ends_a_stuck_orphan_whose_kr_is_gone_and_takes_the_slot() {
+    let m = Machine::new();
+    let holder = lock_with(
+        &m,
+        "build",
+        "orphaned",
+        &["--stall-after", "2s"],
+        "echo started >> \"$LOG\"; sleep 60",
+    );
+    m.wait_for_line("started");
+    let held = m.queue_json()["resources"][0]["holders"][0].clone();
+    let pgid = held["child_pid"].as_i64().unwrap();
+    kill9(holder);
+    assert!(group_alive(pgid));
+
+    let waiter = lock_with(&m, "build", "next", &[], "echo next >> \"$LOG\"");
+    let (code, stderr) = finish_with_stderr(waiter, Duration::from_secs(20));
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stderr.contains("back from task `orphaned`") && stderr.contains("orphaned command"),
+        "{stderr}"
+    );
+    assert!(!group_alive(pgid));
+    let r = reclaimed(&m);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(
+        (&r[0]["by"], &r[0]["reason"]),
+        (&"waiter".into(), &"stall".into())
+    );
+}
+
+#[test]
+fn queue_marks_a_holder_without_cpu_progress_as_a_suspected_stall() {
+    let m = Machine::new();
+    let holder = lock_with(
+        &m,
+        "build",
+        "quiet",
+        &["--stall-after", "8s"],
+        "echo started >> \"$LOG\"; sleep 60",
+    );
+    m.wait_for_line("started");
+    let fresh = m.queue_json()["resources"][0]["holders"][0].clone();
+    assert_eq!(fresh["suspected_stall"], false, "{fresh}");
+    assert_eq!(fresh["stall_after_seconds"], 8);
+    assert_eq!(fresh["max_hold_seconds"], serde_json::Value::Null);
+
+    // Past halfway to the limit; the stall clock starts at the first still sample.
+    std::thread::sleep(Duration::from_millis(5500));
+    let still = m.queue_json()["resources"][0]["holders"][0].clone();
+    assert_eq!(still["suspected_stall"], true, "{still}");
+    assert!(
+        still["no_progress_seconds"].as_u64().unwrap() >= 4,
+        "{still}"
+    );
+    let human = m
+        .kr()
+        .args(["queue", "build"])
+        .env("KR_RESOURCES__BUILD", "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        text.contains("SUSPECTED STALL: no CPU progress for"),
+        "{text}"
+    );
+    kill9(holder);
+    kill_group(still["child_pid"].as_i64().unwrap());
+}
+
+#[test]
+fn a_bad_hold_limit_names_the_flag_or_the_config_key() {
+    let m = Machine::new();
+    let (code, stderr) = finish_with_stderr(
+        lock_with(&m, "build", "t", &["--max-hold", "soon"], "true"),
+        Duration::from_secs(10),
+    );
+    assert_eq!(code, 2, "{stderr}");
+    assert!(
+        stderr.contains("--max-hold `soon` is not a duration"),
+        "{stderr}"
+    );
+
+    let out = m
+        .kr()
+        .args(["lock", "light", "--", "true"])
+        .env("KR_RESOURCES__LIGHT", "1")
+        .env("KR_HOLD__LIGHT__STALL_AFTER", "ten")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("hold.light.stall_after = \"ten\""),
+        "{stderr}"
+    );
 }

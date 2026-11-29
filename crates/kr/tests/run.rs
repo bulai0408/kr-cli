@@ -651,6 +651,8 @@ fn holder() -> kr_resource::Holder {
         child_pid: None,
         started: jiff::Timestamp::now(),
         worktree: None,
+        limits: None,
+        progress: None,
     }
 }
 

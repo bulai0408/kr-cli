@@ -10,11 +10,12 @@ Arguments:
   <COMMAND>...  
 
 Options:
-      --json         Print machine-readable JSON on stdout
-      --kind <KIND>  Device kind from [simulators.devices]. Default: `default`. Conflicts with --name/--udid
-      --name <NAME>  Lease only this pool device; wait for it when busy. Conflicts with --kind/--udid
-  -v, --verbose...   More log output on stderr (-v info, -vv debug, -vvv trace). `KR_LOG` overrides
-      --udid <UDID>  Lease only this pool UDID; wait for it when busy. Conflicts with --kind/--name
-      --task <TASK>  Task name shown in `kr queue` and `kr pool`. Default: the command line
-  -h, --help         Print help
-  -V, --version      Print version
+      --json                 Print machine-readable JSON on stdout
+      --kind <KIND>          Device kind from [simulators.devices]. Default: `default`. Conflicts with --name/--udid
+      --name <NAME>          Lease only this pool device; wait for it when busy. Conflicts with --kind/--udid
+  -v, --verbose...           More log output on stderr (-v info, -vv debug, -vvv trace). `KR_LOG` overrides
+      --udid <UDID>          Lease only this pool UDID; wait for it when busy. Conflicts with --kind/--name
+      --task <TASK>          Task name shown in `kr queue` and `kr pool`. Default: the command line
+      --max-hold <DURATION>  End the command and give the slot and device back after this long (e.g. 45m, 2h), or `off`. Default: `[hold.sim] max_hold`, else off. A lease has no stall limit: the simulator does the work outside kr's process tree (ADR 0030)
+  -h, --help                 Print help
+  -V, --version              Print version

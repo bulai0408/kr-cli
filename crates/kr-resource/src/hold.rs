@@ -1,0 +1,425 @@
+//! Watching the command that holds a slot (ADR 0030).
+//!
+//! A holder's command is its process group plus every descendant of the group's
+//! members. Each sample lists those processes and adds up their CPU time. The tree has
+//! made progress when the list or the total changed since the last sample: a process
+//! that started or ended counts as progress, so a test runner that keeps launching
+//! short-lived workers is never taken for stuck. When the tree has made no progress
+//! for `stall_after`, or the slot has been held for `max_hold`, kr ends the tree and
+//! the slot goes back.
+//!
+//! The decision is a pure function of samples ([`observe`], [`check`]), so tests replay
+//! recorded samples; [`SystemProbe`] reads the real processes.
+
+use std::time::Duration;
+
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+
+/// When kr takes a slot back from its holder. `None` turns a limit off.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limits {
+    /// No CPU progress in the whole process tree for this long.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall_after_secs: Option<u64>,
+    /// The slot held for this long, progress or not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_hold_secs: Option<u64>,
+}
+
+impl Limits {
+    pub fn is_off(&self) -> bool {
+        self.stall_after_secs.is_none() && self.max_hold_secs.is_none()
+    }
+}
+
+/// One reading of a process tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sample {
+    /// The tree's processes, sorted.
+    pub pids: Vec<u32>,
+    /// Their CPU time added up, in the system's own unit (nanoseconds on Intel, Mach
+    /// ticks on Apple silicon). Only compared, never shown.
+    pub cpu: u64,
+}
+
+/// The last time the tree was seen making progress, and what it looked like then.
+/// Stored in the slot file so that `kr queue` and waiters can tell how long a holder
+/// has been still, even after the kr that started it is gone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Progress {
+    #[serde(flatten)]
+    pub sample: Sample,
+    pub at: Timestamp,
+}
+
+/// Why a slot was taken back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    /// No CPU progress for `stall_after`.
+    Stall,
+    /// Held for `max_hold`.
+    MaxHold,
+}
+
+impl Reason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Reason::Stall => "stall",
+            Reason::MaxHold => "max_hold",
+        }
+    }
+}
+
+/// A limit the holder went over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Over {
+    pub reason: Reason,
+    pub limit: Duration,
+    pub held: Duration,
+    pub no_progress: Duration,
+}
+
+/// The progress after `sample`: unchanged if the tree looks the same as at the last
+/// progress, else a new progress at `now`.
+pub fn observe(last: Option<&Progress>, sample: Sample, now: Timestamp) -> Progress {
+    match last {
+        Some(p) if p.sample == sample => p.clone(),
+        _ => Progress { sample, at: now },
+    }
+}
+
+/// The limit a holder that took its slot at `started` is over, if any. The hold limit
+/// wins when both are reached.
+pub fn check(
+    limits: &Limits,
+    started: Timestamp,
+    progress: &Progress,
+    now: Timestamp,
+) -> Option<Over> {
+    let held = since(now, started);
+    let no_progress = since(now, progress.at);
+    let over = |reason, limit: u64| Over {
+        reason,
+        limit: Duration::from_secs(limit),
+        held,
+        no_progress,
+    };
+    if let Some(max) = limits.max_hold_secs
+        && held.as_secs() >= max
+    {
+        return Some(over(Reason::MaxHold, max));
+    }
+    if let Some(stall) = limits.stall_after_secs
+        && no_progress.as_secs() >= stall
+    {
+        return Some(over(Reason::Stall, stall));
+    }
+    None
+}
+
+/// How long the tree has made no progress, judged from a stored progress and a fresh
+/// sample. A different sample means it moved since the progress was written.
+pub fn no_progress_for(stored: &Progress, sample: Option<&Sample>, now: Timestamp) -> Duration {
+    match sample {
+        Some(s) if *s != stored.sample => Duration::ZERO,
+        _ => since(now, stored.at),
+    }
+}
+
+fn since(now: Timestamp, then: Timestamp) -> Duration {
+    Duration::try_from(now.duration_since(then)).unwrap_or_default()
+}
+
+/// Reads process trees.
+pub trait Probe {
+    /// The tree of process group `pgid`; `None` when the group has no processes left.
+    fn sample(&self, pgid: u32) -> Option<Sample>;
+}
+
+/// The processes of this machine.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemProbe;
+
+impl Probe for SystemProbe {
+    fn sample(&self, pgid: u32) -> Option<Sample> {
+        let mut pids = sys::group(pgid);
+        let mut i = 0;
+        while i < pids.len() {
+            for child in sys::children(pids[i]) {
+                if !pids.contains(&child) {
+                    pids.push(child);
+                }
+            }
+            i += 1;
+        }
+        if pids.is_empty() {
+            return None;
+        }
+        let cpu = pids.iter().filter_map(|p| sys::cpu(*p)).sum();
+        pids.sort_unstable();
+        Some(Sample { pids, cpu })
+    }
+}
+
+/// Sends `signal` to process group `pgid` and to each of `pids`. Only for the tree of a
+/// command kr started: the group is the one kr created for it, and `pids` come from a
+/// sample of that group.
+pub fn signal_tree(pgid: u32, pids: &[u32], signal: libc::c_int) {
+    let send = |target: libc::pid_t| {
+        // SAFETY: plain kill(2).
+        unsafe { libc::kill(target, signal) };
+    };
+    if let Ok(group) = libc::pid_t::try_from(pgid)
+        && group > 1
+    {
+        send(-group);
+    }
+    for pid in pids {
+        if let Ok(pid) = libc::pid_t::try_from(*pid)
+            && pid > 1
+        {
+            send(pid);
+        }
+    }
+}
+
+/// Ends the tree of a command whose kr is gone: SIGTERM, then SIGKILL to whatever is
+/// left after `grace`. Returns once the group has no processes or after the SIGKILL.
+pub fn end_tree(probe: &dyn Probe, pgid: u32, pids: &[u32], grace: Duration) {
+    signal_tree(pgid, pids, libc::SIGTERM);
+    let deadline = std::time::Instant::now() + grace;
+    while std::time::Instant::now() < deadline {
+        if probe.sample(pgid).is_none() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let left = probe.sample(pgid).map(|s| s.pids).unwrap_or_default();
+    let mut all = pids.to_vec();
+    all.extend(left);
+    signal_tree(pgid, &all, libc::SIGKILL);
+}
+
+#[cfg(target_os = "macos")]
+mod sys {
+    const PROC_PGRP_ONLY: u32 = 2;
+    const PROC_PPID_ONLY: u32 = 6;
+
+    fn list(kind: u32, arg: u32) -> Vec<u32> {
+        // SAFETY: a null buffer asks for the size needed.
+        let bytes = unsafe { libc::proc_listpids(kind, arg, std::ptr::null_mut(), 0) };
+        if bytes <= 0 {
+            return Vec::new();
+        }
+        let mut buf = vec![0 as libc::pid_t; bytes as usize / 4 + 32];
+        let size = libc::c_int::try_from(buf.len() * 4).unwrap_or(libc::c_int::MAX);
+        // SAFETY: the buffer is writable and `size` bytes long.
+        let bytes = unsafe { libc::proc_listpids(kind, arg, buf.as_mut_ptr().cast(), size) };
+        if bytes <= 0 {
+            return Vec::new();
+        }
+        buf.truncate(bytes as usize / 4);
+        buf.into_iter()
+            .filter(|p| *p > 0)
+            .filter_map(|p| u32::try_from(p).ok())
+            .collect()
+    }
+
+    pub fn group(pgid: u32) -> Vec<u32> {
+        list(PROC_PGRP_ONLY, pgid)
+    }
+
+    pub fn children(pid: u32) -> Vec<u32> {
+        list(PROC_PPID_ONLY, pid)
+    }
+
+    pub fn cpu(pid: u32) -> Option<u64> {
+        let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+        // SAFETY: the buffer is a properly sized, writable proc_taskinfo.
+        let n = unsafe {
+            libc::proc_pidinfo(
+                libc::c_int::try_from(pid).ok()?,
+                libc::PROC_PIDTASKINFO,
+                0,
+                (&mut info as *mut libc::proc_taskinfo).cast(),
+                size,
+            )
+        };
+        (n == size).then(|| info.pti_total_user + info.pti_total_system)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod sys {
+    //! /proc on Linux, enough for kr's own tests there.
+
+    fn stat(pid: u32) -> Option<Vec<String>> {
+        let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let rest = text.rsplit_once(')')?.1;
+        Some(rest.split_whitespace().map(str::to_owned).collect())
+    }
+
+    fn all() -> Vec<u32> {
+        std::fs::read_dir("/proc")
+            .map(|d| {
+                d.filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Field `n` of /proc/<pid>/stat, counting from the state as field 0.
+    fn field(pid: u32, n: usize) -> Option<u64> {
+        stat(pid)?.get(n)?.parse().ok()
+    }
+
+    pub fn group(pgid: u32) -> Vec<u32> {
+        all()
+            .into_iter()
+            .filter(|p| field(*p, 2) == Some(u64::from(pgid)))
+            .collect()
+    }
+
+    pub fn children(pid: u32) -> Vec<u32> {
+        all()
+            .into_iter()
+            .filter(|p| field(*p, 1) == Some(u64::from(pid)))
+            .collect()
+    }
+
+    pub fn cpu(pid: u32) -> Option<u64> {
+        Some(field(pid, 11)? + field(pid, 12)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(secs: i64) -> Timestamp {
+        Timestamp::from_second(1_800_000_000 + secs).unwrap()
+    }
+
+    fn sample(pids: &[u32], cpu: u64) -> Sample {
+        Sample {
+            pids: pids.to_vec(),
+            cpu,
+        }
+    }
+
+    /// Replays samples taken once a minute from `at(0)`, where the slot was taken.
+    fn replay(limits: Limits, samples: &[Sample]) -> Option<(i64, Over)> {
+        let mut progress: Option<Progress> = None;
+        for (minute, s) in samples.iter().enumerate() {
+            let now = at(minute as i64 * 60);
+            let p = observe(progress.as_ref(), s.clone(), now);
+            if let Some(over) = check(&limits, at(0), &p, now) {
+                return Some((minute as i64, over));
+            }
+            progress = Some(p);
+        }
+        None
+    }
+
+    const STALL_10M: Limits = Limits {
+        stall_after_secs: Some(600),
+        max_hold_secs: None,
+    };
+
+    #[test]
+    fn a_tree_that_uses_no_cpu_is_over_the_stall_limit_after_it() {
+        // `swift test` blocked on a lock: same processes, same CPU time.
+        let samples = vec![sample(&[100, 101], 5_000); 15];
+        let (minute, over) = replay(STALL_10M, &samples).unwrap();
+        assert_eq!(minute, 10);
+        assert_eq!(over.reason, Reason::Stall);
+        assert_eq!(over.no_progress, Duration::from_secs(600));
+        assert_eq!(over.limit, Duration::from_secs(600));
+    }
+
+    #[test]
+    fn a_tree_that_keeps_computing_is_never_over() {
+        let samples: Vec<Sample> = (0..60).map(|m| sample(&[100], 1_000 * m)).collect();
+        assert_eq!(replay(STALL_10M, &samples), None);
+    }
+
+    #[test]
+    fn new_or_ended_processes_count_as_progress() {
+        // A runner whose workers come and go while the runner itself waits.
+        let samples: Vec<Sample> = (0..30)
+            .map(|m| sample(&[100, 200 + m as u32 % 2], 7))
+            .collect();
+        assert_eq!(replay(STALL_10M, &samples), None);
+    }
+
+    #[test]
+    fn the_stall_clock_starts_at_the_last_progress() {
+        let mut samples: Vec<Sample> = (0..5).map(|m| sample(&[100], m)).collect();
+        samples.extend(vec![sample(&[100], 4); 20]);
+        let (minute, over) = replay(STALL_10M, &samples).unwrap();
+        assert_eq!(minute, 14, "last progress at minute 4");
+        assert_eq!(over.held, Duration::from_secs(14 * 60));
+    }
+
+    #[test]
+    fn max_hold_ends_even_a_busy_tree() {
+        let limits = Limits {
+            stall_after_secs: Some(600),
+            max_hold_secs: Some(30 * 60),
+        };
+        let samples: Vec<Sample> = (0..60).map(|m| sample(&[100], m)).collect();
+        let (minute, over) = replay(limits, &samples).unwrap();
+        assert_eq!(minute, 30);
+        assert_eq!(over.reason, Reason::MaxHold);
+    }
+
+    #[test]
+    fn limits_that_are_off_never_end_anything() {
+        let samples = vec![sample(&[100], 0); 600];
+        assert_eq!(replay(Limits::default(), &samples), None);
+    }
+
+    #[test]
+    fn a_stored_progress_is_judged_against_a_fresh_sample() {
+        let stored = Progress {
+            sample: sample(&[100], 9),
+            at: at(0),
+        };
+        let still = sample(&[100], 9);
+        let moved = sample(&[100], 10);
+        assert_eq!(
+            no_progress_for(&stored, Some(&still), at(300)),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            no_progress_for(&stored, Some(&moved), at(300)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            no_progress_for(&stored, None, at(300)),
+            Duration::from_secs(300)
+        );
+    }
+
+    #[test]
+    fn the_system_probe_sees_a_sleeping_child_still_and_its_group_gone_after_it_exits() {
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new("sleep")
+            .arg("5")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = child.id();
+        std::thread::sleep(Duration::from_millis(300));
+        let first = SystemProbe.sample(pgid).unwrap();
+        assert_eq!(first.pids, vec![pgid]);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(SystemProbe.sample(pgid).unwrap(), first);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(SystemProbe.sample(pgid), None);
+    }
+}

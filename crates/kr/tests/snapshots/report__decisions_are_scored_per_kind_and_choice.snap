@@ -13,6 +13,8 @@ Light candidates: 0 tasks held build or sim at least 5 times, p90 under 15s (`kr
 
 Same commit again: 0 runs of a task on a clean commit it had passed on · 0s running, 0s queued (0 of 2 runs recorded a commit)
 
+Reclaimed slots: none (no holder went over its stall or hold limit)
+
 Rework: 1 round (runs of an item after it failed or was unverified)
   modules: 2 runs, 2 failed, last fail
 

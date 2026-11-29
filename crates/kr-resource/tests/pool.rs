@@ -12,6 +12,8 @@ fn holder(task: &str) -> Holder {
         child_pid: None,
         started: Timestamp::now(),
         worktree: None,
+        limits: None,
+        progress: None,
     }
 }
 

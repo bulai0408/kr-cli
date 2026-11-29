@@ -52,6 +52,7 @@ const MACHINE_KEYS: &[&str] = &[
     "legacy",
     "remotes",
     "compilation_cache",
+    "hold",
 ];
 
 /// The loaded configuration: machine layers merged, plus the project file if any.
@@ -80,6 +81,37 @@ pub struct MachineConfig {
     pub remotes: BTreeMap<String, Remote>,
     /// The shared compilation caches of all projects on this machine (ADR 0029).
     pub compilation_cache: CompilationCache,
+    /// When kr takes a slot back from a stuck or overlong holder, per resource (ADR 0030).
+    pub hold: Hold,
+}
+
+/// `[hold.<resource>]`: limits on holding a slot. Unset values use kr's defaults.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Hold {
+    pub build: HoldLimits,
+    pub sim: HoldLimits,
+    pub light: HoldLimits,
+}
+
+/// Limits on one resource's holds. Each is a duration such as "10m" or "1h30m", or "off".
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HoldLimits {
+    /// Take the slot back when the holder's whole process tree has used no CPU for this
+    /// long. Default: "10m" for build and light, "off" for sim (simulator processes are
+    /// not in kr's process tree, so a UI test can be busy while the tree is still).
+    pub stall_after: Option<String>,
+    /// Take the slot back after it has been held this long. Default: "off".
+    pub max_hold: Option<String>,
+}
+
+/// A hold limit: a duration ("90s", "10m", "1h30m"), or "off" for none.
+pub fn parse_limit(text: &str) -> Option<Option<std::time::Duration>> {
+    if text.trim() == "off" {
+        return Some(None);
+    }
+    parse_timeout(text).map(Some)
 }
 
 /// `[compilation_cache]`: how large Xcode lets each project's shared cache grow.

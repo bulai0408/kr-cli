@@ -10,8 +10,9 @@ use kr_resource::Resource;
 use kr_sim::{DeviceLocks, LeaseHolder, Simctl};
 use serde_json::json;
 
-use super::lock::{parse_held, run_command};
+use super::lock::{Finished, parse_held, run_command};
 use crate::{Ctx, Loaded, slots};
+use kr_resource::hold::Limits;
 
 #[derive(Debug, Args)]
 pub struct PoolArgs {
@@ -48,6 +49,12 @@ struct LeaseArgs {
     /// Task name shown in `kr queue` and `kr pool`. Default: the command line.
     #[arg(long)]
     task: Option<String>,
+
+    /// End the command and give the slot and device back after this long (e.g. 45m,
+    /// 2h), or `off`. Default: `[hold.sim] max_hold`, else off. A lease has no stall
+    /// limit: the simulator does the work outside kr's process tree (ADR 0030).
+    #[arg(long, value_name = "DURATION")]
+    max_hold: Option<String>,
 
     #[arg(last = true, required = true)]
     command: Vec<String>,
@@ -262,6 +269,17 @@ fn lease_and_run(
             notice(device, Some(current));
         }
     }
+    let limits = Limits {
+        stall_after_secs: None,
+        ..crate::hold::limits(
+            loaded,
+            Resource::Sim,
+            &crate::hold::Flags {
+                stall_after: None,
+                max_hold: args.max_hold.clone(),
+            },
+        )?
+    };
     let taken = slots::take(ctx, loaded, runner, run_id, Resource::Sim, &task)?;
     let booting = Instant::now();
     let lease = match kr_sim::lease_with_wait_notice(
@@ -303,6 +321,7 @@ fn lease_and_run(
             ("KR_SIM_UDID", udid.as_str()),
             ("KR_SIM_NAME", name.as_str()),
         ],
+        limits,
     );
     let released = lease.release();
     log.append(&Event::now(
@@ -311,7 +330,29 @@ fn lease_and_run(
         EventKind::SimReleased,
         json!({ "device": name, "udid": udid, "selection": selection, "held_ms": held_since.elapsed().as_millis() as u64 }),
     ))?;
-    slots::give_back(loaded, run_id, taken, result.as_ref().ok().copied())?;
+    let mut fields = json!({});
+    if let Ok(Finished {
+        reclaimed: Some(r), ..
+    }) = &result
+    {
+        fields["reclaimed"] = json!(r.over.reason.as_str());
+        let event = crate::hold::fields(
+            Resource::Sim,
+            taken.slot.index(),
+            taken.slot.holder(),
+            &r.over,
+            r.processes,
+            crate::hold::By::Holder,
+        );
+        crate::hold::report(ctx, loaded, run_id, event, loaded.project())?;
+    }
+    slots::give_back_with(
+        loaded,
+        run_id,
+        taken,
+        result.as_ref().ok().map(|f| f.code),
+        fields,
+    )?;
     released?;
-    result.map(|code| ExitCode::from(u8::try_from(code).unwrap_or(1)))
+    result.map(|f| ExitCode::from(u8::try_from(f.code).unwrap_or(1)))
 }

@@ -16,6 +16,8 @@ use crate::{Ctx, Loaded};
 
 const POLL: Duration = Duration::from_millis(500);
 const LOAD_POLL: Duration = Duration::from_secs(15);
+/// How often a waiter checks orphaned holders against their limits.
+const ORPHAN_CHECK: Duration = Duration::from_secs(5);
 /// From this estimated wait on, a waiter is told about a declared remote machine.
 const REMOTE_HINT_AFTER: Duration = Duration::from_secs(5 * 60);
 
@@ -100,6 +102,8 @@ fn take_in(
                 .and_then(std::path::Path::parent)
                 .map_or_else(|| ctx.cwd.clone(), std::path::Path::to_owned),
         ),
+        limits: None,
+        progress: None,
     };
     log.append(&Event::now(
         run_id,
@@ -124,6 +128,7 @@ fn take_in(
         let ticket = pool.enqueue(res, &holder)?;
         resumed |= ticket.resumed();
         let mut announced = false;
+        let mut orphans_checked: Option<Instant> = None;
         let slot = loop {
             // Only commands that catch stop signals (see kr_exec) see one here. The
             // usual sender is an agent's tool timeout, and the agent asks again soon.
@@ -133,6 +138,13 @@ fn take_in(
             }
             if let Some(slot) = ticket.try_acquire(capacity)? {
                 break slot;
+            }
+            if orphans_checked.is_none_or(|t| t.elapsed() >= ORPHAN_CHECK) {
+                orphans_checked = Some(Instant::now());
+                reclaim_orphans(ctx, loaded, run_id, pool, res)?;
+                if let Some(slot) = ticket.try_acquire(capacity)? {
+                    break slot;
+                }
             }
             if !announced {
                 announced = true;
@@ -196,6 +208,31 @@ fn take_in(
         started: Instant::now(),
         legacy,
     })
+}
+
+/// Takes slots back from orphaned commands over their limits (ADR 0030). Only waiters
+/// do this: an orphan nobody waits for holds nobody up.
+fn reclaim_orphans(
+    ctx: &Ctx,
+    loaded: &Loaded,
+    run_id: RunId,
+    pool: &kr_resource::Pool,
+    res: Resource,
+) -> Result<()> {
+    let reclaimed =
+        pool.reclaim_orphans(res, &kr_resource::hold::SystemProbe, crate::hold::GRACE)?;
+    for r in reclaimed {
+        let fields = crate::hold::fields(
+            r.resource,
+            r.slot,
+            &r.holder,
+            &r.over,
+            r.processes,
+            crate::hold::By::Waiter,
+        );
+        crate::hold::report(ctx, loaded, run_id, fields, r.holder.project.as_deref())?;
+    }
+    Ok(())
 }
 
 /// Gives the slot back and records slot_released.

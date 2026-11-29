@@ -20,8 +20,11 @@
 //! The command kr runs under a slot gets its own process group, recorded in the slot
 //! file. If kr is killed, the lock goes away but the record stays; the slot counts as
 //! held ("orphan") while any process of that group is alive, so killing kr never lets
-//! two heavy jobs run at once.
+//! two heavy jobs run at once. The slot file also records the limits of the hold and
+//! the command's last CPU progress, so a stuck or overlong hold is taken back, by its kr
+//! or, when that kr is gone, by a waiter ([`hold`], ADR 0030).
 
+pub mod hold;
 pub mod legacy;
 
 use std::fmt;
@@ -97,6 +100,13 @@ pub struct Holder {
     /// Where the request came from. With `task`, it names a waiter's reservation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<PathBuf>,
+    /// When kr takes the slot back from this holder (ADR 0030). Missing in records of
+    /// older kr versions, whose orphans are never reclaimed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<hold::Limits>,
+    /// The last CPU progress of the command's process tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<hold::Progress>,
 }
 
 /// How long the place of a waiter that went away stays reserved for its return.
@@ -300,31 +310,37 @@ impl Pool {
         read_holder(&self.slot_path(res, index))
     }
 
+    /// Indexes of the slot files of `res`, in order.
+    fn slot_indexes(&self, res: Resource) -> Vec<u32> {
+        let Ok(entries) = std::fs::read_dir(self.dir(res)) else {
+            return Vec::new();
+        };
+        let mut indexes: Vec<u32> = entries
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                e.file_name()
+                    .to_str()?
+                    .strip_prefix("slot-")?
+                    .strip_suffix(".lock")?
+                    .parse()
+                    .ok()
+            })
+            .collect();
+        indexes.sort_unstable();
+        indexes
+    }
+
     /// Current holders and waiters. Removes tickets of dead waiters.
     pub fn status(&self, res: Resource, capacity: u32) -> Result<Status> {
         let mut holders = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(self.dir(res)) {
-            let mut indexes: Vec<u32> = entries
-                .filter_map(|e| e.ok())
-                .filter_map(|e| {
-                    e.file_name()
-                        .to_str()?
-                        .strip_prefix("slot-")?
-                        .strip_suffix(".lock")?
-                        .parse()
-                        .ok()
-                })
-                .collect();
-            indexes.sort_unstable();
-            for index in indexes {
-                let state = self.slot_state(res, index);
-                if state != SlotState::Free {
-                    holders.push(HeldSlot {
-                        slot: index,
-                        holder: self.holder(res, index),
-                        orphan: state == SlotState::Orphan,
-                    });
-                }
+        for index in self.slot_indexes(res) {
+            let state = self.slot_state(res, index);
+            if state != SlotState::Free {
+                holders.push(HeldSlot {
+                    slot: index,
+                    holder: self.holder(res, index),
+                    orphan: state == SlotState::Orphan,
+                });
             }
         }
         Ok(Status {
@@ -333,6 +349,61 @@ impl Pool {
             holders,
             waiters: self.waiters(res)?,
         })
+    }
+
+    /// Takes slots of `res` back from orphaned commands (kr is gone, the command still
+    /// runs) that went over the limits recorded with them (ADR 0030), and ends those
+    /// commands. Also records the CPU progress of the orphans it checks, since their kr
+    /// no longer does. Records without limits (older kr) are left alone.
+    pub fn reclaim_orphans(
+        &self,
+        res: Resource,
+        probe: &dyn hold::Probe,
+        grace: Duration,
+    ) -> Result<Vec<Reclaimed>> {
+        let mut reclaimed = Vec::new();
+        for index in self.slot_indexes(res) {
+            let path = self.slot_path(res, index);
+            let Ok(mut file) = OpenOptions::new().read(true).write(true).open(&path) else {
+                continue;
+            };
+            // A live kr watches its own command.
+            if file.try_lock().is_err() {
+                continue;
+            }
+            let Some(mut holder) = read_holder(&path) else {
+                continue;
+            };
+            let (Some(pgid), Some(limits)) = (holder.child_pid, holder.limits) else {
+                continue;
+            };
+            if limits.is_off() {
+                continue;
+            }
+            let Some(sample) = probe.sample(pgid) else {
+                continue; // the command is gone, so the slot is free
+            };
+            let now = Timestamp::now();
+            let progress = hold::observe(holder.progress.as_ref(), sample, now);
+            if holder.progress.as_ref() != Some(&progress) {
+                holder.progress = Some(progress.clone());
+                file.set_len(0)?;
+                file.rewind()?;
+                file.write_all(&serde_json::to_vec(&holder)?)?;
+            }
+            let Some(over) = hold::check(&limits, holder.started, &progress, now) else {
+                continue;
+            };
+            hold::end_tree(probe, pgid, &progress.sample.pids, grace);
+            reclaimed.push(Reclaimed {
+                resource: res,
+                slot: index,
+                processes: progress.sample.pids.len(),
+                holder,
+                over,
+            });
+        }
+        Ok(reclaimed)
     }
 
     /// Live waiters in queue order. Removes tickets of waiters that are gone, unless
@@ -472,6 +543,24 @@ impl Slot {
         self.write_holder()
     }
 
+    /// Records when kr takes this slot back (ADR 0030), for waiters should kr go away.
+    pub fn set_limits(&mut self, limits: hold::Limits) -> Result<()> {
+        self.holder.limits = Some(limits);
+        self.write_holder()
+    }
+
+    /// The holder record as written to the slot file.
+    pub fn holder(&self) -> &Holder {
+        &self.holder
+    }
+
+    /// Records the last CPU progress of the command, for `kr queue` and for waiters
+    /// should kr go away.
+    pub fn set_progress(&mut self, progress: hold::Progress) -> Result<()> {
+        self.holder.progress = Some(progress);
+        self.write_holder()
+    }
+
     fn write_holder(&mut self) -> Result<()> {
         self.file.set_len(0)?;
         self.file.rewind()?;
@@ -551,6 +640,17 @@ pub struct Status {
     pub capacity: u32,
     pub holders: Vec<HeldSlot>,
     pub waiters: Vec<Waiter>,
+}
+
+/// A slot taken back from its holder because it went over a limit (ADR 0030).
+#[derive(Debug, Clone)]
+pub struct Reclaimed {
+    pub resource: Resource,
+    pub slot: u32,
+    pub holder: Holder,
+    pub over: hold::Over,
+    /// How many processes of the tree were ended.
+    pub processes: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
