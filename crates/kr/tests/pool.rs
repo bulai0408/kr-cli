@@ -247,6 +247,119 @@ fn pool_lease_without_a_task_queues_a_command_longer_than_a_file_name() {
     );
 }
 
+/// A kind whose runtime this Mac does not have (iOS 17.5 is not in the recording).
+const MINIMUM: &str = r#"
+[simulators.devices.Minimum]
+device_type = "iPhone 16 Pro"
+runtime = "iOS 17.5"
+"#;
+
+impl Repo {
+    fn with_minimum() -> Self {
+        let repo = Self::new();
+        std::fs::write(
+            repo.home.path().join("repo/.kr.toml"),
+            format!("{PROJECT}{MINIMUM}"),
+        )
+        .unwrap();
+        repo
+    }
+}
+
+#[test]
+fn pool_sync_fails_when_any_kind_has_no_runtime() {
+    let repo = Repo::with_minimum();
+    let replay = repo.replay(&[
+        ("simctl/list-runtimes.json", "", ""),
+        ("simctl/list-devices.json", "", ""),
+        ("simctl/create.json", "KrTest-Verify-2", "Krill-Verify-3"),
+    ]);
+    let out = repo
+        .kr(replay)
+        .args(["pool", "sync", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        json["problems"],
+        serde_json::json!([
+            "Krill-Verify-Minimum-1: runtime iOS 17.5 is not installed (see `kr doctor`)"
+        ])
+    );
+}
+
+#[test]
+fn pool_sync_kind_creates_and_reports_only_those_kinds() {
+    let repo = Repo::with_minimum();
+    let replay = repo.replay(&[
+        ("simctl/list-runtimes.json", "", ""),
+        ("simctl/list-devices.json", "", ""),
+        ("simctl/create.json", "KrTest-Verify-2", "Krill-Verify-3"),
+    ]);
+    let out = repo
+        .kr(replay)
+        .args([
+            "pool", "sync", "--kind", "default", "--kind", "iPad", "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["kinds"], serde_json::json!(["default", "iPad"]));
+    assert_eq!(json["created"], serde_json::json!(["Krill-Verify-3"]));
+    assert_eq!(json["problems"], serde_json::json!([]));
+    let existing = json["existing"].to_string();
+    assert!(!existing.contains("Minimum"), "{existing}");
+
+    let replay = repo.replay(&[
+        ("simctl/list-runtimes.json", "", ""),
+        ("simctl/list-devices.json", "", ""),
+    ]);
+    let out = repo
+        .kr(replay)
+        .args(["pool", "sync", "--kind", "iPad"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.starts_with("pool Krill (iPad): 0 created, 1 already there"),
+        "{text}"
+    );
+}
+
+#[test]
+fn pool_sync_of_an_unknown_kind_explains_the_kinds() {
+    let repo = Repo::new();
+    for json in [false, true] {
+        let replay = repo.replay(&[]);
+        let mut args = vec!["pool", "sync", "--kind", "default", "--kind", "watch"];
+        if json {
+            args.push("--json");
+        }
+        let out = repo.kr(replay).args(&args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        let all = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            all.contains("no simulator kind `watch`") && all.contains("default, iPad"),
+            "{all}"
+        );
+    }
+}
+
 #[test]
 fn pool_lease_of_an_unknown_kind_explains_the_kinds() {
     let repo = Repo::new();
