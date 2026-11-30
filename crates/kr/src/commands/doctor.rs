@@ -18,6 +18,11 @@ pub struct DoctorArgs {
     /// paired, connected, Developer Mode, and whether this Xcode knows its iOS.
     #[arg(long, value_name = "NAME")]
     device: Option<String>,
+
+    /// Check only this simulator pool kind from [simulators.devices]; repeat for more.
+    /// Default: every kind.
+    #[arg(long, value_name = "KIND")]
+    kind: Vec<String>,
 }
 
 pub fn run(ctx: &Ctx, args: DoctorArgs) -> Result<ExitCode> {
@@ -28,7 +33,13 @@ pub fn run(ctx: &Ctx, args: DoctorArgs) -> Result<ExitCode> {
         &ctx.applications_dir(),
         ctx.env_var("DEVELOPER_DIR").filter(|d| !d.is_empty()),
     )?;
-    let project = loaded.config.project.as_ref();
+    let only = loaded
+        .config
+        .project
+        .as_ref()
+        .map(|p| super::pool::only_kinds(p, &args.kind))
+        .transpose()?;
+    let project = only.as_ref();
     let devices = match project {
         Some(_) => {
             let out =
@@ -113,6 +124,9 @@ pub fn run(ctx: &Ctx, args: DoctorArgs) -> Result<ExitCode> {
         if let Some(d) = &device {
             out["device"] = d.json()["device"].clone();
         }
+        if let Some(p) = project {
+            out["pool_kinds"] = json!(p.simulators.devices.keys().collect::<Vec<_>>());
+        }
         if let Some(legacy) = &legacy {
             out["legacy"] = legacy.clone();
         }
@@ -125,6 +139,7 @@ pub fn run(ctx: &Ctx, args: DoctorArgs) -> Result<ExitCode> {
             &capacity,
             selected.as_ref(),
             &loaded,
+            project,
         );
         print_caches(&cache_limit, &caches);
         if let Some(d) = &device {
@@ -207,6 +222,7 @@ fn print_human(
     capacity: &[(String, Value)],
     selected: Option<&Value>,
     loaded: &crate::Loaded,
+    pool: Option<&kr_config::ProjectConfig>,
 ) {
     let verdict = match (errors, warnings) {
         (0, 0) => "doctor: OK".to_owned(),
@@ -293,7 +309,7 @@ fn print_human(
             );
         }
     }
-    if let Some(project) = &loaded.config.project {
+    if let Some(project) = pool {
         let kinds: Vec<String> = project
             .simulators
             .devices

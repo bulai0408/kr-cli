@@ -45,6 +45,17 @@ fn doctor_with_hardware(
     json: bool,
     hardware: &str,
 ) -> (Option<i32>, String) {
+    doctor_with_args(home, project, machine, json, hardware, &[])
+}
+
+fn doctor_with_args(
+    home: &Path,
+    project: &str,
+    machine: Option<&str>,
+    json: bool,
+    hardware: &str,
+    args: &[&str],
+) -> (Option<i32>, String) {
     std::fs::create_dir_all(home.join("repo/.git")).unwrap();
     std::fs::write(home.join("repo/.kr.toml"), project).unwrap();
     if let Some(machine) = machine {
@@ -73,7 +84,8 @@ fn doctor_with_hardware(
         .env("KR_REPLAY", replay)
         .env("KR_APPLICATIONS", f.join("xcode/apps"))
         .current_dir(home.join("repo"))
-        .arg("doctor");
+        .arg("doctor")
+        .args(args);
     if json {
         cmd.arg("--json");
     }
@@ -202,6 +214,51 @@ fn doctor_shows_profile_capacity_and_pool_problems() {
     // Krill-Verify-3 lives on iOS 27.0, so the iOS 18.6 pool misses it: a warning only.
     assert_eq!(code, Some(0), "{text}");
     insta::assert_snapshot!(text);
+}
+
+#[test]
+fn doctor_kind_checks_only_those_pool_kinds() {
+    let project = format!(
+        "{PROJECT}\n[simulators.devices.Minimum]\ndevice_type = \"iPhone 16 Pro\"\nruntime = \"iOS 17.5\"\n"
+    );
+    let home = tempfile::tempdir().unwrap();
+    let (code, text) = doctor_with_args(
+        home.path(),
+        &project,
+        None,
+        true,
+        "sysctl/m3-imac.json",
+        &[],
+    );
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("runtime_missing"), "{text}");
+
+    let home = tempfile::tempdir().unwrap();
+    let (code, text) = doctor_with_args(
+        home.path(),
+        &project,
+        None,
+        true,
+        "sysctl/m3-imac.json",
+        &["--kind", "default"],
+    );
+    assert_eq!(code, Some(0), "{text}");
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(json["pool_kinds"], serde_json::json!(["default"]));
+    let problems = json["problems"].to_string();
+    assert!(!problems.contains("runtime_missing"), "{problems}");
+    assert!(problems.contains("Krill-Verify-3"), "{problems}");
+
+    let home = tempfile::tempdir().unwrap();
+    let (code, _) = doctor_with_args(
+        home.path(),
+        &project,
+        None,
+        false,
+        "sysctl/m3-imac.json",
+        &["--kind", "watch"],
+    );
+    assert_eq!(code, Some(2));
 }
 
 #[test]

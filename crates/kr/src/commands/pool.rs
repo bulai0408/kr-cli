@@ -25,11 +25,19 @@ enum PoolCommand {
     /// Show the pool devices, their state and who leases them (the default).
     Status,
     /// Create the pool devices that do not exist yet. Never deletes or changes others.
-    Sync,
+    Sync(SyncArgs),
     /// Take a `sim` slot, lease and boot a pool device, run a command, then shut it down.
     /// The command gets KR_SIM_UDID and KR_SIM_NAME.
     /// With --json, lease notices go to stderr; command stdout and exit code pass through.
     Lease(LeaseArgs),
+}
+
+#[derive(Debug, Args)]
+struct SyncArgs {
+    /// Only this device kind from [simulators.devices]; repeat for more. Other kinds are
+    /// neither created nor reported. Default: every kind.
+    #[arg(long, value_name = "KIND")]
+    kind: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -72,7 +80,10 @@ pub fn run(ctx: &Ctx, args: PoolArgs) -> Result<ExitCode> {
     let simctl = Simctl::new(runner.as_ref(), loaded.developer_dir(ctx)?);
     match args.command.unwrap_or(PoolCommand::Status) {
         PoolCommand::Status => status(ctx, &loaded, project, &simctl),
-        PoolCommand::Sync => sync(ctx, project, &simctl),
+        PoolCommand::Sync(sync_args) => {
+            let only = only_kinds(project, &sync_args.kind)?;
+            sync(ctx, &only, !sync_args.kind.is_empty(), &simctl)
+        }
         PoolCommand::Lease(lease) => {
             lease_and_run(ctx, &loaded, project, &simctl, runner.as_ref(), lease)
         }
@@ -140,22 +151,53 @@ fn status(
     Ok(ExitCode::SUCCESS)
 }
 
-fn sync(ctx: &Ctx, project: &ProjectConfig, simctl: &Simctl<'_>) -> Result<ExitCode> {
+/// `project` with only the device `kinds` (every kind when empty). An unknown kind is a
+/// bad argument that names the known ones.
+pub(crate) fn only_kinds(project: &ProjectConfig, kinds: &[String]) -> Result<ProjectConfig> {
+    let devices = &project.simulators.devices;
+    if let Some(unknown) = kinds.iter().find(|k| !devices.contains_key(*k)) {
+        let known: Vec<&str> = devices.keys().map(String::as_str).collect();
+        return Err(crate::output::BadArguments(format!(
+            "no simulator kind `{unknown}` in .kr.toml; known kinds: {}",
+            known.join(", ")
+        ))
+        .into());
+    }
+    let mut only = project.clone();
+    if !kinds.is_empty() {
+        only.simulators.devices.retain(|k, _| kinds.contains(k));
+    }
+    Ok(only)
+}
+
+fn sync(
+    ctx: &Ctx,
+    project: &ProjectConfig,
+    limited: bool,
+    simctl: &Simctl<'_>,
+) -> Result<ExitCode> {
     let report = kr_sim::sync(simctl, project)?;
+    let kinds: Vec<&String> = project.simulators.devices.keys().collect();
     if ctx.json {
-        crate::output::print_json(&report)?;
+        let mut out = serde_json::to_value(&report)?;
+        out["kinds"] = json!(kinds);
+        crate::output::print_json(&out)?;
     } else {
+        let pool = if limited {
+            let kinds: Vec<&str> = kinds.iter().map(|k| k.as_str()).collect();
+            format!("{} ({})", project.project.name, kinds.join(", "))
+        } else {
+            project.project.name.clone()
+        };
         if report.problems.is_empty() {
             println!(
-                "pool {}: {} created, {} already there",
-                project.project.name,
+                "pool {pool}: {} created, {} already there",
                 report.created.len(),
                 report.existing.len()
             );
         } else {
             println!(
-                "pool {}: {} problem(s), {} created, {} already there",
-                project.project.name,
+                "pool {pool}: {} problem(s), {} created, {} already there",
                 report.problems.len(),
                 report.created.len(),
                 report.existing.len()

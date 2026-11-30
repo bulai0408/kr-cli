@@ -9,6 +9,9 @@ UI tests use a `smoke` test suite with `destination = "macos"`; SwiftPM uses a
 Review `decisions` from `kr init --json`; edit `.kr.toml` to resolve them.
 These are configuration suggestions, not saved run decisions for `kr decide`.
 Then run `kr doctor`, `kr pool sync` if needed, and `kr check`.
+`kr pool sync --kind <kind>` (repeatable) creates and reports only those kinds, so
+a runtime missing for a kind this run does not use does not fail it (exit 0);
+`kr doctor --kind <kind>` checks the pool the same way. An unknown kind exits 2.
 
 Project settings belong in `.kr.toml`. Discovery searches upward to the first
 `.git` directory/file. Machine settings belong in `~/.config/kr/config.toml`
