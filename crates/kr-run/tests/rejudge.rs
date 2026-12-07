@@ -89,7 +89,7 @@ fn a_saved_verdict_survives_a_round_trip_through_json() {
 
 #[test]
 fn enabled_tests_of_the_old_e2e_script_are_its_enumeration() {
-    let text = "Plan KrillPlayerControls\n\tKrillTests/A/one()\n\tKrillTests/A/two(position:)\n";
+    let text = "Plan KrillControls\n\tKrillTests/A/one()\n\tKrillTests/A/two(position:)\n";
     assert_eq!(
         parse_enabled_tests(text).enabled,
         ["KrillTests/A/one()", "KrillTests/A/two(position:)"]

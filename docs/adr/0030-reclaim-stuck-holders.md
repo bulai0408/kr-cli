@@ -4,7 +4,7 @@
 
 ## 背景
 
-2026-11-29 KrillPlayer 的 iMac（8 核、24 GB）上，一条 `kr lock light --task 作者-scratch489old -- swift test …` 的测试进程卡在 0% CPU，占着唯一的 light 槽位 88 分钟（约 18:45 到 20:13），全机的包测试都排在后面。它的 agent 已经因为自己的时间上限退出（`/tmp/kq/gateperf/REPORT.md`）。`kr lock` 没有持有上限，也不看持有者是否还在干活。
+2026-11-29 Krill 的 iMac（8 核、24 GB）上，一条 `kr lock light --task 作者-scratch489old -- swift test …` 的测试进程卡在 0% CPU，占着唯一的 light 槽位 88 分钟（约 18:45 到 20:13），全机的包测试都排在后面。它的 agent 已经因为自己的时间上限退出（`/tmp/kq/gateperf/REPORT.md`）。`kr lock` 没有持有上限，也不看持有者是否还在干活。
 
 ## 决定
 

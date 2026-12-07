@@ -6,7 +6,7 @@
 name = "Krill"
 xcodeproj = "Krill.xcodeproj"
 generate = "xcodegen generate --quiet"
-scheme = "KrillPlayerControls"
+scheme = "KrillControls"
 configuration = "DebugUIAcceptance"
 build_settings = { KRILL_ACCEPTANCE_BUNDLE_ID = "com.kami.krill.e2e148" }
 xcode = "27.1"

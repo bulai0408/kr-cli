@@ -16,7 +16,7 @@ fn recorded_stdout(rel: &str) -> String {
 fn xcodebuild_commands_carry_kr_defaults_in_a_stable_order() {
     let cmd = Xcodebuild::new("build-for-testing")
         .project(Some("Krill.xcodeproj".into()), None)
-        .scheme("KrillPlayerControls")
+        .scheme("KrillControls")
         .configuration(Some("DebugUIAcceptance"))
         .destination("generic/platform=iOS Simulator")
         .derived_data("build/kr/DerivedData")
@@ -24,7 +24,7 @@ fn xcodebuild_commands_carry_kr_defaults_in_a_stable_order() {
         .command();
     assert_eq!(
         cmd.to_string(),
-        "xcodebuild build-for-testing -quiet -skipMacroValidation -project Krill.xcodeproj -scheme KrillPlayerControls -configuration DebugUIAcceptance -destination generic/platform=iOS Simulator -derivedDataPath build/kr/DerivedData KRILL_ACCEPTANCE_BUNDLE_ID=com.kami.krill.e2e148"
+        "xcodebuild build-for-testing -quiet -skipMacroValidation -project Krill.xcodeproj -scheme KrillControls -configuration DebugUIAcceptance -destination generic/platform=iOS Simulator -derivedDataPath build/kr/DerivedData KRILL_ACCEPTANCE_BUNDLE_ID=com.kami.krill.e2e148"
     );
 }
 
@@ -171,13 +171,13 @@ fn bundle_identifier_comes_from_the_built_info_plist() {
 fn the_xctestrun_of_a_scheme_is_picked_when_several_share_a_products_dir() {
     let dir = tempfile::tempdir().unwrap();
     for name in [
-        "KrillPlayerControls_iphonesimulator27.1-arm64-x86_64.xctestrun",
+        "KrillControls_iphonesimulator27.1-arm64-x86_64.xctestrun",
         "Krill_iphonesimulator27.1-arm64-x86_64.xctestrun",
     ] {
         std::fs::write(dir.path().join(name), "").unwrap();
     }
-    let found = XcTestRun::find(dir.path(), "KrillPlayerControls").unwrap();
-    assert!(found.ends_with("KrillPlayerControls_iphonesimulator27.1-arm64-x86_64.xctestrun"));
+    let found = XcTestRun::find(dir.path(), "KrillControls").unwrap();
+    assert!(found.ends_with("KrillControls_iphonesimulator27.1-arm64-x86_64.xctestrun"));
     let found = XcTestRun::find(dir.path(), "Krill").unwrap();
     assert!(found.ends_with("Krill_iphonesimulator27.1-arm64-x86_64.xctestrun"));
     assert!(XcTestRun::find(dir.path(), "Other").is_err());

@@ -1,7 +1,7 @@
 # 第 6 批人工影响表的模块覆盖声明；Favorites 仅经 TitleDetail 间接依赖。
 [project]
 name = "Krill"
-scheme = "KrillPlayerControls"
+scheme = "KrillControls"
 xcodeproj = "Krill.xcodeproj"
 platforms = ["iOS"]
 [simulators]

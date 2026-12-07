@@ -26,3 +26,4 @@
 ## 交付
 - 每张票一个分支、一个 PR（指向 main），PR 描述写清楚：做了什么、怎么验证的、还有什么没验证。
 - 不合并自己的 PR，由协调者审查后合并。
+- 示例用户 Krill 改名前的长名字不再出现在路径、内容、gzip、zip 与 base64 里，由 `cargo test` 的 `crates/kr/tests/old_name.rs` 查。
