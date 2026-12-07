@@ -2,7 +2,7 @@
 {"ts":"2026-10-14T11:15:07.86366Z","run_id":"01a13a1f-8950-75e5-8020-4988e20bfa16","project":"Krill","type":"slot_acquired","fields":{"resource":"build","slot":1,"task":"run build","waited_ms":0}}
 {"ts":"2026-10-14T11:15:07.867083Z","run_id":"01a13a1f-8950-75e5-8020-4988e20bfa16","project":"Krill","type":"machine_lock","fields":{"held_by_ancestor":false,"lock":"/tmp/native-build.lock","shared_in_process":false,"waited_for":null,"waited_ms":0}}
 {"ts":"2026-10-14T11:15:08.206426Z","run_id":"01a13a1f-8950-75e5-8020-4988e20bfa16","project":"Krill","type":"step_end","fields":{"command":"run","duration_ms":339,"ok":true,"step":"generate"}}
-{"ts":"2026-10-14T11:15:24.923376Z","run_id":"01a13a1f-8950-75e5-8020-4988e20bfa16","project":"Krill","type":"step_end","fields":{"command":"run","duration_ms":16716,"ok":true,"step":"build build-for-testing KrillPlayerControls (generic/platform=iOS Simulator)"}}
+{"ts":"2026-10-14T11:15:24.923376Z","run_id":"01a13a1f-8950-75e5-8020-4988e20bfa16","project":"Krill","type":"step_end","fields":{"command":"run","duration_ms":16716,"ok":true,"step":"build build-for-testing KrillControls (generic/platform=iOS Simulator)"}}
 {"ts":"2026-10-14T11:15:24.923519Z","run_id":"01a13a1f-8950-75e5-8020-4988e20bfa16","project":"Krill","type":"slot_released","fields":{"exit_code":0,"held_ms":17056,"resource":"build","slot":1,"task":"run build"}}
 {"ts":"2026-10-14T11:15:26.307465Z","run_id":"01a13a1f-8950-75e5-8020-4988e20bfa16","project":"Krill","type":"step_end","fields":{"command":"run","duration_ms":1383,"ok":true,"step":"filters"}}
 {"ts":"2026-10-14T11:15:26.318763Z","run_id":"01a13a1f-8950-75e5-8020-4988e20bfa16","project":"Krill","type":"step_end","fields":{"command":"run","duration_ms":11,"ok":true,"step":"isolation"}}

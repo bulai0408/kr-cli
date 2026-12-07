@@ -8,7 +8,7 @@ spec 第二、三阶段第 11 条：先在 Krill 上实测共用 Xcode 原生编
 多个 agent 各用一个 worktree。每个 worktree 有自己的 DerivedData（`build/kr/DerivedData`），所以每个新 worktree 的第一次构建都从头编。Xcode 26 起有编译缓存，但缓存默认放在 DerivedData 里，路径也进缓存键，不在 worktree 之间共用。设置和源码依据见 `docs/research/xcode-compilation-cache.md`。
 
 ## 方法
-- 对象：Krill，`xcodebuild build-for-testing`，scheme `KrillPlayerControls`，配置 `DebugUIAcceptance`，目标 `generic/platform=iOS Simulator`，参数与 `kr check` 相同。只编译，不跑测试，不用模拟器。
+- 对象：Krill，`xcodebuild build-for-testing`，scheme `KrillControls`，配置 `DebugUIAcceptance`，目标 `generic/platform=iOS Simulator`，参数与 `kr check` 相同。只编译，不跑测试，不用模拟器。
 - 一批票：5 个真实的连续提交 2f22081 → 8c98d6c（+35 个 Swift 文件）→ 1e2030f（+21）→ b466d44（+44）→ 4ea68bc。每个提交新建一个 worktree（`git worktree add --detach`），各自的 DerivedData 从空开始。
 - 每个提交编两次：关缓存一次，开缓存一次，先后顺序逐个提交交替。开缓存的 5 次共用一个缓存目录，第 1 次是冷启动（缓存为空）。
 - 开缓存 = kr 加的设置：`COMPILATION_CACHE_ENABLE_CACHING`、`COMPILATION_CACHE_CAS_PATH=<共享目录>`、四个前缀映射开关，再加 `SWIFT_/CLANG_OTHER_PREFIX_MAPPINGS=<worktree 根>=/^worktree`。

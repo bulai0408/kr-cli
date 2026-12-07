@@ -55,7 +55,7 @@
 ## 5. 采用成本（针对 Krill）
 
 1. 把 `project.yml` 手工改写为 `Tuist.swift` + `Project.swift`：官方迁移指南只讲概念对照，没有自动转换工具。来源：`server/priv/docs/en/guides/features/projects/adoption/migrate/xcodegen-project.md`
-2. 迁移 `preGenCommand`、prebuild 脚本、`DebugUIAcceptance` 配置、多个自定义 scheme（KrillSubtitles、KrillPlayerControls、KrillFNOSUI）以及 KrillKit 包测试在 scheme 中的引用。
+2. 迁移 `preGenCommand`、prebuild 脚本、`DebugUIAcceptance` 配置、多个自定义 scheme（KrillSubtitles、KrillControls、KrillFNOSUI）以及 KrillKit 包测试在 scheme 中的引用。
 3. 想让 UI 测试真正被选择，需要把 `KrillUITests` 拆成多个 UI test target（每个都要编译、签名、拉起 app），这是一次结构性改动，且每个 target 仍依赖整个 app。
 4. 跟随高频发布与 Xcode 大版本适配；团队里新增一个工具链依赖。
 5. 收益上限：KrillKit 的 6 个测试 target 可跳过；UI 测试在不拆分时基本拿不到收益；模块缓存对单人本机的增量构建帮助有限（Xcode 本地增量已经缓存）。

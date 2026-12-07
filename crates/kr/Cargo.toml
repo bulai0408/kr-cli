@@ -42,6 +42,7 @@ kr-resource.workspace = true
 jiff.workspace = true
 libc.workspace = true
 assert_cmd.workspace = true
+base64 = "0.23"
 insta.workspace = true
 tempfile.workspace = true
 syn = { version = "2", features = ["full"] }
