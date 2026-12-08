@@ -1136,9 +1136,9 @@ fn a_holder_whose_processes_use_no_cpu_is_ended_after_the_configured_stall_limit
         .spawn()
         .unwrap();
     m.wait_for_line("started");
-    let pgid = m.queue_json()["resources"][2]["holders"][0]["child_pid"]
-        .as_i64()
-        .unwrap();
+    let held = m.queue_json()["resources"][2]["holders"][0].clone();
+    let pgid = held["child_pid"].as_i64().unwrap();
+    assert_eq!(held["max_hold_seconds"], 90 * 60, "light's default: {held}");
     let waiter = m.lock("light", 1, "echo next >> \"$LOG\"");
 
     let start = Instant::now();
@@ -1150,8 +1150,8 @@ fn a_holder_whose_processes_use_no_cpu_is_ended_after_the_configured_stall_limit
         start.elapsed()
     );
     assert!(
-        stderr.contains("kr took the light slot 1 back from task `stuck-test`")
-            && stderr.contains("used no CPU for 2s (limit 2s)")
+        stderr.contains("kr stopped task `stuck-test` as stalled and took the light slot 1 back")
+            && stderr.contains("less than 1s of CPU per 10m for 2s (stall_after 2s)")
             && stderr.contains("--stall-after <duration|off>")
             && stderr.contains("[hold.light]"),
         "{stderr}"
@@ -1207,12 +1207,45 @@ fn a_busy_holder_is_not_taken_for_stuck_but_max_hold_still_ends_it() {
         start.elapsed()
     );
     assert!(
-        stderr.contains("it held the slot for 4s (limit 4s)") && stderr.contains("--max-hold"),
+        stderr.contains("kr stopped task `busy` as over its hold limit")
+            && stderr.contains("it held the slot for 4s (max_hold 4s)")
+            && stderr.contains("--max-hold"),
         "{stderr}"
     );
     let r = reclaimed(&m);
     assert_eq!(r.len(), 1, "{r:?}");
     assert_eq!(r[0]["reason"], "max_hold");
+}
+
+#[test]
+fn a_holder_whose_cpu_time_only_creeps_is_ended_as_stalled() {
+    // #99: a wedged test runner that wakes now and then never sits at exactly zero CPU.
+    // This one wakes four times a second, a fraction of a millisecond each time, and
+    // stays well under the threshold (5 ms for a 3 s window).
+    let m = Machine::new();
+    let holder = lock_with(
+        &m,
+        "light",
+        "creeping",
+        &["--stall-after", "3s"],
+        "echo started >> \"$LOG\"; exec perl -e 'select(undef, undef, undef, 0.25) while 1'",
+    );
+    m.wait_for_line("started");
+    let start = Instant::now();
+    let (code, stderr) = finish_with_stderr(holder, Duration::from_secs(30));
+    assert_eq!(code, 124, "{stderr}");
+    assert!(
+        start.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(
+        stderr.contains("kr stopped task `creeping` as stalled"),
+        "{stderr}"
+    );
+    let r = reclaimed(&m);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0]["reason"], "stall");
 }
 
 #[test]
@@ -1250,7 +1283,8 @@ fn a_waiter_ends_a_stuck_orphan_whose_kr_is_gone_and_takes_the_slot() {
     let (code, stderr) = finish_with_stderr(waiter, Duration::from_secs(20));
     assert_eq!(code, 0, "{stderr}");
     assert!(
-        stderr.contains("back from task `orphaned`") && stderr.contains("orphaned command"),
+        stderr.contains("kr stopped task `orphaned` as stalled")
+            && stderr.contains("orphaned command"),
         "{stderr}"
     );
     assert!(!group_alive(pgid));

@@ -190,7 +190,7 @@ fn view(status: &Status, avg: Option<Duration>, now: Timestamp) -> Value {
                 // while someone waits, and a live holder writes at most every 5 s.
                 let still = holder.progress.as_ref().map(|p| {
                     let sample = holder.child_pid.and_then(|pgid| SystemProbe.sample(pgid));
-                    no_progress_for(p, sample.as_ref(), now)
+                    no_progress_for(p, sample.as_ref(), now, limits.min_cpu())
                 });
                 v["no_progress_seconds"] = json!(still.map(|d| d.as_secs()));
                 v["suspected_stall"] = json!(still.is_some_and(|d| suspected(d, &limits)));
