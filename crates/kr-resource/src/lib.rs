@@ -396,7 +396,7 @@ impl Pool {
                 continue; // the command is gone, so the slot is free
             };
             let now = Timestamp::now();
-            let progress = hold::observe(holder.progress.as_ref(), sample, now);
+            let progress = hold::observe(holder.progress.as_ref(), sample, now, limits.min_cpu());
             if holder.progress.as_ref() != Some(&progress) {
                 holder.progress = Some(progress.clone());
                 file.set_len(0)?;

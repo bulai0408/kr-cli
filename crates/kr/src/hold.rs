@@ -20,13 +20,18 @@ pub const EXIT_RECLAIMED: i32 = 124;
 /// after half its stall limit when that is shorter.
 pub const SUSPECT_AFTER: Duration = Duration::from_secs(2 * 60);
 
-/// kr's defaults. A stuck build or light test uses no CPU, while a working one always
-/// does. A UI test can wait on the simulator, whose processes are not in kr's tree, so
-/// `sim` has no stall limit. No hold limit: a long build is not a stuck one.
+/// kr's defaults. A stuck build or light test uses (almost) no CPU, while a working one
+/// always does. A UI test can wait on the simulator, whose processes are not in kr's
+/// tree, so `sim` has no stall limit. `light` also has a hold limit as a backstop for a
+/// stuck tree the stall limit misses: 90 minutes, over twice the longest full package
+/// test run measured under load (about 40 minutes, ADR 0031). `build` has none: build
+/// times differ too much between projects.
 fn default_limits(res: Resource) -> (Option<Duration>, Option<Duration>) {
     let ten_minutes = Some(Duration::from_secs(10 * 60));
+    let ninety_minutes = Some(Duration::from_secs(90 * 60));
     match res {
-        Resource::Build | Resource::Light => (ten_minutes, None),
+        Resource::Build => (ten_minutes, None),
+        Resource::Light => (ten_minutes, ninety_minutes),
         Resource::Sim | Resource::Device => (None, None),
     }
 }
@@ -156,10 +161,11 @@ pub fn message(f: &Value) -> String {
     } else {
         "the command"
     };
-    let (why, flag, key) = if f["reason"] == "max_hold" {
+    let (verdict, why, flag, key) = if f["reason"] == "max_hold" {
         (
+            "as over its hold limit",
             format!(
-                "it held the slot for {} (limit {})",
+                "it held the slot for {} (max_hold {})",
                 secs("held_seconds"),
                 secs("limit_seconds")
             ),
@@ -168,8 +174,9 @@ pub fn message(f: &Value) -> String {
         )
     } else {
         (
+            "as stalled",
             format!(
-                "its processes used no CPU for {} (limit {}), held {} in all",
+                "its processes used less than 1s of CPU per 10m for {} (stall_after {}), held {} in all",
                 secs("no_progress_seconds"),
                 secs("limit_seconds"),
                 secs("held_seconds")
@@ -179,7 +186,7 @@ pub fn message(f: &Value) -> String {
         )
     };
     format!(
-        "kr took the {res} slot {} back from task `{task}`: {why}. kr ended {whose} ({} processes) and gave the slot to the next waiter. If the task was still working, raise the limit with `kr lock {res} {flag} <duration|off>` or `{key}` under [hold.{res}] in ~/.config/kr/config.toml.",
+        "kr stopped task `{task}` {verdict} and took the {res} slot {} back: {why}. kr ended {whose} ({} processes) and gave the slot to the next waiter. If the task was still working, raise the limit with `kr lock {res} {flag} <duration|off>` or `{key}` under [hold.{res}] in ~/.config/kr/config.toml.",
         f["slot"], f["processes"]
     )
 }

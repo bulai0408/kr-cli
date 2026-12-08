@@ -137,7 +137,7 @@ struct LightCandidate {
 #[derive(Debug, Serialize)]
 struct ReclaimedSlots {
     count: usize,
-    /// Taken back because the holder's process tree used no CPU for `stall_after`.
+    /// Taken back because the holder's process tree made no progress for `stall_after`.
     stall: usize,
     /// Taken back because the holder held the slot for `max_hold`.
     max_hold: usize,

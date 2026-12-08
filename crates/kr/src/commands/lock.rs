@@ -301,7 +301,7 @@ pub(crate) fn run_command(
             let mut moving = false;
             if let Some(sample) = probe.sample(child.id()) {
                 let now = Timestamp::now();
-                let next = tree::observe(progress.as_ref(), sample, now);
+                let next = tree::observe(progress.as_ref(), sample, now, limits.min_cpu());
                 moving = progress.as_ref() != Some(&next);
                 dirty |= moving;
                 if let Some(over) = tree::check(&limits, started, &next, now) {

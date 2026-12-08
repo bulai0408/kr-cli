@@ -2,11 +2,12 @@
 //!
 //! A holder's command is its process group plus every descendant of the group's
 //! members. Each sample lists those processes and adds up their CPU time. The tree has
-//! made progress when the list or the total changed since the last sample: a process
-//! that started or ended counts as progress, so a test runner that keeps launching
-//! short-lived workers is never taken for stuck. When the tree has made no progress
-//! for `stall_after`, or the slot has been held for `max_hold`, kr ends the tree and
-//! the slot goes back.
+//! made progress when the list changed since the last progress, or the total grew by
+//! at least [`Limits::min_cpu`] (1 s per 10 minutes of `stall_after`, ADR 0031): a
+//! process that started or ended counts as progress, so a test runner that keeps
+//! launching short-lived workers is never taken for stuck, while a wedged one whose
+//! CPU time only creeps is. When the tree has made no progress for `stall_after`, or
+//! the slot has been held for `max_hold`, kr ends the tree and the slot goes back.
 //!
 //! The decision is a pure function of samples ([`observe`], [`check`]), so tests replay
 //! recorded samples; [`SystemProbe`] reads the real processes.
@@ -27,9 +28,21 @@ pub struct Limits {
     pub max_hold_secs: Option<u64>,
 }
 
+/// A tree must gain 1 s of CPU time per this many seconds of `stall_after` to count as
+/// progress: 1 s per 10 minutes, a sixth of a percent of one core (ADR 0031).
+pub const STALL_SECONDS_PER_CPU_SECOND: u64 = 600;
+
 impl Limits {
     pub fn is_off(&self) -> bool {
         self.stall_after_secs.is_none() && self.max_hold_secs.is_none()
+    }
+
+    /// The CPU time the tree must gain since its last progress for a new one: 1 s for
+    /// a 10-minute `stall_after`, scaled with the window. Zero, so any change counts,
+    /// when there is no stall limit.
+    pub fn min_cpu(&self) -> Duration {
+        let secs = self.stall_after_secs.unwrap_or(0);
+        Duration::from_nanos(secs.saturating_mul(1_000_000_000) / STALL_SECONDS_PER_CPU_SECOND)
     }
 }
 
@@ -38,9 +51,19 @@ impl Limits {
 pub struct Sample {
     /// The tree's processes, sorted.
     pub pids: Vec<u32>,
-    /// Their CPU time added up, in the system's own unit (nanoseconds on Intel, Mach
-    /// ticks on Apple silicon). Only compared, never shown.
+    /// Their CPU time added up, in nanoseconds. (Before ADR 0031 it was the system's
+    /// own unit, Mach ticks on Apple silicon; a record from then and a sample now
+    /// differ, which only counts as one progress.)
     pub cpu: u64,
+}
+
+impl Sample {
+    /// Whether this sample shows progress over `since`: other processes, or at least
+    /// `min_cpu` more CPU time. A total that only creeps up is not progress.
+    pub fn moved_from(&self, since: &Sample, min_cpu: Duration) -> bool {
+        let min = u64::try_from(min_cpu.as_nanos()).unwrap_or(u64::MAX);
+        self.pids != since.pids || self.cpu.saturating_sub(since.cpu) >= min.max(1)
+    }
 }
 
 /// The last time the tree was seen making progress, and what it looked like then.
@@ -81,11 +104,18 @@ pub struct Over {
     pub no_progress: Duration,
 }
 
-/// The progress after `sample`: unchanged if the tree looks the same as at the last
-/// progress, else a new progress at `now`.
-pub fn observe(last: Option<&Progress>, sample: Sample, now: Timestamp) -> Progress {
+/// The progress after `sample`: unchanged unless the tree moved since the last
+/// progress (see [`Sample::moved_from`]), else a new progress at `now`. Compared with
+/// the last progress, not the last sample, so CPU time that creeps up a little each
+/// second adds up until it reaches `min_cpu`.
+pub fn observe(
+    last: Option<&Progress>,
+    sample: Sample,
+    now: Timestamp,
+    min_cpu: Duration,
+) -> Progress {
     match last {
-        Some(p) if p.sample == sample => p.clone(),
+        Some(p) if !sample.moved_from(&p.sample, min_cpu) => p.clone(),
         _ => Progress { sample, at: now },
     }
 }
@@ -120,10 +150,16 @@ pub fn check(
 }
 
 /// How long the tree has made no progress, judged from a stored progress and a fresh
-/// sample. A different sample means it moved since the progress was written.
-pub fn no_progress_for(stored: &Progress, sample: Option<&Sample>, now: Timestamp) -> Duration {
+/// sample. A sample that moved from it (see [`Sample::moved_from`]) means progress
+/// since the record was written.
+pub fn no_progress_for(
+    stored: &Progress,
+    sample: Option<&Sample>,
+    now: Timestamp,
+    min_cpu: Duration,
+) -> Duration {
     match sample {
-        Some(s) if *s != stored.sample => Duration::ZERO,
+        Some(s) if s.moved_from(&stored.sample, min_cpu) => Duration::ZERO,
         _ => since(now, stored.at),
     }
 }
@@ -302,7 +338,36 @@ mod sys {
                 size,
             )
         };
-        (n == size).then(|| info.pti_total_user + info.pti_total_system)
+        let ticks = u128::from(info.pti_total_user + info.pti_total_system);
+        let (numer, denom) = timebase();
+        (n == size).then(|| u64::try_from(ticks * numer / denom).unwrap_or(u64::MAX))
+    }
+
+    /// `mach_timebase_info_data_t` from `<mach/mach_time.h>`; declared here because
+    /// libc's binding is deprecated in favour of a whole crate for one call.
+    #[repr(C)]
+    struct Timebase {
+        numer: u32,
+        denom: u32,
+    }
+
+    unsafe extern "C" {
+        fn mach_timebase_info(info: *mut Timebase) -> libc::c_int;
+    }
+
+    /// Mach ticks to nanoseconds: 125/3 on Apple silicon, 1/1 on Intel.
+    fn timebase() -> (u128, u128) {
+        static TIMEBASE: std::sync::OnceLock<(u128, u128)> = std::sync::OnceLock::new();
+        *TIMEBASE.get_or_init(|| {
+            let mut info = Timebase { numer: 0, denom: 0 };
+            // SAFETY: writes the struct it is given.
+            let ok = unsafe { mach_timebase_info(&mut info) } == 0;
+            if ok && info.numer > 0 && info.denom > 0 {
+                (u128::from(info.numer), u128::from(info.denom))
+            } else {
+                (1, 1)
+            }
+        })
     }
 }
 
@@ -344,8 +409,13 @@ mod sys {
             .collect()
     }
 
+    /// utime + stime, clock ticks converted to nanoseconds.
     pub fn cpu(pid: u32) -> Option<u64> {
-        Some(field(pid, 11)? + field(pid, 12)?)
+        // SAFETY: plain sysconf(3).
+        let hz = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) })
+            .ok()
+            .filter(|h| *h > 0)?;
+        Some((field(pid, 11)? + field(pid, 12)?).saturating_mul(1_000_000_000 / hz))
     }
 
     /// proc(5) field 22, starttime.
@@ -374,7 +444,7 @@ mod tests {
         let mut progress: Option<Progress> = None;
         for (minute, s) in samples.iter().enumerate() {
             let now = at(minute as i64 * 60);
-            let p = observe(progress.as_ref(), s.clone(), now);
+            let p = observe(progress.as_ref(), s.clone(), now, limits.min_cpu());
             if let Some(over) = check(&limits, at(0), &p, now) {
                 return Some((minute as i64, over));
             }
@@ -401,7 +471,7 @@ mod tests {
 
     #[test]
     fn a_tree_that_keeps_computing_is_never_over() {
-        let samples: Vec<Sample> = (0..60).map(|m| sample(&[100], 1_000 * m)).collect();
+        let samples: Vec<Sample> = (0..60).map(|m| sample(&[100], 60 * SECOND * m)).collect();
         assert_eq!(replay(STALL_10M, &samples), None);
     }
 
@@ -416,8 +486,8 @@ mod tests {
 
     #[test]
     fn the_stall_clock_starts_at_the_last_progress() {
-        let mut samples: Vec<Sample> = (0..5).map(|m| sample(&[100], m)).collect();
-        samples.extend(vec![sample(&[100], 4); 20]);
+        let mut samples: Vec<Sample> = (0..5).map(|m| sample(&[100], m * SECOND)).collect();
+        samples.extend(vec![sample(&[100], 4 * SECOND); 20]);
         let (minute, over) = replay(STALL_10M, &samples).unwrap();
         assert_eq!(minute, 14, "last progress at minute 4");
         assert_eq!(over.held, Duration::from_secs(14 * 60));
@@ -429,7 +499,7 @@ mod tests {
             stall_after_secs: Some(600),
             max_hold_secs: Some(30 * 60),
         };
-        let samples: Vec<Sample> = (0..60).map(|m| sample(&[100], m)).collect();
+        let samples: Vec<Sample> = (0..60).map(|m| sample(&[100], 60 * SECOND * m)).collect();
         let (minute, over) = replay(limits, &samples).unwrap();
         assert_eq!(minute, 30);
         assert_eq!(over.reason, Reason::MaxHold);
@@ -449,18 +519,77 @@ mod tests {
         };
         let still = sample(&[100], 9);
         let moved = sample(&[100], 10);
+        let any = Duration::ZERO;
         assert_eq!(
-            no_progress_for(&stored, Some(&still), at(300)),
+            no_progress_for(&stored, Some(&still), at(300), any),
             Duration::from_secs(300)
         );
         assert_eq!(
-            no_progress_for(&stored, Some(&moved), at(300)),
+            no_progress_for(&stored, Some(&moved), at(300), any),
             Duration::ZERO
         );
         assert_eq!(
-            no_progress_for(&stored, None, at(300)),
+            no_progress_for(&stored, None, at(300), any),
             Duration::from_secs(300)
         );
+        // With a CPU threshold, a little more CPU time is not progress.
+        assert_eq!(
+            no_progress_for(&stored, Some(&moved), at(300), Duration::from_secs(1)),
+            Duration::from_secs(300)
+        );
+    }
+
+    const SECOND: u64 = 1_000_000_000;
+
+    #[test]
+    fn the_cpu_threshold_is_one_second_per_ten_minutes_of_stall_limit() {
+        assert_eq!(STALL_10M.min_cpu(), Duration::from_secs(1));
+        let two_seconds = Limits {
+            stall_after_secs: Some(2),
+            max_hold_secs: None,
+        };
+        assert_eq!(
+            two_seconds.min_cpu(),
+            Duration::from_nanos(2 * SECOND / 600)
+        );
+        assert_eq!(Limits::default().min_cpu(), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_wedged_tree_whose_cpu_time_creeps_is_over_the_stall_limit() {
+        // #99: swiftpm-testing-helper hung in teardown, CPU time 0:51.17 -> 0:51.33 over
+        // about 40 minutes: 4 ms a minute, never quite zero.
+        let samples: Vec<Sample> = (0..60)
+            .map(|m| sample(&[3034, 8416, 86776], 51_170_000_000 + 4_000_000 * m))
+            .collect();
+        let (minute, over) = replay(STALL_10M, &samples).unwrap();
+        assert_eq!(minute, 10);
+        assert_eq!(over.reason, Reason::Stall);
+        assert_eq!(over.no_progress, Duration::from_secs(600));
+    }
+
+    #[test]
+    fn creeping_cpu_adds_up_from_the_last_progress() {
+        // 150 ms a minute: the 1 s threshold is reached at minute 7, which is progress;
+        // each step alone would never be.
+        let samples: Vec<Sample> = (0..60).map(|m| sample(&[100], 150_000_000 * m)).collect();
+        assert_eq!(replay(STALL_10M, &samples), None);
+    }
+
+    #[test]
+    fn a_tree_just_under_the_threshold_per_window_is_over_it() {
+        // 90 ms a minute: 0.9 s per 10 minutes.
+        let samples: Vec<Sample> = (0..30).map(|m| sample(&[100], 90_000_000 * m)).collect();
+        let (minute, over) = replay(STALL_10M, &samples).unwrap();
+        assert_eq!(minute, 10);
+        assert_eq!(over.reason, Reason::Stall);
+    }
+
+    #[test]
+    fn a_slow_but_working_tree_is_never_over() {
+        // A test run starved by load: 10 s of CPU a minute.
+        let samples: Vec<Sample> = (0..60).map(|m| sample(&[100], 10 * SECOND * m)).collect();
+        assert_eq!(replay(STALL_10M, &samples), None);
     }
 
     #[test]

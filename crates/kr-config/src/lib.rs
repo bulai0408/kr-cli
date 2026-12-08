@@ -98,11 +98,14 @@ pub struct Hold {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HoldLimits {
-    /// Take the slot back when the holder's whole process tree has used no CPU for this
-    /// long. Default: "10m" for build and light, "off" for sim (simulator processes are
-    /// not in kr's process tree, so a UI test can be busy while the tree is still).
+    /// Take the slot back when the holder's whole process tree has made no progress for
+    /// this long: no process started or ended, and less than 1 s of CPU per 10 minutes
+    /// of this window. Default: "10m" for build and light, "off" for sim (simulator
+    /// processes are not in kr's process tree, so a UI test can be busy while the tree
+    /// is still).
     pub stall_after: Option<String>,
-    /// Take the slot back after it has been held this long. Default: "off".
+    /// Take the slot back after it has been held this long. Default: "1h30m" for
+    /// light, "off" for build and sim.
     pub max_hold: Option<String>,
 }
 
