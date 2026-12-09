@@ -1,7 +1,8 @@
 //! Watching the command that holds a slot (ADR 0030).
 //!
 //! A holder's command is its process group plus every descendant of the group's
-//! members. Each sample lists those processes and adds up their CPU time. The tree has
+//! members, including those launchd adopted after their parent exited (#104). Each
+//! sample lists those processes and adds up their CPU time. The tree has
 //! made progress when the list changed since the last progress, or the total grew by
 //! at least [`Limits::min_cpu`] (1 s per 10 minutes of `stall_after`, ADR 0031): a
 //! process that started or ended counts as progress, so a test runner that keeps
@@ -55,6 +56,11 @@ pub struct Sample {
     /// own unit, Mach ticks on Apple silicon; a record from then and a sample now
     /// differ, which only counts as one progress.)
     pub cpu: u64,
+    /// Their unique IDs, sorted: the kernel's 64-bit process IDs that are never
+    /// reused while the system runs. The next sample uses them to find processes
+    /// launchd adopted from the tree. Empty off macOS and in records of kr before #104.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ids: Vec<u64>,
 }
 
 impl Sample {
@@ -170,8 +176,9 @@ fn since(now: Timestamp, then: Timestamp) -> Duration {
 
 /// Reads process trees.
 pub trait Probe {
-    /// The tree of process group `pgid`; `None` when the group has no processes left.
-    fn sample(&self, pgid: u32) -> Option<Sample>;
+    /// The tree of process group `pgid`; `None` when it has no processes left. `last`
+    /// is the tree as last sampled, to find the processes launchd adopted from it.
+    fn sample(&self, pgid: u32, last: Option<&Sample>) -> Option<Sample>;
 }
 
 /// The processes of this machine.
@@ -179,8 +186,22 @@ pub trait Probe {
 pub struct SystemProbe;
 
 impl Probe for SystemProbe {
-    fn sample(&self, pgid: u32) -> Option<Sample> {
+    /// A process that left the group, and the parent chain too when its parent exited
+    /// (`swift test` workers, daemons that call `setsid`), is still found through
+    /// launchd: it belongs to the tree when it, or the parent it was forked from, was
+    /// in the last sample. The kernel keeps a process's parent unique ID after
+    /// adoption. Not found: a process whose parent forked it and exited between two
+    /// samples, a second apart, since kr never saw that parent.
+    fn sample(&self, pgid: u32, last: Option<&Sample>) -> Option<Sample> {
         let mut pids = sys::group(pgid);
+        if let Some(last) = last.filter(|l| !l.ids.is_empty()) {
+            let known = |id: u64| last.ids.binary_search(&id).is_ok();
+            for adopted in sys::adopted() {
+                if (known(adopted.id) || known(adopted.parent_id)) && !pids.contains(&adopted.pid) {
+                    pids.push(adopted.pid);
+                }
+            }
+        }
         let mut i = 0;
         while i < pids.len() {
             for child in sys::children(pids[i]) {
@@ -195,7 +216,9 @@ impl Probe for SystemProbe {
         }
         let cpu = pids.iter().filter_map(|p| sys::cpu(*p)).sum();
         pids.sort_unstable();
-        Some(Sample { pids, cpu })
+        let mut ids: Vec<u64> = pids.iter().filter_map(|p| sys::unique_id(*p)).collect();
+        ids.sort_unstable();
+        Some(Sample { pids, cpu, ids })
     }
 }
 
@@ -245,41 +268,110 @@ pub fn signal_tree(group: Option<u32>, pids: &[u32], signal: libc::c_int) {
     }
 }
 
-/// SIGKILL for what is left of a tree kr sent SIGTERM to: the tree sampled again now,
-/// plus the processes of `snapshot` that still run (they may have left the tree). The
-/// group itself is signalled only while it has processes, since an empty group's ID
-/// can be given to another group.
-pub fn kill_rest(probe: &dyn Probe, pgid: u32, snapshot: &[(u32, u64)]) {
+/// SIGKILL for what is left of a tree kr sent SIGTERM to: the tree sampled again now
+/// (`last` as in [`Probe::sample`]), plus the processes of `snapshot` that still run
+/// (they may have left the tree). The group itself is signalled only while it has
+/// processes, since an empty group's ID can be given to another group.
+pub fn kill_rest(probe: &dyn Probe, pgid: u32, last: &Sample, snapshot: &[(u32, u64)]) {
     let mut pids = still_running(snapshot);
-    let group = probe.sample(pgid).map(|s| {
+    if let Some(s) = probe.sample(pgid, Some(last)) {
         pids.extend(s.pids);
-        pgid
-    });
+    }
+    let group = (!sys::group(pgid).is_empty()).then_some(pgid);
     pids.sort_unstable();
     pids.dedup();
     signal_tree(group, &pids, libc::SIGKILL);
 }
 
-/// Ends the tree of a command whose kr is gone: SIGTERM, then SIGKILL to whatever is
-/// left after `grace`. The caller has checked that group `pgid` is still the one kr
-/// recorded. Returns once the group has no processes or after the SIGKILL.
-pub fn end_tree(probe: &dyn Probe, pgid: u32, pids: &[u32], grace: Duration) {
-    let snapshot = snapshot(pids);
-    signal_tree(Some(pgid), pids, libc::SIGTERM);
+/// Ends the tree of a command whose kr is gone, as last sampled: SIGTERM, then SIGKILL
+/// to whatever is left after `grace`. The caller has checked that group `pgid` is
+/// still the one kr recorded. Returns once the tree has no processes or after the
+/// SIGKILL.
+pub fn end_tree(probe: &dyn Probe, pgid: u32, last: &Sample, grace: Duration) {
+    let snapshot = snapshot(&last.pids);
+    signal_tree(Some(pgid), &last.pids, libc::SIGTERM);
     let deadline = std::time::Instant::now() + grace;
     while std::time::Instant::now() < deadline {
-        if probe.sample(pgid).is_none() && still_running(&snapshot).is_empty() {
+        if probe.sample(pgid, Some(last)).is_none() && still_running(&snapshot).is_empty() {
             return;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    kill_rest(probe, pgid, &snapshot);
+    kill_rest(probe, pgid, last, &snapshot);
 }
 
 #[cfg(target_os = "macos")]
 mod sys {
     const PROC_PGRP_ONLY: u32 = 2;
     const PROC_PPID_ONLY: u32 = 6;
+    /// `PROC_PIDT_BSDINFOWITHUNIQID` from XNU's `sys/proc_info.h` (private in the SDK).
+    const PROC_PIDT_BSDINFOWITHUNIQID: libc::c_int = 18;
+    const LAUNCHD: u32 = 1;
+
+    /// `struct proc_uniqidentifierinfo`.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct UniqueIds {
+        uuid: [u8; 16],
+        unique_id: u64,
+        parent_unique_id: u64,
+        id_version: i32,
+        original_parent_id_version: i32,
+        reserved: [u64; 2],
+    }
+
+    /// `struct proc_bsdinfowithuniqid`.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct BsdInfoWithIds {
+        bsd: libc::proc_bsdinfo,
+        ids: UniqueIds,
+    }
+
+    fn info(pid: u32) -> Option<BsdInfoWithIds> {
+        // SAFETY: plain data; all zeros is a valid value.
+        let mut info: BsdInfoWithIds = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<BsdInfoWithIds>() as libc::c_int;
+        // SAFETY: the buffer is a properly sized, writable proc_bsdinfowithuniqid.
+        let n = unsafe {
+            libc::proc_pidinfo(
+                libc::c_int::try_from(pid).ok()?,
+                PROC_PIDT_BSDINFOWITHUNIQID,
+                0,
+                (&mut info as *mut BsdInfoWithIds).cast(),
+                size,
+            )
+        };
+        (n == size).then_some(info)
+    }
+
+    pub fn unique_id(pid: u32) -> Option<u64> {
+        info(pid).map(|i| i.ids.unique_id)
+    }
+
+    pub struct Adopted {
+        pub pid: u32,
+        pub id: u64,
+        pub parent_id: u64,
+    }
+
+    /// This user's processes whose parent is launchd, with their unique ID and the
+    /// unique ID of the process that forked them.
+    pub fn adopted() -> Vec<Adopted> {
+        // SAFETY: getuid has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        list(PROC_PPID_ONLY, LAUNCHD)
+            .into_iter()
+            .filter_map(|pid| {
+                let i = info(pid)?;
+                (i.bsd.pbi_uid == uid && i.bsd.pbi_ppid == LAUNCHD).then_some(Adopted {
+                    pid,
+                    id: i.ids.unique_id,
+                    parent_id: i.ids.parent_unique_id,
+                })
+            })
+            .collect()
+    }
 
     fn list(kind: u32, arg: u32) -> Vec<u32> {
         // SAFETY: a null buffer asks for the size needed.
@@ -409,6 +501,21 @@ mod sys {
             .collect()
     }
 
+    /// Linux has no unique process IDs; adopted processes are not followed there.
+    pub fn unique_id(_pid: u32) -> Option<u64> {
+        None
+    }
+
+    pub struct Adopted {
+        pub pid: u32,
+        pub id: u64,
+        pub parent_id: u64,
+    }
+
+    pub fn adopted() -> Vec<Adopted> {
+        Vec::new()
+    }
+
     /// utime + stime, clock ticks converted to nanoseconds.
     pub fn cpu(pid: u32) -> Option<u64> {
         // SAFETY: plain sysconf(3).
@@ -436,6 +543,7 @@ mod tests {
         Sample {
             pids: pids.to_vec(),
             cpu,
+            ids: Vec::new(),
         }
     }
 
@@ -602,12 +710,12 @@ mod tests {
             .unwrap();
         let pgid = child.id();
         std::thread::sleep(Duration::from_millis(300));
-        let first = SystemProbe.sample(pgid).unwrap();
+        let first = SystemProbe.sample(pgid, None).unwrap();
         assert_eq!(first.pids, vec![pgid]);
         std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(SystemProbe.sample(pgid).unwrap(), first);
+        assert_eq!(SystemProbe.sample(pgid, Some(&first)).unwrap(), first);
         child.kill().unwrap();
         child.wait().unwrap();
-        assert_eq!(SystemProbe.sample(pgid), None);
+        assert_eq!(SystemProbe.sample(pgid, Some(&first)), None);
     }
 }

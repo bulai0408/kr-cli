@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use clap::Args;
 use jiff::Timestamp;
 use kr_events::{Event, EventKind, RunId};
-use kr_resource::hold::{self as tree, Limits, Over, Probe, Progress, SystemProbe};
+use kr_resource::hold::{self as tree, Limits, Over, Probe, Progress, Sample, SystemProbe};
 use kr_resource::{Resource, Slot};
 use serde_json::json;
 
@@ -191,6 +191,8 @@ pub(crate) struct Reclaim {
 /// time) and how many processes it had, and when SIGTERM went.
 struct Ending {
     over: Over,
+    /// The tree when kr sent SIGTERM.
+    term_sample: Sample,
     snapshot: Vec<(u32, u64)>,
     processes: usize,
     since: Instant,
@@ -264,6 +266,7 @@ pub(crate) fn run_command(
                 .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
             let Some(Ending {
                 over,
+                term_sample,
                 snapshot,
                 processes,
                 ..
@@ -275,7 +278,7 @@ pub(crate) fn run_command(
                 });
             };
             // The leader is gone; end what is left of its tree.
-            tree::kill_rest(&probe, child.id(), &snapshot);
+            tree::kill_rest(&probe, child.id(), &term_sample, &snapshot);
             return Ok(Finished {
                 code: hold::EXIT_RECLAIMED,
                 reclaimed: Some(Reclaim { over, processes }),
@@ -287,19 +290,22 @@ pub(crate) fn run_command(
             unsafe { libc::kill(-pgid, signal as libc::c_int) };
         }
         if let Some(Ending {
-            snapshot, since, ..
+            term_sample,
+            snapshot,
+            since,
+            ..
         }) = &ending
         {
             if !killed && since.elapsed() >= hold::GRACE {
                 killed = true;
                 // Sampled again: a process from the SIGTERM sample may be gone and its
                 // ID given to another.
-                tree::kill_rest(&probe, child.id(), snapshot);
+                tree::kill_rest(&probe, child.id(), term_sample, snapshot);
             }
         } else if progress.is_none() || sampled.elapsed() >= SAMPLE_EVERY {
             sampled = Instant::now();
             let mut moving = false;
-            if let Some(sample) = probe.sample(child.id()) {
+            if let Some(sample) = probe.sample(child.id(), progress.as_ref().map(|p| &p.sample)) {
                 let now = Timestamp::now();
                 let next = tree::observe(progress.as_ref(), sample, now, limits.min_cpu());
                 moving = progress.as_ref() != Some(&next);
@@ -310,6 +316,7 @@ pub(crate) fn run_command(
                     tree::signal_tree(Some(child.id()), &next.sample.pids, libc::SIGTERM);
                     ending = Some(Ending {
                         over,
+                        term_sample: next.sample.clone(),
                         snapshot,
                         processes: next.sample.pids.len(),
                         since: Instant::now(),

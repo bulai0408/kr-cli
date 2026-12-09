@@ -46,8 +46,9 @@ estimates a wait longer than your tool's timeout, start kr lock in the backgroun
 poll it instead of letting the timeout kill it.
 kr takes a slot back from a stuck or overlong holder (ADR 0030, 0031). Stuck: for
 `--stall-after` (default 10m for build and light, off for sim) the command's whole
-process tree started or ended no process and used less than 1s of CPU per 10m of
-that window. Overlong: held for `--max-hold` (default 1h30m for light, off for build
+process tree (including descendants launchd adopted after their parent exited,
+ADR 0032) started or ended no process and used less than 1s of CPU per 10m of that
+window. Overlong: held for `--max-hold` (default 1h30m for light, off for build
 and sim). Machine
 defaults live under `[hold.<resource>]`; each flag takes a duration or `off`. kr
 ends the tree (SIGTERM, SIGKILL 5s later), gives the slot back and exits 124 with
