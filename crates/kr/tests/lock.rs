@@ -1248,6 +1248,82 @@ fn a_holder_whose_cpu_time_only_creeps_is_ended_as_stalled() {
     assert_eq!(r[0]["reason"], "stall");
 }
 
+/// A script that starts a process in a session of its own and lets it be adopted by
+/// launchd: its parent exits after 2 s, so it is no longer a descendant of the command
+/// by parent ID. (kr finds it through a parent it sampled, once a second.) It writes
+/// `orphan <pid>` to $LOG, then runs `work` (Perl).
+fn start_orphan(work: &str) -> String {
+    format!(
+        "perl -MPOSIX -e 'if (fork) {{ sleep 2; exit 0 }} POSIX::setsid(); \
+         open(my $f, \">>\", $ENV{{LOG}}); print $f \"orphan $$\\n\"; close $f; {work}' </dev/null >/dev/null 2>&1"
+    )
+}
+
+fn orphan_pid(m: &Machine) -> i32 {
+    m.lines()
+        .iter()
+        .find_map(|l| l.strip_prefix("orphan ")?.parse().ok())
+        .unwrap()
+}
+
+fn alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+#[test]
+fn an_adopted_descendant_in_its_own_session_that_burns_cpu_is_progress() {
+    // #104: the test runner's workers can leave the command's group, session and
+    // parent chain; their CPU time is still the command's.
+    let m = Machine::new();
+    let burn = start_orphan("my $t = time + 12; 1 while time < $t");
+    let holder = lock_with(
+        &m,
+        "light",
+        "adopted",
+        &["--stall-after", "2s"],
+        &format!("{burn}; echo started >> \"$LOG\"; exec sleep 6"),
+    );
+    m.wait_for_line("started");
+    let orphan = orphan_pid(&m);
+    let (code, stderr) = finish_with_stderr(holder, Duration::from_secs(30));
+    // SAFETY: plain kill(2) on the process this test started.
+    unsafe { libc::kill(orphan, libc::SIGKILL) };
+    assert_eq!(
+        code, 0,
+        "the leader waited while its descendant worked: {stderr}"
+    );
+    assert!(reclaimed(&m).is_empty());
+}
+
+#[test]
+fn a_stall_ends_descendants_that_left_the_group_and_the_parent_chain() {
+    let m = Machine::new();
+    let idle = start_orphan("sleep 60");
+    let holder = lock_with(
+        &m,
+        "light",
+        "adopted-stuck",
+        &["--stall-after", "2s"],
+        &format!("{idle}; echo started >> \"$LOG\"; exec sleep 60"),
+    );
+    m.wait_for_line("started");
+    let orphan = orphan_pid(&m);
+    let (code, stderr) = finish_with_stderr(holder, Duration::from_secs(30));
+    let left = alive(orphan);
+    if left {
+        // SAFETY: plain kill(2) on the process this test started.
+        unsafe { libc::kill(orphan, libc::SIGKILL) };
+    }
+    assert_eq!(code, 124, "{stderr}");
+    assert!(
+        !left,
+        "the adopted descendant must be ended with its command"
+    );
+    let r = reclaimed(&m);
+    assert_eq!(r[0]["processes"], 2, "sleep and the orphan: {r:?}");
+}
+
 #[test]
 fn a_holder_that_works_within_its_limits_keeps_its_exit_code() {
     let m = Machine::new();
