@@ -76,6 +76,33 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "build username"):
                 self.check_bytes(b"synthetic-build-user\n")
 
+    def signed_binary(self, name):
+        """A real Mach-O, ad-hoc signed by the linker with identifier `name`-<hash>."""
+        source = self.root / "main.c"
+        source.write_text("int main(void) { return 0; }\n")
+        built = self.root / name
+        subprocess.run(["cc", "-o", str(built), str(source)], check=True)
+        return built.read_bytes()
+
+    def test_username_bytes_among_the_signature_hashes_are_allowed(self):
+        # v0.1.8: the 3-letter build username matched 3 random bytes of a page hash.
+        original_output = release.output
+
+        def output(*args, **kwargs):
+            if args == ("id", "-un"):
+                return "qzx\n"
+            return original_output(*args, **kwargs)
+
+        data = bytearray(self.signed_binary("tool"))
+        start, size = release.code_signature(bytes(data))
+        self.assertGreater(size, 64)
+        data[start + size - 8:start + size - 5] = b"qzx"
+        with patch.object(release, "output", side_effect=output):
+            self.check_bytes(bytes(data))
+            # The signature's own text, its identifier here, is still checked.
+            with self.assertRaisesRegex(ValueError, "build username"):
+                self.check_bytes(self.signed_binary("qzxtool"))
+
     def fake_binary(self, init=False, config=False):
         commands = ["skill", "setup", "doctor", "check", "decide"]
         if init:

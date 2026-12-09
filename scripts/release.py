@@ -30,6 +30,51 @@ def output(*args, **kwargs):
     return run(*args, stdout=subprocess.PIPE, **kwargs).stdout
 
 
+MH_MAGIC_64 = 0xFEEDFACF
+LC_CODE_SIGNATURE = 0x1D
+
+
+def code_signature(data):
+    """(offset, size) of a 64-bit Mach-O's code signature, or (0, 0)."""
+    if len(data) < 32 or int.from_bytes(data[:4], "little") != MH_MAGIC_64:
+        return 0, 0
+    ncmds = int.from_bytes(data[16:20], "little")
+    at = 32
+    for _ in range(ncmds):
+        cmd = int.from_bytes(data[at:at + 4], "little")
+        size = int.from_bytes(data[at + 4:at + 8], "little")
+        if cmd == LC_CODE_SIGNATURE:
+            return (int.from_bytes(data[at + 8:at + 12], "little"),
+                    int.from_bytes(data[at + 12:at + 16], "little"))
+        if size < 8:
+            break
+        at += size
+    return 0, 0
+
+
+SIGNATURE_TEXT_FIELDS = ("Identifier", "TeamIdentifier", "Authority", "Signature", "Format")
+
+
+def signature_text(binary):
+    """The text a code signature carries, as `codesign -d` reports it. `strings -a` skips
+    the signature, and its hash lines are left out: hex digits, not text."""
+    shown = subprocess.run(["codesign", "-d", "--verbose=4", str(binary)],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                           errors="replace", check=False).stdout
+    return "".join(line + "\n" for line in shown.splitlines()
+                   if line.split("=", 1)[0] in SIGNATURE_TEXT_FIELDS)
+
+
+def without_signature_hashes(data):
+    """The binary with its code signature zeroed for raw byte matching. The signature is
+    mostly page hashes, random bytes in which a short term matches by chance (v0.1.8);
+    its text is checked through [`signature_text`]."""
+    start, size = code_signature(data)
+    if not size or start + size > len(data):
+        return data
+    return data[:start] + bytes(size) + data[start + size:]
+
+
 def privacy_check(binary, deny_file):
     if not deny_file or not Path(deny_file).is_file():
         raise ValueError("Set KR46_DENY_FILE to a private UTF-8 file with one blocked term per line.")
@@ -37,8 +82,8 @@ def privacy_check(binary, deny_file):
              if line.strip() and not line.startswith("#")]
     if not terms:
         raise ValueError("KR46_DENY_FILE must contain blocked terms (names and known team IDs).")
-    strings = output("strings", "-a", str(binary))
-    raw = Path(binary).read_bytes()
+    strings = output("strings", "-a", str(binary)) + signature_text(binary)
+    raw = without_signature_hashes(Path(binary).read_bytes())
     rules = {
         "local user path": r"/(?:Users|home)/",
         "Cargo registry path": r"\.cargo/registry/",
