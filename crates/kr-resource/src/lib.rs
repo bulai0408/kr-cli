@@ -392,7 +392,8 @@ impl Pool {
             let Some(limits) = holder.limits.filter(|l| !l.is_off()) else {
                 continue;
             };
-            let Some(sample) = probe.sample(pgid) else {
+            let last = holder.progress.as_ref().map(|p| &p.sample);
+            let Some(sample) = probe.sample(pgid, last) else {
                 continue; // the command is gone, so the slot is free
             };
             let now = Timestamp::now();
@@ -406,7 +407,7 @@ impl Pool {
             let Some(over) = hold::check(&limits, holder.started, &progress, now) else {
                 continue;
             };
-            hold::end_tree(probe, pgid, &progress.sample.pids, grace);
+            hold::end_tree(probe, pgid, &progress.sample, grace);
             reclaimed.push(Reclaimed {
                 resource: res,
                 slot: index,

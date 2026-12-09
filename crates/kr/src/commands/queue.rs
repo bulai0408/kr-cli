@@ -189,7 +189,9 @@ fn view(status: &Status, avg: Option<Duration>, now: Timestamp) -> Value {
                 // Judged against a fresh sample: an orphan's record is only updated
                 // while someone waits, and a live holder writes at most every 5 s.
                 let still = holder.progress.as_ref().map(|p| {
-                    let sample = holder.child_pid.and_then(|pgid| SystemProbe.sample(pgid));
+                    let sample = holder
+                        .child_pid
+                        .and_then(|pgid| SystemProbe.sample(pgid, Some(&p.sample)));
                     no_progress_for(p, sample.as_ref(), now, limits.min_cpu())
                 });
                 v["no_progress_seconds"] = json!(still.map(|d| d.as_secs()));
