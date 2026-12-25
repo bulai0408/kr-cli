@@ -49,6 +49,8 @@ fn main() -> Result<()> {
         timed_out: out.timed_out,
         duration_ms: None,
         panics: false,
+        repeats: false,
+        until: None,
         writes: Vec::new(),
     };
     let home = std::env::var("HOME").unwrap_or_default();

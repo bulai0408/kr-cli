@@ -360,3 +360,25 @@ fn a_waiter_that_polls_without_a_pause_is_still_asked_whether_to_go_on() {
     let queue = std::fs::read_dir(dir.path().join("native-build.queue")).unwrap();
     assert_eq!(queue.count(), 0, "the ticket goes with the wait");
 }
+
+#[test]
+fn a_share_is_had_only_while_this_process_holds_it() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let lock = dir.path().join("native-build.lock");
+    assert!(bridge(dir.path()).try_share().is_none());
+    let guard = bridge(dir.path()).acquire("kr-run", |_| {}).unwrap();
+    let share = bridge(dir.path()).try_share().unwrap();
+    drop(guard);
+    assert!(lock.exists(), "the share still holds it");
+    drop(share);
+    assert!(!lock.exists());
+    // Somebody else's is not to be shared, and nobody queues for it.
+    let mut other = Command::new("sleep").arg("5").spawn().unwrap();
+    assert!(old_script_takes(dir.path(), other.id()));
+    assert!(bridge(dir.path()).try_share().is_none());
+    other.kill().unwrap();
+    other.wait().unwrap();
+    let queue = std::fs::read_dir(dir.path().join("native-build.queue"));
+    assert_eq!(queue.unwrap().count(), 0);
+}

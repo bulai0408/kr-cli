@@ -39,6 +39,8 @@ pub struct Request<'a> {
     /// Set from outside when the task should stop queueing; it then ends with
     /// [`Unneeded`].
     pub unneeded: Option<&'a AtomicBool>,
+    /// The lane of a `kr run` that asks, for the event.
+    pub lane: Option<usize>,
     announced: bool,
     recorded: bool,
 }
@@ -62,6 +64,7 @@ impl<'a> Request<'a> {
             candidates,
             on_wait: None,
             unneeded: None,
+            lane: None,
             announced: false,
             recorded: false,
         })
@@ -71,6 +74,10 @@ impl<'a> Request<'a> {
     fn exact(&self) -> Option<&'a PoolDevice> {
         let by_kind = self.selection.as_ref().is_none_or(|s| s["by"] == "kind");
         self.candidates.first().copied().filter(|_| !by_kind)
+    }
+
+    pub fn kind(&self) -> &str {
+        self.kind
     }
 
     pub fn wants(&self) -> Wants {

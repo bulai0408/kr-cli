@@ -11,8 +11,9 @@ use clap::Args;
 use jiff::Timestamp;
 use kr_config::{DEFAULT_DEVICE, DEFAULT_TIMEOUT, ProjectConfig};
 use kr_events::{Event, EventKind};
+use kr_resource::Resource;
 use kr_run::Final;
-use kr_run::parts::{PartEnd, PartOf, split, unaccounted};
+use kr_run::parts::{PartEnd, PartOf, most_lanes, split, unaccounted};
 use kr_sim::{Simctl, existing_and_planned};
 use kr_xcode::{Enumeration, XcTestRun, selects};
 use serde_json::json;
@@ -329,15 +330,19 @@ pub(super) struct Listed {
 
 /// Lists the named tests on `device` and splits them into parts. A filter that selects
 /// nothing, or a list kr cannot get, becomes an item that fails and says so. Empty after
-/// a stop signal.
-pub(super) fn plan(s: &Shared<'_>, named: &Named, device: (&str, &str)) -> Result<Vec<Part>> {
+/// a stop signal. Also returns how many lanes the run may use for them.
+pub(super) fn plan(
+    s: &Shared<'_>,
+    named: &Named,
+    device: (&str, &str),
+) -> Result<(Vec<Part>, usize)> {
     let listed = match list(s, named, device) {
         Ok(listed) => listed,
         Err(_) if kr_exec::stop_signal().is_some() => {
             for part in named.unlisted() {
                 end_part(s, &part, PartEnd::Interrupted)?;
             }
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 1));
         }
         Err(e) => Err(format!("{e:#}")),
     };
@@ -371,14 +376,17 @@ pub(super) fn plan(s: &Shared<'_>, named: &Named, device: (&str, &str)) -> Resul
         };
         known.unwrap_or_else(|| median(alike().map(|(_, d)| *d)).unwrap_or(UNKNOWN))
     };
-    let lanes = 1;
-    let planned = split(
-        items
-            .iter()
-            .map(|item| item.only.iter().map(|t| (t.clone(), estimate(t))).collect())
-            .collect(),
-        lanes,
-    );
+    let tests: Vec<Vec<(String, Duration)>> = items
+        .iter()
+        .map(|item| item.only.iter().map(|t| (t.clone(), estimate(t))).collect())
+        .collect();
+    // Of one device that was asked for by name, the pool has just that; a real one has none.
+    let pool = s.pool.get().map_or(&[][..], |pool| pool);
+    let devices = kr_sim::candidates(pool, &named.kind).len();
+    let capacity = s.loaded.capacity(Resource::Sim, s.runner)? as usize;
+    let total = tests.iter().flatten().map(|t| t.1).sum();
+    let lanes = most_lanes(capacity, devices, total);
+    let planned = split(tests, lanes);
     let once = s.listed.set(Listed {
         items: items.iter().map(|i| i.name.clone()).collect(),
         parts: planned.iter().map(|p| (p.of, p.tests.clone())).collect(),
@@ -403,15 +411,13 @@ pub(super) fn plan(s: &Shared<'_>, named: &Named, device: (&str, &str)) -> Resul
             "disabled": disabled,
         }),
     ))?;
-    Ok(planned
-        .into_iter()
-        .map(|p| Part {
-            item: items[p.of.item].clone(),
-            of: p.of,
-            only: p.tests,
-            estimate: Some(p.estimate),
-        })
-        .collect())
+    let parts = planned.into_iter().map(|p| Part {
+        item: items[p.of.item].clone(),
+        of: p.of,
+        only: p.tests,
+        estimate: Some(p.estimate),
+    });
+    Ok((parts.collect(), lanes))
 }
 
 /// What the device lists for the filters, or why it lists nothing.

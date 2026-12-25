@@ -16,7 +16,8 @@ use crate::commands::{human_duration, queue};
 use crate::lease::{Granted, Request, Unneeded};
 use crate::{Ctx, Loaded};
 
-const POLL: Duration = Duration::from_millis(500);
+/// How long whoever waits for a slot or a device sleeps between two looks.
+pub const POLL: Duration = Duration::from_millis(500);
 const LOAD_POLL: Duration = Duration::from_secs(15);
 /// How often a waiter checks orphaned holders against their limits.
 const ORPHAN_CHECK: Duration = Duration::from_secs(5);
@@ -85,6 +86,154 @@ pub fn take_with_device(
     }
     let (taken, device) = taken?;
     Ok((taken, device.expect("a request gets its device")))
+}
+
+/// Takes a `sim` slot and a device that `request` would do with if both are spare: free,
+/// with nobody queueing for a slot, nobody waiting for that device, and no load to wait for.
+/// Never waits and never queues, and holds nothing when it returns `None` (ADR 0035 §3).
+/// `lane` of the run is an extra one.
+pub fn take_spare(
+    ctx: &Ctx,
+    loaded: &Loaded,
+    runner: &dyn Runner,
+    run_id: RunId,
+    task: &str,
+    request: &Request<'_>,
+    lane: usize,
+) -> Result<Option<(Taken, Granted)>> {
+    let res = Resource::Sim;
+    let pool = loaded.pool();
+    let capacity = loaded.capacity(res, runner)?;
+    if spare_device(&pool, capacity, request)?.is_none() {
+        return Ok(None);
+    }
+    // Its other lanes hold the old machine lock for all of them.
+    let legacy = match legacy_lock(loaded) {
+        Some(bridge) => match bridge.try_share() {
+            None => return Ok(None),
+            guard => guard,
+        },
+        None => None,
+    };
+    let policy = &loaded.config.machine.load;
+    let Some(hw) = calm(runner, policy) else {
+        return Ok(None);
+    };
+    let project = loaded.project();
+    let holder = holder(ctx, loaded, task);
+    let Some((slot, device)) = grab_spare(&pool, capacity, &holder, request, |_| {})? else {
+        return Ok(None);
+    };
+    loaded.events().append(&Event::now(
+        run_id,
+        project,
+        EventKind::SlotAcquired,
+        json!({
+            "resource": res, "slot": slot.index(), "task": task, "waited_ms": 0,
+            "load_sample": {
+                "load": hw.load, "pressure": hw.pressure,
+                "threshold": hw.load_threshold(policy.per_core),
+            },
+            "resumed_place": false, "device_wait_ms": 0,
+            "kind": request.kind(), "lane": lane, "extra": true,
+        }),
+    ))?;
+    let taken = Taken {
+        slot,
+        task: task.to_owned(),
+        started: Instant::now(),
+        legacy,
+    };
+    Ok(Some((taken, request.granted(device, Duration::ZERO))))
+}
+
+/// The state of the machine if it is known and no reason to wait.
+fn calm(runner: &dyn Runner, policy: &kr_config::LoadCheck) -> Option<kr_machine::Hardware> {
+    let hw = kr_machine::read_hardware(runner).ok()?;
+    let waits = hw.must_wait(policy.block, policy.per_core).is_some();
+    (!waits).then_some(hw)
+}
+
+/// A device that `request` would do with, free and claimed by nobody, while a slot is free
+/// and nobody queues for one.
+fn spare_device(
+    pool: &kr_resource::Pool,
+    capacity: u32,
+    request: &Request<'_>,
+) -> Result<Option<String>> {
+    let status = pool.status(Resource::Sim, capacity)?;
+    if status.holders.len() >= capacity as usize {
+        return Ok(None);
+    }
+    let wants = request.wants().any_of;
+    for udid in wants.into_iter().filter(|udid| request.is_free(udid)) {
+        if is_unclaimed(pool, capacity, &udid)? {
+            return Ok(Some(udid));
+        }
+    }
+    Ok(None)
+}
+
+/// What [`grab_spare`] has got; others can come in between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    HasDevice,
+    HasBoth,
+}
+
+/// Whether nobody queues for a slot, and nobody who waits for a device would do with this one.
+fn is_unclaimed(pool: &kr_resource::Pool, capacity: u32, udid: &str) -> Result<bool> {
+    let claims = |w: &kr_resource::Waiter| {
+        let wants = w.holder.wants.as_ref();
+        wants.is_some_and(|wants| wants.any_of.iter().any(|other| other == udid))
+    };
+    Ok(pool.status(Resource::Sim, capacity)?.waiters.is_empty()
+        && !pool.aside(Resource::Sim)?.iter().any(claims))
+}
+
+/// Takes a spare device and a slot, or neither. `at` hears of each step.
+fn grab_spare(
+    pool: &kr_resource::Pool,
+    capacity: u32,
+    holder: &Holder,
+    request: &Request<'_>,
+    mut at: impl FnMut(Step),
+) -> Result<Option<(Slot, HeldDevice)>> {
+    let Some(udid) = spare_device(pool, capacity, request)? else {
+        return Ok(None);
+    };
+    let Some(device) = request.try_hold(&udid, holder.project.as_deref(), &holder.task)? else {
+        return Ok(None);
+    };
+    at(Step::HasDevice);
+    let Some(slot) = pool.try_acquire(Resource::Sim, capacity, holder)? else {
+        return Ok(None); // `device` is freed here
+    };
+    at(Step::HasBoth);
+    // Whoever came since found less than there is, and waits: it goes first.
+    Ok(is_unclaimed(pool, capacity, &udid)?.then_some((slot, device)))
+}
+
+/// Who asks for a slot for `task`.
+fn holder(ctx: &Ctx, loaded: &Loaded, task: &str) -> Holder {
+    Holder {
+        project: loaded.project().map(str::to_owned),
+        task: task.to_owned(),
+        pid: std::process::id(),
+        child_pid: None,
+        child_started: None,
+        started: Timestamp::now(),
+        worktree: Some(
+            loaded
+                .project_file
+                .as_deref()
+                .and_then(std::path::Path::parent)
+                .map_or_else(|| ctx.cwd.clone(), std::path::Path::to_owned),
+        ),
+        limits: None,
+        progress: None,
+        wants: None,
+    }
 }
 
 /// Queues for the one slot of the real device `udid`, like [`take`]: a test run on a
@@ -189,22 +338,8 @@ fn take_in(
     let log = loaded.events();
     let project = loaded.project();
     let holder = Holder {
-        project: project.map(str::to_owned),
-        task: task.to_owned(),
-        pid: std::process::id(),
-        child_pid: None,
-        child_started: None,
-        started: Timestamp::now(),
-        worktree: Some(
-            loaded
-                .project_file
-                .as_deref()
-                .and_then(std::path::Path::parent)
-                .map_or_else(|| ctx.cwd.clone(), std::path::Path::to_owned),
-        ),
-        limits: None,
-        progress: None,
         wants: request.as_deref().map(Request::wants),
+        ..holder(ctx, loaded, task)
     };
     log.append(&Event::now(
         run_id,
@@ -329,6 +464,13 @@ fn take_in(
         drop(legacy);
     };
     let mut fields = json!({ "resource": res, "slot": slot.index(), "task": task, "waited_ms": queued.elapsed().as_millis() as u64, "load_sample": sample, "resumed_place": resumed });
+    if let Some(request) = &request {
+        fields["kind"] = json!(request.kind());
+        if let Some(lane) = request.lane {
+            fields["lane"] = json!(lane);
+            fields["extra"] = json!(false);
+        }
+    }
     let granted = request
         .zip(device)
         .map(|(request, held)| request.granted(held, device_wait));
@@ -436,6 +578,19 @@ pub fn concurrency(loaded: &Loaded) -> serde_json::Value {
     })
 }
 
+/// The old machine-wide lock, if the bridge to it is configured.
+fn legacy_lock(loaded: &Loaded) -> Option<LegacyLock> {
+    let legacy = &loaded.config.machine.legacy;
+    let (lock, queue) = legacy.machine_lock.as_ref().zip(legacy.queue.as_ref())?;
+    let poll = legacy.poll.as_deref();
+    let poll = poll
+        .and_then(kr_config::parse_timeout)
+        .unwrap_or(kr_resource::legacy::DEFAULT_POLL);
+    let history = loaded.state_dir.join("legacy-observations.json");
+    let bridge = LegacyLock::new(lock, queue);
+    Some(bridge.with_poll(poll).with_history(history))
+}
+
 /// Takes the old machine-wide lock too, if the bridge is configured (ADR 0009). Calls
 /// `held_up` over and over while it has to wait for it, also behind another lane of this
 /// run; an error from it ends the wait.
@@ -447,18 +602,10 @@ fn machine_lock(
     task: &str,
     held_up: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Option<LegacyGuard>> {
-    let legacy = &loaded.config.machine.legacy;
-    let (Some(lock), Some(queue)) = (&legacy.machine_lock, &legacy.queue) else {
+    let Some(bridge) = legacy_lock(loaded) else {
         return Ok(None);
     };
-    let poll = legacy
-        .poll
-        .as_deref()
-        .and_then(kr_config::parse_timeout)
-        .unwrap_or(kr_resource::legacy::DEFAULT_POLL);
-    let bridge = LegacyLock::new(lock, queue)
-        .with_poll(poll)
-        .with_history(loaded.state_dir.join("legacy-observations.json"));
+    let lock = bridge.lock_dir();
     let start = Instant::now();
     let mut waited_for = None;
     let guard = bridge.acquire_while(
@@ -655,4 +802,218 @@ pub fn watch_children() {
         let owner = active.last().copied().unwrap_or_else(std::process::id);
         kr_resource::legacy::set_owner_pid(owner);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use kr_resource::{Pool, Wants};
+    use kr_sim::{DeviceLocks, PoolDevice};
+
+    use super::*;
+
+    fn device(n: usize) -> PoolDevice {
+        PoolDevice {
+            kind: "default".into(),
+            name: format!("Verify-{n}"),
+            device_type: String::new(),
+            runtime: String::new(),
+            runtime_id: None,
+            udid: Some(format!("udid-{n}")),
+            state: None,
+            issue: None,
+        }
+    }
+
+    fn holder(task: &str, wants: &[&str]) -> Holder {
+        let any_of: Vec<String> = wants.iter().map(|u| (*u).to_owned()).collect();
+        Holder {
+            project: None,
+            task: task.into(),
+            pid: std::process::id(),
+            child_pid: None,
+            child_started: None,
+            started: Timestamp::now(),
+            worktree: None,
+            limits: None,
+            progress: None,
+            wants: (!any_of.is_empty()).then(|| Wants {
+                any_of,
+                kind: "default".into(),
+                only: None,
+            }),
+        }
+    }
+
+    /// Two devices and `capacity` slots. Says which device is grabbed while `others` do what
+    /// they do: before, and `meanwhile` at the step `when`.
+    fn grabbed(
+        capacity: u32,
+        before: impl FnOnce(&Pool, &DeviceLocks) -> Box<dyn std::any::Any>,
+        when: Step,
+        meanwhile: impl Fn(&Pool) -> Box<dyn std::any::Any>,
+    ) -> Option<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Pool::new(dir.path().join("resources"));
+        let locks = DeviceLocks::new(dir.path().join("devices"));
+        let devices = [device(1), device(2)];
+        let _others = before(&pool, &locks);
+        let request = Request::new("default", None, &devices, &locks).unwrap();
+        let mut late = None;
+        let me = holder("run (extra lane 2)", &[]);
+        let got = grab_spare(&pool, capacity, &me, &request, |step| {
+            if step == when {
+                late = Some(meanwhile(&pool));
+            }
+        });
+        let devices = ["udid-1", "udid-2"].into_iter();
+        let got = got.unwrap().map(|_held| {
+            let held = devices.clone().find(|u| {
+                let holder = locks.holder(u);
+                holder.is_some_and(|h| h.task == me.task)
+            });
+            held.unwrap().to_owned()
+        });
+        if got.is_none() {
+            // Nothing is left held.
+            let mine = pool.status(Resource::Sim, capacity).unwrap().holders;
+            let mine = mine.iter().filter_map(|h| h.holder.as_ref());
+            assert!(!mine.into_iter().any(|h| h.task == me.task));
+            let holders = devices.clone().filter_map(|u| locks.holder(u));
+            assert!(!holders.into_iter().any(|h| h.task == me.task));
+        }
+        got
+    }
+
+    fn nobody(_: &Pool) -> Box<dyn std::any::Any> {
+        Box::new(())
+    }
+
+    #[test]
+    fn an_extra_lane_takes_only_what_nobody_wants() {
+        let sim = Resource::Sim;
+        let first = |pool: &Pool, _: &DeviceLocks| nobody(pool);
+        assert_eq!(
+            grabbed(2, first, Step::HasBoth, nobody).as_deref(),
+            Some("udid-1")
+        );
+        // A device in use is not free, and one that somebody waits for is not spare.
+        let taken = |_: &Pool, locks: &DeviceLocks| -> Box<dyn std::any::Any> {
+            let who = kr_sim::LeaseHolder {
+                project: None,
+                task: "other".into(),
+                pid: 1,
+                started: Timestamp::now(),
+            };
+            Box::new(locks.try_hold(&device(1), &who).unwrap().unwrap())
+        };
+        assert_eq!(
+            grabbed(2, taken, Step::HasBoth, nobody).as_deref(),
+            Some("udid-2")
+        );
+        let claimed = |any_of: &'static [&'static str]| {
+            move |pool: &Pool, _: &DeviceLocks| -> Box<dyn std::any::Any> {
+                let mut ticket = pool.enqueue(sim, &holder("waits", any_of)).unwrap();
+                ticket.step_aside().unwrap();
+                Box::new(ticket)
+            }
+        };
+        assert_eq!(
+            grabbed(2, claimed(&["udid-1"]), Step::HasBoth, nobody).as_deref(),
+            Some("udid-2")
+        );
+        assert_eq!(
+            grabbed(2, claimed(&["udid-1", "udid-2"]), Step::HasBoth, nobody),
+            None
+        );
+        // Somebody queues for a slot, though one is free; or none is.
+        let queues = |pool: &Pool, _: &DeviceLocks| -> Box<dyn std::any::Any> {
+            Box::new(pool.enqueue(sim, &holder("queues", &[])).unwrap())
+        };
+        assert_eq!(grabbed(2, queues, Step::HasBoth, nobody), None);
+        let full = |pool: &Pool, _: &DeviceLocks| -> Box<dyn std::any::Any> {
+            Box::new(pool.try_acquire(sim, 1, &holder("other", &[])).unwrap())
+        };
+        assert_eq!(grabbed(1, full, Step::HasBoth, nobody), None);
+    }
+
+    #[test]
+    fn a_lane_is_wanted_until_enough_is_being_given_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Pool::new(dir.path());
+        let sim = Resource::Sim;
+        let lanes: Vec<Slot> = (0..3)
+            .map(|_| {
+                let slot = pool.try_acquire(sim, 3, &holder("run", &[]));
+                slot.unwrap().unwrap()
+            })
+            .collect();
+        let wanted = |capacity, coming: &[&str], free: &[&str]| {
+            let coming: Vec<String> = coming.iter().map(|u| (*u).to_owned()).collect();
+            let is_free = |u: &str| free.contains(&u);
+            let wanted = pool.is_wanted(sim, capacity, "udid-1", &coming, is_free);
+            wanted.unwrap()
+        };
+        assert!(!wanted(3, &[], &[]), "nobody waits");
+        let ticket = pool.enqueue(sim, &holder("queues", &[])).unwrap();
+        assert!(wanted(3, &[], &[]), "no slot is free");
+        assert!(!wanted(4, &[], &[]), "it takes the other slot");
+        assert!(!wanted(3, &["udid-2"], &[]), "one is on its way");
+        let second = pool.enqueue(sim, &holder("queues too", &[])).unwrap();
+        assert!(wanted(3, &["udid-2"], &[]), "not for both");
+        drop((ticket, second));
+        // One that waits for a device, though slots are free.
+        let mut ticket = pool
+            .enqueue(sim, &holder("waits", &["udid-1", "udid-2"]))
+            .unwrap();
+        ticket.step_aside().unwrap();
+        assert!(wanted(8, &[], &[]));
+        assert!(!wanted(8, &[], &["udid-2"]), "it takes the other device");
+        assert!(!wanted(8, &["udid-2"], &[]), "it is on its way");
+        assert!(wanted(8, &["udid-3"], &[]), "that is of no use to it");
+        ticket.stop_claiming().unwrap();
+        assert!(!wanted(8, &[], &[]), "something else holds it up");
+        drop(lanes);
+    }
+
+    #[test]
+    fn an_extra_lane_starts_only_on_a_machine_that_is_known_to_be_calm() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let calm_one = kr_exec::read_recording(&root.join("run/gate-default/002-sysctl.json"));
+        let calm_one = calm_one.unwrap();
+        let mut critical = calm_one.clone();
+        critical.stdout = calm_one
+            .stdout
+            .replace("pressure_level: 1", "pressure_level: 4");
+        assert_ne!(critical.stdout, calm_one.stdout);
+        let is_calm = |recs: Vec<kr_exec::Recording>| {
+            let runner = kr_exec::ReplayRunner::new(recs);
+            calm(&runner, &kr_config::LoadCheck::default()).is_some()
+        };
+        assert!(is_calm(vec![calm_one]));
+        assert!(!is_calm(vec![critical]));
+        assert!(!is_calm(Vec::new()), "nobody can say");
+    }
+
+    #[test]
+    fn an_extra_lane_gives_back_at_once_what_somebody_came_for_meanwhile() {
+        let first = |pool: &Pool, _: &DeviceLocks| nobody(pool);
+        let queues = |pool: &Pool| -> Box<dyn std::any::Any> {
+            Box::new(pool.enqueue(Resource::Sim, &holder("came", &[])).unwrap())
+        };
+        assert_eq!(grabbed(1, first, Step::HasBoth, queues), None);
+        let claims = |pool: &Pool| -> Box<dyn std::any::Any> {
+            let mut ticket = pool
+                .enqueue(Resource::Sim, &holder("came", &["udid-1"]))
+                .unwrap();
+            ticket.step_aside().unwrap();
+            Box::new(ticket)
+        };
+        assert_eq!(grabbed(2, first, Step::HasBoth, claims), None);
+        // The last slot goes to somebody else once it has the device.
+        let takes = |pool: &Pool| -> Box<dyn std::any::Any> {
+            let slot = pool.try_acquire(Resource::Sim, 1, &holder("other", &[]));
+            Box::new(slot.unwrap().unwrap())
+        };
+        assert_eq!(grabbed(1, first, Step::HasDevice, takes), None);
+    }
 }

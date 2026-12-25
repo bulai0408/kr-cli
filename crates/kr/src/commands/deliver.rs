@@ -421,7 +421,9 @@ fn markdown(d: &Draft) -> String {
         let mut detail: Vec<String> = Vec::new();
         match &i.tests {
             _ if i.kr_error.is_some() => detail.push(format!("{}, kr itself failed", i.kind)),
-            _ if i.not_run.is_some() => detail.push(format!("{}, did not run", i.kind)),
+            // It got as far as asking xcodebuild.
+            Some(_) if i.not_run.is_some() => detail.push(format!("{}, no test result", i.kind)),
+            None if i.not_run.is_some() => detail.push(format!("{}, did not run", i.kind)),
             Some(t) => {
                 let total: u64 = t.values().sum();
                 let mut parts = vec![format!("{total} tests")];
@@ -443,8 +445,8 @@ fn markdown(d: &Draft) -> String {
             i.name,
             detail.join(", ")
         ));
-        let error = i.kr_error.as_deref().and_then(|e| e.lines().next());
-        if let Some(why) = error.or(i.not_run.as_deref()) {
+        let why = i.kr_error.as_deref().or(i.not_run.as_deref());
+        if let Some(why) = why.and_then(|why| why.lines().next()) {
             line(format!("  {why}"));
         }
         for t in i.failed_tests.iter().take(3) {

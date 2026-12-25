@@ -449,6 +449,32 @@ impl Pool {
         Ok(waiters)
     }
 
+    /// Whether somebody waits who could go on if one more slot were given back together with
+    /// `thing`. `coming`: the things that are being given back already, each with a slot.
+    pub fn is_wanted(
+        &self,
+        res: Resource,
+        capacity: u32,
+        thing: &str,
+        coming: &[String],
+        is_free: impl Fn(&str) -> bool,
+    ) -> Result<bool> {
+        // As in `claimants`: a ticket can move meanwhile.
+        let status = self.status(res, capacity)?;
+        let mut waiters = status.waiters;
+        waiters.extend(self.aside(res)?);
+        waiters.sort_by(|a, b| a.path.file_name().cmp(&b.path.file_name()));
+        waiters.dedup_by(|a, b| a.path.file_name() == b.path.file_name());
+        let waiters: Vec<&Holder> = waiters.iter().map(|w| &w.holder).collect();
+        let wanted = waiters.iter().filter_map(|w| w.wants.as_ref());
+        let wanted = wanted.flat_map(|w| &w.any_of).map(String::as_str);
+        let free = wanted.filter(|t| *t != thing && is_free(t));
+        let free: BTreeSet<&str> = free.chain(coming.iter().map(String::as_str)).collect();
+        // Those that are coming still count as held.
+        let slots = (capacity as usize + coming.len()).saturating_sub(status.holders.len());
+        Ok(would_help(&waiters, slots, &free, thing))
+    }
+
     /// Every live waiter that claims something it wants, in queue order.
     fn claimants(&self, res: Resource) -> Result<Vec<Waiter>> {
         // A ticket can move between the directories meanwhile. Reading `queue` first
@@ -526,6 +552,24 @@ fn assign(wants: &[&[String]], free: &BTreeSet<&str>) -> Vec<Option<String>> {
         out.push(pick.map(str::to_owned));
     }
     out
+}
+
+/// Whether one more slot together with `thing` would let one more of the `waiters`, in queue
+/// order, go on than the `slots` and the `free` things do.
+fn would_help(waiters: &[&Holder], slots: usize, free: &BTreeSet<&str>, thing: &str) -> bool {
+    let wants: Vec<&[String]> = waiters
+        .iter()
+        .map(|w| w.wants.as_ref().map_or(&[][..], |w| w.any_of.as_slice()))
+        .collect();
+    let go_on = |slots: usize, free: &BTreeSet<&str>| {
+        let given = assign(&wants, free);
+        let ready = waiters.iter().zip(&given);
+        let ready = ready.filter(|(w, given)| w.wants.is_none() || given.is_some());
+        ready.count().min(slots)
+    };
+    let mut more = free.clone();
+    more.insert(thing);
+    go_on(slots + 1, &more) > go_on(slots, free)
 }
 
 /// What a waiter that wants something besides a slot finds ([`Ticket::turn`]).
@@ -936,7 +980,7 @@ pub fn estimate_waits(
 
 #[cfg(test)]
 mod tests {
-    use super::assign;
+    use super::*;
 
     #[test]
     fn free_things_go_to_the_earliest_waiter_that_can_use_them() {
@@ -960,5 +1004,46 @@ mod tests {
         assert_eq!(given(&["a b", "a"], "a"), "a -");
         // Nobody holds back what the earlier waiter cannot use.
         assert_eq!(given(&["x", "a b"], "a"), "- a");
+    }
+
+    #[test]
+    fn a_slot_and_a_device_are_wanted_only_as_far_as_they_let_one_more_go_on() {
+        let none: [&str; 0] = [];
+        let waiter = |any_of: &[&str]| Holder {
+            project: None,
+            task: "waits".into(),
+            pid: 1,
+            child_pid: None,
+            child_started: None,
+            started: Timestamp::now(),
+            worktree: None,
+            limits: None,
+            progress: None,
+            wants: (!any_of.is_empty()).then(|| Wants {
+                any_of: any_of.iter().map(|t| (*t).to_owned()).collect(),
+                kind: "default".into(),
+                only: None,
+            }),
+        };
+        let wanted = |waiters: &[&[&str]], slots: usize, free: &[&str]| {
+            let waiters: Vec<Holder> = waiters.iter().map(|w| waiter(w)).collect();
+            let waiters: Vec<&Holder> = waiters.iter().collect();
+            would_help(&waiters, slots, &free.iter().copied().collect(), "a")
+        };
+        assert!(!wanted(&[], 0, &[]), "nobody waits");
+        // Just a slot.
+        assert!(wanted(&[&[]], 0, &[]));
+        assert!(!wanted(&[&[]], 1, &[]), "there is one for it");
+        assert!(wanted(&[&[], &[]], 1, &[]), "not for the second");
+        // A device: this one, or one of several.
+        assert!(wanted(&[&["a"]], 3, &[]));
+        assert!(wanted(&[&["a", "b"]], 3, &[]));
+        assert!(!wanted(&[&["a", "b"]], 3, &["b"]));
+        assert!(wanted(&[&["a", "b"], &["a", "b"]], 3, &["b"]));
+        // It has its device and lacks a slot.
+        assert!(wanted(&[&["b"]], 0, &["b"]));
+        // Neither would do for it.
+        assert!(!wanted(&[&["c"]], 0, &[]));
+        assert!(wanted(&[&["c"], &none], 0, &[]), "but for the next one");
     }
 }
