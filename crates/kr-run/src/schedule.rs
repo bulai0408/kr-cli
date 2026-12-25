@@ -239,134 +239,159 @@ pub fn drive<E: Executor>(
     exec: &mut E,
     clock: &dyn Clock,
 ) -> Outcome<E::Item, E::Output> {
-    let mut d = Driver {
-        timeline: Timeline {
-            lanes: lanes
-                .order
-                .iter()
-                .map(|kind| LaneSpan {
-                    kind: kind.clone(),
-                    requested: None,
-                    granted: None,
-                    ended: None,
-                })
-                .collect(),
-            items: Vec::new(),
-        },
-        state: vec![State::Over; lanes.order.len()],
-        order: lanes.order,
-        queues: lanes.queues,
-        next: 0,
-        in_flight: 0,
-        exec,
-        clock,
-    };
-    let mut done = Vec::new();
-    let mut errors = Vec::new();
-    d.queue_next();
-    while d.in_flight > 0 {
-        let event = d.exec.wait();
-        let now = d.clock.now();
-        match event {
-            Done::Taken(lane) => {
-                d.timeline.lanes[lane].granted = Some(now);
-                let was_next = d.state[lane] == State::Waiting;
-                // Other lanes may have finished the work while this one waited.
-                if !d.has_work(lane) || d.exec.stopped() {
-                    d.state[lane] = State::Releasing;
-                    d.exec.start(Action::GiveBack(lane));
-                } else {
-                    d.state[lane] = State::Leasing;
-                    d.exec.start(Action::Lease(lane));
-                }
-                if was_next {
-                    d.queue_next();
-                }
-            }
-            Done::SteppedAside(lane) => {
-                if d.state[lane] == State::Waiting {
-                    d.state[lane] = State::Aside;
-                    d.queue_next();
-                }
-            }
-            Done::GaveUp(lane) => d.stop_queueing(lane),
-            Done::Leased(lane) => d.next_item(lane),
-            Done::Ran(lane, output) => {
-                if let State::Running(start) = d.state[lane] {
-                    d.timeline.items.push(ItemSpan {
-                        lane,
-                        start,
-                        end: now,
-                    });
-                }
-                done.extend(output);
-                d.next_item(lane);
-            }
-            Done::Found(lane, items) => {
-                let queue = d.queues.entry(d.order[lane].clone()).or_default();
-                for item in items.into_iter().rev() {
-                    queue.push_front(item);
-                }
-                d.next_item(lane);
-            }
-            Done::Released(lane) => d.end(lane, now),
-            Done::Failed(lane, error) => {
-                errors.push((d.order[lane].clone(), error));
-                match d.state[lane] {
-                    // It still holds its device.
-                    State::Running(_) => {
-                        d.state[lane] = State::Releasing;
-                        d.exec.start(Action::Release(lane, false));
-                    }
-                    State::Waiting | State::Aside => d.stop_queueing(lane),
-                    State::Leasing | State::Releasing | State::Over => d.end(lane, now),
-                }
-            }
-        }
+    let mut run = Run::new(lanes);
+    run.start(exec, clock.now());
+    while !run.is_over() {
+        let event = exec.wait();
+        run.handle(event, exec, clock.now());
     }
-    let mut left = Vec::new();
-    for kind in &d.order {
-        if let Some(queue) = d.queues.remove(kind)
-            && !queue.is_empty()
-        {
-            left.push((kind.clone(), queue.into()));
-        }
-    }
-    Outcome {
-        done,
-        left,
-        errors,
-        timeline: d.timeline,
-    }
+    run.finish()
 }
 
-struct Driver<'e, E: Executor> {
+/// The lanes of one run, one step at a time: [`drive`] for whoever has the ends of the
+/// actions of several runs to hand out.
+pub struct Run<I, O> {
     order: Vec<String>,
-    queues: BTreeMap<String, VecDeque<E::Item>>,
+    queues: BTreeMap<String, VecDeque<I>>,
     state: Vec<State>,
     timeline: Timeline,
     /// The next lane to queue for a slot.
     next: LaneId,
     /// Lanes that have not ended.
     in_flight: usize,
-    exec: &'e mut E,
-    clock: &'e dyn Clock,
+    done: Vec<O>,
+    errors: Vec<(String, anyhow::Error)>,
 }
 
-impl<E: Executor> Driver<'_, E> {
+impl<I: Clone, O> Run<I, O> {
+    pub fn new(lanes: Lanes<I>) -> Self {
+        let span = |kind: &String| LaneSpan {
+            kind: kind.clone(),
+            requested: None,
+            granted: None,
+            ended: None,
+        };
+        Self {
+            timeline: Timeline {
+                lanes: lanes.order.iter().map(span).collect(),
+                items: Vec::new(),
+            },
+            state: vec![State::Over; lanes.order.len()],
+            order: lanes.order,
+            queues: lanes.queues,
+            next: 0,
+            in_flight: 0,
+            done: Vec::new(),
+            errors: Vec::new(),
+        }
+    }
+
+    /// Starts the first actions, at `now`.
+    pub fn start(&mut self, exec: &mut impl Executor<Item = I, Output = O>, now: Duration) {
+        self.queue_next(exec, now);
+    }
+
+    /// True once every action has ended and none follows.
+    pub fn is_over(&self) -> bool {
+        self.in_flight == 0
+    }
+
+    /// Takes the end of an action, at `now`, and starts what follows from it.
+    pub fn handle(
+        &mut self,
+        event: Done<I, O>,
+        exec: &mut impl Executor<Item = I, Output = O>,
+        now: Duration,
+    ) {
+        match event {
+            Done::Taken(lane) => {
+                self.timeline.lanes[lane].granted = Some(now);
+                let was_next = self.state[lane] == State::Waiting;
+                // Other lanes may have finished the work while this one waited.
+                if !self.has_work(lane) || exec.stopped() {
+                    self.state[lane] = State::Releasing;
+                    exec.start(Action::GiveBack(lane));
+                } else {
+                    self.state[lane] = State::Leasing;
+                    exec.start(Action::Lease(lane));
+                }
+                if was_next {
+                    self.queue_next(exec, now);
+                }
+            }
+            Done::SteppedAside(lane) => {
+                if self.state[lane] == State::Waiting {
+                    self.state[lane] = State::Aside;
+                    self.queue_next(exec, now);
+                }
+            }
+            Done::GaveUp(lane) => self.stop_queueing(lane, exec, now),
+            Done::Leased(lane) => self.next_item(lane, exec, now),
+            Done::Ran(lane, output) => {
+                if let State::Running(start) = self.state[lane] {
+                    self.timeline.items.push(ItemSpan {
+                        lane,
+                        start,
+                        end: now,
+                    });
+                }
+                self.done.extend(output);
+                self.next_item(lane, exec, now);
+            }
+            Done::Found(lane, items) => {
+                let queue = self.queues.entry(self.order[lane].clone()).or_default();
+                for item in items.into_iter().rev() {
+                    queue.push_front(item);
+                }
+                self.next_item(lane, exec, now);
+            }
+            Done::Released(lane) => self.end(lane, now),
+            Done::Failed(lane, error) => {
+                self.errors.push((self.order[lane].clone(), error));
+                match self.state[lane] {
+                    // It still holds its device.
+                    State::Running(_) => {
+                        self.state[lane] = State::Releasing;
+                        exec.start(Action::Release(lane, false));
+                    }
+                    State::Waiting | State::Aside => self.stop_queueing(lane, exec, now),
+                    State::Leasing | State::Releasing | State::Over => self.end(lane, now),
+                }
+            }
+        }
+    }
+
+    /// How the run ended, once it [is over](Self::is_over).
+    pub fn finish(mut self) -> Outcome<I, O> {
+        let mut left = Vec::new();
+        for kind in &self.order {
+            if let Some(queue) = self.queues.remove(kind)
+                && !queue.is_empty()
+            {
+                left.push((kind.clone(), queue.into()));
+            }
+        }
+        Outcome {
+            done: self.done,
+            left,
+            errors: self.errors,
+            timeline: self.timeline,
+        }
+    }
+
     /// Queues the next lane that has work for a slot. One lane queues at a time, so
     /// the slots go to the lanes in order.
-    fn queue_next(&mut self) {
+    fn queue_next(&mut self, exec: &mut impl Executor<Item = I, Output = O>, now: Duration) {
         while self.next < self.order.len() {
             let lane = self.next;
             self.next += 1;
-            if !self.has_work(lane) || self.exec.stopped() {
+            if !self.has_work(lane) || exec.stopped() {
                 continue;
             }
-            self.timeline.lanes[lane].requested = Some(self.clock.now());
+            self.timeline.lanes[lane].requested = Some(now);
             self.state[lane] = State::Waiting;
             self.in_flight += 1;
-            self.exec.start(Action::Take(lane));
+            exec.start(Action::Take(lane));
             return;
         }
     }
@@ -379,15 +404,20 @@ impl<E: Executor> Driver<'_, E> {
 
     /// Starts the lane's next item; releases the lane when there is none or after a
     /// stop signal.
-    fn next_item(&mut self, lane: LaneId) {
-        let item = if self.exec.stopped() {
+    fn next_item(
+        &mut self,
+        lane: LaneId,
+        exec: &mut impl Executor<Item = I, Output = O>,
+        now: Duration,
+    ) {
+        let item = if exec.stopped() {
             None
         } else {
             let queue = self.queues.get_mut(&self.order[lane]);
             if let Some(queue) = &queue
                 && !queue.is_empty()
             {
-                self.exec.chose(lane, queue);
+                exec.chose(lane, queue);
             }
             queue.and_then(VecDeque::pop_front)
         };
@@ -396,29 +426,34 @@ impl<E: Executor> Driver<'_, E> {
                 if self.order[other] == self.order[lane]
                     && matches!(self.state[other], State::Waiting | State::Aside)
                 {
-                    self.exec.unneeded(other);
+                    exec.unneeded(other);
                 }
             }
         }
         match item {
             Some(item) => {
-                self.state[lane] = State::Running(self.clock.now());
-                self.exec.start(Action::Run(lane, item));
+                self.state[lane] = State::Running(now);
+                exec.start(Action::Run(lane, item));
             }
             None => {
                 self.state[lane] = State::Releasing;
-                self.exec.start(Action::Release(lane, true));
+                exec.start(Action::Release(lane, true));
             }
         }
     }
 
     /// Ends a lane that got nothing.
-    fn stop_queueing(&mut self, lane: LaneId) {
+    fn stop_queueing(
+        &mut self,
+        lane: LaneId,
+        exec: &mut impl Executor<Item = I, Output = O>,
+        now: Duration,
+    ) {
         let was_next = self.state[lane] == State::Waiting;
         self.state[lane] = State::Over;
         self.in_flight -= 1;
         if was_next {
-            self.queue_next();
+            self.queue_next(exec, now);
         }
     }
 
