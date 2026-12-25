@@ -1,0 +1,3 @@
+# cargo 起的程序（cargo test、cargo run、doctest）都经这个脚本进沙箱。路径相对仓库根目录。
+[target.'cfg(target_os = "macos")']
+runner = "scripts/sandbox.sh"
