@@ -289,7 +289,8 @@ fn draft(run_id: RunId, events: &[Event], run_dir: &Path) -> Draft {
 
 /// Result bundles of an item, read from xcodebuild's own line in the run log.
 fn bundles(run_dir: &Path, item: &str) -> Vec<Bundle> {
-    [(item.to_owned(), false), (format!("{item}-again"), true)]
+    let item = item.replace('/', "."); // a class of `kr run --only`
+    [(item.clone(), false), (format!("{item}-again"), true)]
         .into_iter()
         .filter_map(|(dir, again)| {
             let log = std::fs::read_to_string(run_dir.join(dir).join("run.log")).ok()?;

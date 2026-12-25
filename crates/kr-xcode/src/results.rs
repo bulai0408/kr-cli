@@ -54,12 +54,15 @@ impl Enumeration {
 
     /// True if the `-only-testing` style filter selects at least one enabled test.
     pub fn hits(&self, filter: &str) -> bool {
-        let filter = filter.trim_end_matches("()");
-        self.enabled.iter().any(|id| {
-            let id = id.trim_end_matches("()");
-            id == filter || id.starts_with(&format!("{filter}/"))
-        })
+        self.enabled.iter().any(|id| selects(filter, id))
     }
+}
+
+/// True if the `-only-testing` style `filter` names the test `id` or something it is in.
+pub fn selects(filter: &str, id: &str) -> bool {
+    let (filter, id) = (filter.trim_end_matches("()"), id.trim_end_matches("()"));
+    id.strip_prefix(filter)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

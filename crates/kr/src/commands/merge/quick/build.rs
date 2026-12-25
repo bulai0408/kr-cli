@@ -70,10 +70,7 @@ pub(super) fn run(
         project,
         &Selection {
             suites,
-            scenarios: Vec::new(),
-            on_device: false,
-            device: None,
-            selection: None,
+            ..Selection::default()
         },
     )?;
     if uncovered {

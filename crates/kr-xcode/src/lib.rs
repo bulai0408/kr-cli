@@ -6,6 +6,7 @@ mod results;
 
 pub use results::{
     Enumeration, TestCase, TestOutcome, only_testing_id, parse_test_results, results_command,
+    selects,
 };
 
 use std::collections::{BTreeMap, BTreeSet};

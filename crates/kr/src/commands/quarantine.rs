@@ -95,6 +95,11 @@ impl Quarantine {
     }
 
     pub(crate) fn apply(&self, r: &mut ItemResult) {
+        // Whoever names a test wants its answer: the list excuses none of them (ADR 0035).
+        if r.is_named() {
+            r.blocking = Some(!r.passed);
+            return;
+        }
         r.quarantined = r
             .cases
             .iter()

@@ -322,7 +322,7 @@ pub(crate) fn seen_before(events: &[Event], run_id: RunId) -> Seen {
     let mut seen = Seen::default();
     for e in events
         .iter()
-        .filter(|e| e.kind == EventKind::ItemEnd && e.run_id < run_id)
+        .filter(|e| e.kind == EventKind::ItemEnd && e.run_id < run_id && !e.of_named_tests())
     {
         seen.learn(&item_cases(e));
     }
@@ -334,7 +334,7 @@ fn test_history(events: &[Event], run_id: RunId, test: &str) -> serde_json::Valu
     let (mut runs, mut failed, mut flaky) = (0, 0, 0);
     for e in events
         .iter()
-        .filter(|e| e.kind == EventKind::ItemEnd && e.run_id < run_id)
+        .filter(|e| e.kind == EventKind::ItemEnd && e.run_id < run_id && !e.of_named_tests())
     {
         if let Some(c) = item_cases(e).into_iter().find(|c| c.id == test) {
             runs += 1;

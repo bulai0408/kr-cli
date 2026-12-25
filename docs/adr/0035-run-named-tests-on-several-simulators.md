@@ -21,7 +21,7 @@ kr run --only <Target[/Class[/method]]>...
        [--task <名字>]
 ```
 
-- `--only` 可重复，写法与 `.kr.toml` 的 `only`、`xcodebuild -only-testing` 相同。`--kind`、`--name`、`--task` 与 `kr pool lease` 同名同义。
+- `--only` 可重复，写法与 `.kr.toml` 的 `only`、`xcodebuild -only-testing` 相同。XCTest 的方法带不带 `()` 都行；Swift Testing 的函数必须带，不带时设备上枚举不到，kr 判它 FAIL 并写出该怎么写（示例工程实测，Xcode 27.3）。`--kind`、`--name`、`--task` 与 `kr pool lease` 同名同义。
 - `--only` 不和场景名、套件名、`--changed`、`--also` 混用。两者的结论规则不同（第 5 节），混在一次运行里说不清。
 - 不带 `--xctestrun` 时，kr 用 `[project]` 的 scheme 编一次，和场景一样用缓存。
 - `--remote`、`--device` 可以用，但不和 `--xctestrun` 一起用。真机只有一台，不切份。
@@ -73,7 +73,7 @@ flowchart LR
 
 Krill 的界面测试没有类级 `setUp`，每条都用新的隔离库重启 App，测试服务器的端口由系统分配。
 
-**历史与估时。** 历史记在单条测试上，取自已有的 `item_end.cases`，键是测试 ID 加设备种类，取最近 14 天里最近 5 次通过的均值。单条的耗时很稳：离中位数的偏差九成在 13% 内。没有历史的测试按本项目已知测试的中位数估；一条历史都没有时按 30 秒。估错只影响快慢，不影响结论。
+**历史与估时。** 历史记在单条测试上，取自已有的 `item_end.cases`，键是测试 ID 加设备种类，取最近 14 天里最近 5 次通过的均值。单条的耗时很稳：离中位数的偏差九成在 13% 内。没有历史的测试按同一个测试目标里已知测试的中位数估，不按全项目：单元测试只要几毫秒，会把界面测试也估成零。目标里一条历史都没有时按 30 秒。估错只影响快慢，不影响结论。
 
 ### 3. 台数与让位
 
