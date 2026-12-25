@@ -87,9 +87,9 @@ pub fn run(ctx: &Ctx, args: LockArgs) -> Result<ExitCode> {
         .collect();
 
     if let Some(&(_, index)) = held.iter().find(|(r, _)| *r == res) {
-        let owned = pool.is_held(res, index)
+        let owned = pool.is_held(res, index)?
             && pool
-                .holder(res, index)
+                .holder(res, index)?
                 .is_some_and(|h| kr_resource::is_ancestor(h.pid));
         if owned {
             tracing::info!("{res} slot {index} is held by an ancestor; running without queueing");
@@ -339,5 +339,52 @@ pub(crate) fn run_command(
             }
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use kr_resource::{Holder, Pool};
+
+    use super::*;
+
+    #[test]
+    fn a_command_that_just_started_finds_its_kr_and_its_limits_on_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Pool::new(dir.path());
+        let holder = Holder {
+            project: None,
+            task: "outer".into(),
+            pid: std::process::id(),
+            child_pid: None,
+            child_started: None,
+            started: Timestamp::now(),
+            worktree: None,
+            limits: None,
+            progress: None,
+            wants: None,
+        };
+        let slot = pool.try_acquire(Resource::Light, 1, &holder).unwrap();
+        let mut slot = slot.unwrap();
+        let limits = Limits {
+            stall_after_secs: Some(60),
+            max_hold_secs: None,
+        };
+        // Told between the start of the command and the record of its process ID.
+        let seen = Arc::new(Mutex::new(None));
+        let (record, me) = (Arc::clone(&seen), std::thread::current().id());
+        kr_exec::set_spawn_observer(move |event| {
+            // Other tests of this program start commands too.
+            if std::thread::current().id() == me && matches!(event, kr_exec::Spawn::Started(_)) {
+                *record.lock().unwrap() = pool.holder(Resource::Light, 1).unwrap();
+            }
+        });
+        let command = ["true".to_owned()];
+        run_command(&command, Some(&mut slot), &[], &[], limits).unwrap();
+        let seen = seen.lock().unwrap().take().unwrap();
+        assert_eq!((seen.pid, seen.child_pid), (holder.pid, None));
+        assert_eq!(seen.limits, Some(limits));
     }
 }

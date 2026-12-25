@@ -1,6 +1,6 @@
-//! Tests that spawn processes. Kept apart from pool.rs, and run one at a time: a
-//! process forked by one test thread briefly holds copies of another thread's lock
-//! files (with their locks) until it execs.
+//! Tests that spawn processes. Kept apart from pool.rs and the unit tests, and run one at
+//! a time: a process forked by one test thread briefly holds copies of another thread's
+//! lock files (with their locks) until it execs.
 
 use jiff::Timestamp;
 use std::sync::Mutex;
@@ -54,7 +54,7 @@ fn a_slot_whose_command_group_still_runs_stays_held() {
     let status = pool.status(Resource::Build, 1).unwrap();
     assert_eq!(status.holders.len(), 1);
     assert!(status.holders[0].orphan);
-    assert!(pool.is_held(Resource::Build, 1));
+    assert!(pool.is_held(Resource::Build, 1).unwrap());
     assert!(
         pool.try_acquire(Resource::Build, 1, &holder("next"))
             .unwrap()
@@ -196,10 +196,10 @@ fn a_record_without_the_leaders_start_time_is_never_ended_by_a_waiter() {
     std::thread::sleep(std::time::Duration::from_millis(300));
     assert!(alive(&mut other));
     // As before this change: held while the group lives, free once it is gone.
-    assert!(pool.is_held(Resource::Light, 1));
+    assert!(pool.is_held(Resource::Light, 1).unwrap());
     other.kill().unwrap();
     other.wait().unwrap();
-    assert!(!pool.is_held(Resource::Light, 1));
+    assert!(!pool.is_held(Resource::Light, 1).unwrap());
 }
 
 #[test]
@@ -218,5 +218,26 @@ fn a_waiter_ends_the_recorded_command_when_its_leader_is_the_same_process() {
     assert_eq!(reclaim(&pool), 1);
     std::thread::sleep(std::time::Duration::from_millis(300));
     assert!(!alive(&mut orphan));
-    assert!(!pool.is_held(Resource::Light, 1));
+    assert!(!pool.is_held(Resource::Light, 1).unwrap());
+}
+
+#[test]
+fn the_system_probe_sees_a_sleeping_child_still_and_its_group_gone_after_it_exits() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    use kr_resource::hold::{Probe, SystemProbe};
+    use std::os::unix::process::CommandExt;
+    let mut child = std::process::Command::new("sleep")
+        .arg("5")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pgid = child.id();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let first = SystemProbe.sample(pgid, None).unwrap();
+    assert_eq!(first.pids, vec![pgid]);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(SystemProbe.sample(pgid, Some(&first)).unwrap(), first);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(SystemProbe.sample(pgid, Some(&first)), None);
 }

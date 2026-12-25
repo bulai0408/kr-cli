@@ -699,23 +699,4 @@ mod tests {
         let samples: Vec<Sample> = (0..60).map(|m| sample(&[100], 10 * SECOND * m)).collect();
         assert_eq!(replay(STALL_10M, &samples), None);
     }
-
-    #[test]
-    fn the_system_probe_sees_a_sleeping_child_still_and_its_group_gone_after_it_exits() {
-        use std::os::unix::process::CommandExt;
-        let mut child = std::process::Command::new("sleep")
-            .arg("5")
-            .process_group(0)
-            .spawn()
-            .unwrap();
-        let pgid = child.id();
-        std::thread::sleep(Duration::from_millis(300));
-        let first = SystemProbe.sample(pgid, None).unwrap();
-        assert_eq!(first.pids, vec![pgid]);
-        std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(SystemProbe.sample(pgid, Some(&first)).unwrap(), first);
-        child.kill().unwrap();
-        child.wait().unwrap();
-        assert_eq!(SystemProbe.sample(pgid, Some(&first)), None);
-    }
 }

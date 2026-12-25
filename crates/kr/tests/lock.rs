@@ -438,6 +438,48 @@ fn a_nested_lock_knows_its_ancestor_whatever_is_in_the_lock_file() {
 }
 
 #[test]
+fn a_nested_lock_that_cannot_read_who_holds_its_slot_fails_and_does_not_queue() {
+    // Here this test is the ancestor that holds the slot.
+    let m = Machine::new();
+    let resources = m.dir.path().join("state/resources");
+    let pool = kr_resource::Pool::new(&resources);
+    let holder = kr_resource::Holder {
+        project: None,
+        task: "outer".into(),
+        pid: std::process::id(),
+        child_pid: None,
+        child_started: None,
+        started: jiff::Timestamp::now(),
+        worktree: None,
+        limits: None,
+        progress: None,
+        wants: None,
+    };
+    let slot = pool.try_acquire(kr_resource::Resource::Build, 1, &holder);
+    let _slot = slot.unwrap().unwrap();
+    let nested = || {
+        let child = m
+            .kr()
+            .args(["lock", "build", "--", "true"])
+            .env("KR_HELD", "build:1")
+            .env("KR_RESOURCES__BUILD", "1")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        finish_with_stderr(child, Duration::from_secs(20))
+    };
+    let (code, stderr) = nested();
+    assert_eq!(code, 0, "{stderr}");
+
+    let record = resources.join("build/slot-1.json");
+    std::fs::remove_file(&record).unwrap();
+    std::fs::create_dir(&record).unwrap();
+    let (code, stderr) = nested();
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("slot-1.json"), "{stderr}");
+}
+
+#[test]
 fn a_held_variable_from_a_non_ancestor_is_not_trusted() {
     let m = Machine::new();
     let holder = m.lock("build", 1, &step("holder", "1"));

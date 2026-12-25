@@ -4,7 +4,8 @@
 //! Layout under the pool root (`<state dir>/resources`):
 //!
 //! ```text
-//! <resource>/slot-<N>.lock       held with File::try_lock; always empty
+//! <resource>/slot-<N>.lock       held with File::try_lock; its content means nothing
+//!                                (kr 0.1.9 and older kept the record here)
 //! <resource>/slot-<N>.json       the holder record of whoever has that lock
 //! <resource>/queue/<ns>-<pid>-<seq>.json  one ticket per waiter, locked by its owner
 //! <resource>/aside/<same name>.json       a waiter that needs more than a slot, e.g. a
@@ -16,7 +17,12 @@
 //! or none (#150). A held slot without a record is changing hands right now: its holder
 //! writes the record before it starts anything, and removes it when it is done. (After a
 //! killed kr, the old record is there for that moment instead.) Only whoever has the lock
-//! writes or removes the record.
+//! writes or removes the record. A record or ticket that is there but cannot be read is an
+//! error, never "none".
+//!
+//! So a ticket's path can get another file while somebody has the old one open. Whoever
+//! judges, replaces or removes the ticket of another waiter goes through [`find_ticket`],
+//! which locks the file that is at the path.
 //!
 //! A waiter in `aside` holds nothing and nobody waits behind it for a slot (ADR 0034).
 //! Its ticket moves back under the same name, so to the same place, once one of the
@@ -40,6 +46,7 @@
 
 pub mod hold;
 pub mod legacy;
+mod step;
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -54,6 +61,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
+use step::Step;
 
 /// A kind of work that has to wait its turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -215,7 +223,7 @@ impl Pool {
                 .with_context(|| format!("failed to open {}", path.display()))?;
             let record = self.record_path(res, index);
             match file.try_lock() {
-                Ok(()) if orphan_alive(&record) => continue,
+                Ok(()) if orphan_alive(&record)? => continue,
                 Ok(()) => {
                     let slot = Slot {
                         resource: res,
@@ -273,24 +281,13 @@ impl Pool {
         if holder.worktree.is_none() {
             return Ok(None);
         }
-        let aside = ticket_paths(&self.aside_dir(res));
-        for path in ticket_paths(&self.queue_dir(res)).into_iter().chain(aside) {
-            let Ok(old) = File::open(&path) else {
+        let aside = ticket_paths(&self.aside_dir(res))?;
+        for path in ticket_paths(&self.queue_dir(res))?.into_iter().chain(aside) {
+            // In use: a live waiter, or someone checking this ticket right now.
+            let Found::Left(old) = find_ticket(&path)? else {
                 continue;
             };
-            // A live waiter, or someone checking this ticket right now.
-            if old.try_lock().is_err() {
-                continue;
-            }
-            // Removed as expired, or taken over, between opening and locking.
-            let Ok(on_disk) = std::fs::metadata(&path) else {
-                continue;
-            };
-            let opened = old.metadata()?;
-            if (on_disk.dev(), on_disk.ino()) != (opened.dev(), opened.ino()) {
-                continue;
-            }
-            let Some(reserved) = reservation(&path) else {
+            let Some(reserved) = reservation(&path)? else {
                 continue;
             };
             if (&reserved.task, &reserved.worktree) != (&holder.task, &holder.worktree) {
@@ -302,6 +299,7 @@ impl Pool {
             };
             // `old` stays locked until the new ticket is in its place.
             let file = write_ticket(&path, &holder)?;
+            drop(old);
             return Ok(Some(Ticket {
                 pool: self.clone(),
                 resource: res,
@@ -316,37 +314,37 @@ impl Pool {
     }
 
     /// True if someone holds slot `index` of `res`, or an orphaned command still runs in it.
-    pub fn is_held(&self, res: Resource, index: u32) -> bool {
-        self.slot_state(res, index) != SlotState::Free
+    pub fn is_held(&self, res: Resource, index: u32) -> Result<bool> {
+        Ok(self.slot_state(res, index)? != SlotState::Free)
     }
 
-    fn slot_state(&self, res: Resource, index: u32) -> SlotState {
+    fn slot_state(&self, res: Resource, index: u32) -> Result<SlotState> {
         let path = self.slot_path(res, index);
-        let Ok(file) = File::open(&path) else {
-            return SlotState::Free;
+        let Some(file) = there(File::open(&path), &path)? else {
+            return Ok(SlotState::Free);
         };
         // Shared, so that those looking at the same time do not take each other for a holder.
         match file.try_lock_shared() {
-            Err(TryLockError::WouldBlock) => SlotState::Held,
-            _ if orphan_alive(&self.record_path(res, index)) => SlotState::Orphan,
-            _ => SlotState::Free,
+            Err(TryLockError::WouldBlock) => Ok(SlotState::Held),
+            Err(TryLockError::Error(e)) => {
+                Err(e).with_context(|| format!("failed to check {}", path.display()))
+            }
+            Ok(()) if orphan_alive(&self.record_path(res, index))? => Ok(SlotState::Orphan),
+            Ok(()) => Ok(SlotState::Free),
         }
     }
 
     /// The holder record of slot `index`. `None` while the slot is free or changes hands.
-    pub fn holder(&self, res: Resource, index: u32) -> Option<Holder> {
+    pub fn holder(&self, res: Resource, index: u32) -> Result<Option<Holder>> {
         read_holder(&self.record_path(res, index))
     }
 
     /// Indexes of the slot files of `res`, in order.
-    fn slot_indexes(&self, res: Resource) -> Vec<u32> {
-        let Ok(entries) = std::fs::read_dir(self.dir(res)) else {
-            return Vec::new();
-        };
-        let mut indexes: Vec<u32> = entries
-            .filter_map(|e| e.ok())
-            .filter_map(|e| {
-                e.file_name()
+    fn slot_indexes(&self, res: Resource) -> Result<Vec<u32>> {
+        let mut indexes: Vec<u32> = list(&self.dir(res))?
+            .iter()
+            .filter_map(|path| {
+                path.file_name()?
                     .to_str()?
                     .strip_prefix("slot-")?
                     .strip_suffix(".lock")?
@@ -355,18 +353,18 @@ impl Pool {
             })
             .collect();
         indexes.sort_unstable();
-        indexes
+        Ok(indexes)
     }
 
     /// Current holders and waiters. Removes tickets of dead waiters.
     pub fn status(&self, res: Resource, capacity: u32) -> Result<Status> {
         let mut holders = Vec::new();
-        for index in self.slot_indexes(res) {
-            let state = self.slot_state(res, index);
+        for index in self.slot_indexes(res)? {
+            let state = self.slot_state(res, index)?;
             if state != SlotState::Free {
                 holders.push(HeldSlot {
                     slot: index,
-                    holder: self.holder(res, index),
+                    holder: self.holder(res, index)?,
                     orphan: state == SlotState::Orphan,
                 });
             }
@@ -390,7 +388,7 @@ impl Pool {
         grace: Duration,
     ) -> Result<Vec<Reclaimed>> {
         let mut reclaimed = Vec::new();
-        for index in self.slot_indexes(res) {
+        for index in self.slot_indexes(res)? {
             let record = self.record_path(res, index);
             if !record.exists() {
                 continue; // free; not even locked for a look, or it would seem held
@@ -402,7 +400,7 @@ impl Pool {
             if file.try_lock().is_err() {
                 continue;
             }
-            let Some(mut holder) = read_holder(&record) else {
+            let Some(mut holder) = read_holder(&record)? else {
                 continue;
             };
             let pgid = match recorded_command(&holder) {
@@ -446,13 +444,13 @@ impl Pool {
     /// Live waiters in queue order. Removes tickets of waiters that are gone, unless
     /// they are still reservations.
     fn waiters(&self, res: Resource) -> Result<Vec<Waiter>> {
-        live_waiters(ticket_paths(&self.queue_dir(res)))
+        live_waiters(ticket_paths(&self.queue_dir(res))?)
     }
 
     /// The waiters whose turn came while none of the things they want was free, in queue
     /// order. They are not in [`Status::waiters`]: nobody waits behind them.
     pub fn aside(&self, res: Resource) -> Result<Vec<Waiter>> {
-        let mut waiters = live_waiters(ticket_paths(&self.aside_dir(res)))?;
+        let mut waiters = live_waiters(ticket_paths(&self.aside_dir(res))?)?;
         waiters.retain(|w| w.path.extension().is_some_and(|x| x == "json"));
         Ok(waiters)
     }
@@ -498,17 +496,49 @@ impl Pool {
 }
 
 /// Ticket files in `dir`, in queue order.
-fn ticket_paths(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut paths: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "json" || x == "idle"))
-        .collect();
+fn ticket_paths(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut paths = list(dir)?;
+    paths.retain(|p| p.extension().is_some_and(|x| x == "json" || x == "idle"));
     paths.sort();
-    paths
+    Ok(paths)
+}
+
+/// What [`find_ticket`] found at a ticket's path.
+enum Found {
+    /// The waiter took its ticket away.
+    Nothing,
+    /// The ticket of a live waiter, or one that somebody else is looking at.
+    InUse,
+    /// A ticket whose waiter is gone, locked. Until this is dropped, nobody else moves,
+    /// replaces or removes what is at the path.
+    Left(File),
+}
+
+/// Looks at the ticket at `path`. A waiter that takes its place back puts another file
+/// there, so the file that was opened may no longer be the ticket once it is locked. Then
+/// this looks again. Passing over it would leave out a waiter that is alive, and a later
+/// one would go first.
+fn find_ticket(path: &Path) -> Result<Found> {
+    loop {
+        let Some(file) = there(File::open(path), path)? else {
+            return Ok(Found::Nothing);
+        };
+        step::at(Step::TicketOpened);
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Ok(Found::InUse),
+            Err(TryLockError::Error(e)) => {
+                return Err(e).with_context(|| format!("failed to check {}", path.display()));
+            }
+        }
+        let Some(at_path) = there(std::fs::metadata(path), path)? else {
+            return Ok(Found::Nothing);
+        };
+        let locked = file.metadata()?;
+        if (at_path.dev(), at_path.ino()) == (locked.dev(), locked.ino()) {
+            return Ok(Found::Left(file));
+        }
+    }
 }
 
 /// The waiters behind `paths` that are alive. Removes the tickets of the others, unless
@@ -516,22 +546,18 @@ fn ticket_paths(dir: &Path) -> Vec<PathBuf> {
 fn live_waiters(paths: Vec<PathBuf>) -> Result<Vec<Waiter>> {
     let mut waiters = Vec::new();
     for path in paths {
-        let Ok(file) = File::open(&path) else {
-            continue; // just left the queue
-        };
-        match file.try_lock() {
-            Ok(()) => {
-                if reservation(&path).is_none() {
-                    let _ = std::fs::remove_file(&path);
-                }
-            }
-            Err(TryLockError::WouldBlock) => {
-                if let Some(holder) = read_holder(&path) {
+        match find_ticket(&path)? {
+            Found::Nothing => {} // just left the queue
+            Found::InUse => {
+                if let Some(holder) = read_holder(&path)? {
                     waiters.push(Waiter { path, holder });
                 }
             }
-            Err(TryLockError::Error(e)) => {
-                return Err(e).with_context(|| format!("failed to check {}", path.display()));
+            Found::Left(_locked) => {
+                if reservation(&path)?.is_none() {
+                    step::at(Step::TicketExpired);
+                    let _ = std::fs::remove_file(&path);
+                }
             }
         }
     }
@@ -597,14 +623,22 @@ enum SlotState {
     Orphan,
 }
 
-/// The waiter a ticket nobody holds is reserved for, if its reservation still runs.
-fn reservation(path: &Path) -> Option<Holder> {
-    let alive = std::fs::metadata(path).ok()?.modified().ok()?;
-    let gone_for = SystemTime::now().duration_since(alive).unwrap_or_default();
-    if gone_for >= RESERVATION {
-        return None;
+/// The waiter that the ticket at `path`, [`Found::Left`], is reserved for, if its
+/// reservation still runs.
+fn reservation(path: &Path) -> Result<Option<Holder>> {
+    let Some(ticket) = there(std::fs::metadata(path), path)? else {
+        return Ok(None);
+    };
+    let gone_for = SystemTime::now().duration_since(ticket.modified()?);
+    if gone_for.unwrap_or_default() >= RESERVATION {
+        return Ok(None);
     }
-    read_holder(path).filter(|h| h.worktree.is_some())
+    match read_holder(path) {
+        Ok(holder) => Ok(holder.filter(|h| h.worktree.is_some())),
+        // Garbage that nobody waits with, e.g. after a power failure.
+        Err(e) if e.is::<serde_json::Error>() => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Replaces the holder record at `path`. Only for whoever has the lock of its slot.
@@ -622,25 +656,49 @@ fn write_ticket(path: &Path, holder: &Holder) -> Result<File> {
     let mut file = File::create(&tmp)?;
     file.lock()?;
     file.write_all(&serde_json::to_vec(holder)?)?;
+    step::at(Step::TicketWritten);
     std::fs::rename(&tmp, path)?;
     Ok(file)
 }
 
+/// `None` if there is nothing at `path`. Any other failure to look is an error: taken for
+/// "nothing", it would hide a holder or a waiter.
+fn there<T>(looked: std::io::Result<T>, path: &Path) -> Result<Option<T>> {
+    match looked {
+        Ok(found) => Ok(Some(found)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("failed to read {}", path.display())),
+    }
+}
+
+/// What is in `dir`; nothing if there is no such directory.
+fn list(dir: &Path) -> Result<Vec<PathBuf>> {
+    let paths = std::fs::read_dir(dir).and_then(|all| all.map(|e| Ok(e?.path())).collect());
+    Ok(there(paths, dir)?.unwrap_or_default())
+}
+
 /// The slot record or ticket at `path`; `None` if there is none.
-fn read_holder(path: &Path) -> Option<Holder> {
-    std::fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
+fn read_holder(path: &Path) -> Result<Option<Holder>> {
+    let Some(bytes) = there(std::fs::read(path), path)? else {
+        return Ok(None);
+    };
+    let holder = serde_json::from_slice(&bytes).with_context(|| {
+        format!(
+            "{} is damaged; delete it once no command that kr started is running",
+            path.display()
+        )
+    })?;
+    Ok(Some(holder))
 }
 
 /// True if the slot record names a command group that still has live processes.
-fn orphan_alive(path: &Path) -> bool {
-    read_holder(path).is_some_and(|h| {
+fn orphan_alive(path: &Path) -> Result<bool> {
+    Ok(read_holder(path)?.is_some_and(|h| {
         matches!(
             recorded_command(&h),
             Recorded::Same(_) | Recorded::Unproven(_)
         )
-    })
+    }))
 }
 
 /// What has become of the command group a slot record names.
@@ -776,6 +834,7 @@ impl Drop for Slot {
     fn drop(&mut self) {
         // Before the lock goes: after that, the record is the next holder's.
         let _ = std::fs::remove_file(&self.record);
+        step::at(Step::RecordRemoved);
     }
 }
 

@@ -68,11 +68,56 @@ fn an_acquired_slot_shows_its_holder_until_dropped() {
         status.holders[0].holder.as_ref().unwrap().task,
         "gate default"
     );
-    assert!(pool.is_held(Resource::Build, 1));
+    assert!(pool.is_held(Resource::Build, 1).unwrap());
 
     drop(slot);
     assert!(pool.status(Resource::Build, 1).unwrap().holders.is_empty());
-    assert!(!pool.is_held(Resource::Build, 1));
+    assert!(!pool.is_held(Resource::Build, 1).unwrap());
+    assert_eq!(pool.holder(Resource::Build, 1).unwrap(), None);
+}
+
+#[test]
+fn a_record_that_cannot_be_read_is_an_error_and_not_a_free_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::new(dir.path());
+    std::fs::create_dir_all(dir.path().join("build")).unwrap();
+    std::fs::write(dir.path().join("build/slot-1.lock"), "").unwrap();
+    let record = dir.path().join("build/slot-1.json");
+    let fails = |why: &str| {
+        let errors = [
+            pool.holder(Resource::Build, 1).err(),
+            pool.is_held(Resource::Build, 1).err(),
+            pool.status(Resource::Build, 1).err(),
+            pool.try_acquire(Resource::Build, 1, &holder("next")).err(),
+        ];
+        for e in errors {
+            let e = format!("{:#}", e.expect(why));
+            assert!(e.contains("build/slot-1.json") && e.contains(why), "{e}");
+        }
+    };
+    // Reading a directory fails, for root too.
+    std::fs::create_dir(&record).unwrap();
+    fails("failed to read");
+    std::fs::remove_dir(&record).unwrap();
+    std::fs::write(&record, "{").unwrap();
+    fails("is damaged; delete it");
+}
+
+#[test]
+fn a_ticket_that_cannot_be_read_is_kept_and_a_damaged_one_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::new(dir.path());
+    let ticket = dir.path().join("build/queue/1-1-0.json");
+    std::fs::create_dir_all(&ticket).unwrap();
+    let e = pool.status(Resource::Build, 1).unwrap_err();
+    assert!(format!("{e:#}").contains("1-1-0.json"), "{e:#}");
+    assert!(pool.enqueue(Resource::Build, &from("a", "/wt/1")).is_err());
+    assert!(ticket.exists());
+
+    std::fs::remove_dir(&ticket).unwrap();
+    std::fs::write(&ticket, "").unwrap();
+    assert!(tasks(&pool).is_empty());
+    assert!(!ticket.exists());
 }
 
 /// Runs `write` over and over while `read` looks from other threads. Returns how often
@@ -108,7 +153,7 @@ fn the_record_of_a_held_slot_is_whole_whenever_it_is_read() {
     // The command can run before anything about it is recorded: its kr is known already.
     let pid = |h: Option<Holder>| h.map(|h| h.pid);
     assert_eq!(
-        pid(pool.holder(Resource::Build, 1)),
+        pid(pool.holder(Resource::Build, 1).unwrap()),
         Some(std::process::id())
     );
     let now = Timestamp::now();
@@ -122,7 +167,7 @@ fn the_record_of_a_held_slot_is_whole_whenever_it_is_read() {
             };
             slot.set_progress(Progress { sample, at: now }).unwrap();
         },
-        || pid(pool.holder(Resource::Build, 1)) == Some(std::process::id()),
+        || pid(pool.holder(Resource::Build, 1).unwrap()) == Some(std::process::id()),
     );
     assert_eq!(missed, 0, "reads without a whole record");
 }
@@ -132,7 +177,7 @@ fn looking_at_a_free_slot_does_not_make_it_look_held() {
     let dir = tempfile::tempdir().unwrap();
     let pool = Pool::new(dir.path());
     drop(pool.try_acquire(Resource::Build, 1, &holder("done")));
-    let looks_free = || !pool.is_held(Resource::Build, 1);
+    let looks_free = || !pool.is_held(Resource::Build, 1).unwrap();
     let missed = misreads(
         |_| {
             looks_free();
