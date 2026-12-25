@@ -15,8 +15,8 @@
 - `kr queue`: each holder has `held_seconds`, `stall_after_seconds`,
   `max_hold_seconds` (null when off), `no_progress_seconds` (null before kr sampled
   it) and `suspected_stall` (no CPU progress for 2 minutes, or half its stall limit).
-  A `sim` holder also has `waiting_for_device`: null, or {kind, device, waited_seconds}
-  while it has no device yet; `device` is null when any device of the kind will do.
+  `device_waiters` are the tasks waiting for a pool device: {project, task, pid, kind,
+  device, waited_seconds}; `device` is null when any device of the kind will do.
 - `kr report`: `reclaimed_slots` {count, stall, max_hold, by_waiter, held_ms, slots};
   `device_waits` {min_wait_ms, leases_without_wait_time, kinds: [{project, kind, device,
   leases, waits, waited_ms, max_waited_ms, unfinished, candidates, suggestion}]}. The

@@ -122,7 +122,7 @@ pub fn lease<'a>(
                 loaded.project(),
                 EventKind::DeviceWait,
                 json!({
-                    "resource": "sim", "task": taken.task, "pid": holder.pid, "slot": slot,
+                    "resource": "sim", "task": taken.task, "pid": holder.pid,
                     "kind": kind, "device": device.map(|(d, _)| &d.name),
                     "candidates": candidates,
                 }),

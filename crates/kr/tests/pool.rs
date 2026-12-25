@@ -802,26 +802,24 @@ fn a_wait_for_a_kind_is_announced_shown_and_recorded_apart_from_the_boot() {
     let log = repo.log("waiter");
     assert!(log.contains("Krill-Verify-iPad-1 by owner"), "{log}");
 
-    let row = |queue: &serde_json::Value, task: &str| {
-        queue["holders"]
+    let waiters = || {
+        repo.sim_queue("2")["device_waiters"]
             .as_array()
             .unwrap()
-            .iter()
-            .find(|h| h["task"] == task)
-            .cloned()
-            .unwrap_or_default()
+            .clone()
     };
-    wait_until(|| row(&repo.sim_queue("2"), "waiter")["waiting_for_device"].is_object());
-    let queue = repo.sim_queue("2");
-    assert!(row(&queue, "owner")["waiting_for_device"].is_null());
-    let wait = row(&queue, "waiter")["waiting_for_device"].clone();
-    assert_eq!(wait["kind"], "iPad", "{queue}");
-    assert!(wait["device"].is_null(), "{queue}");
-    assert!(wait["waited_seconds"].is_u64(), "{queue}");
+    wait_until(|| !waiters().is_empty());
+    let waiting = waiters();
+    assert_eq!(waiting.len(), 1, "the owner has its device: {waiting:?}");
+    assert_eq!(waiting[0]["task"], "waiter");
+    assert_eq!(waiting[0]["kind"], "iPad");
+    assert!(waiting[0]["device"].is_null(), "{waiting:?}");
+    assert!(waiting[0]["waited_seconds"].is_u64(), "{waiting:?}");
     let human = repo.output("2", &["queue", "sim"]);
     assert!(
-        human.contains("1 of the holders waiting for a device")
-            && human.contains("WAITING FOR a `iPad` device for"),
+        human.contains(", 1 waiting for a device")
+            && human.contains("waiting for a device: Krill · waiter")
+            && human.contains("any `iPad` device"),
         "{human}"
     );
 
@@ -829,7 +827,7 @@ fn a_wait_for_a_kind_is_announced_shown_and_recorded_apart_from_the_boot() {
     repo.release("owner");
     ends(&mut owner);
     wait_until(|| repo.ready("waiter"));
-    assert!(row(&repo.sim_queue("2"), "waiter")["waiting_for_device"].is_null());
+    assert!(waiters().is_empty());
     repo.release("waiter");
     ends(&mut waiter);
 
@@ -874,6 +872,7 @@ fn a_waiter_killed_while_it_waits_for_a_device_leaves_a_record() {
     // Neither the slot nor the wait of the dead kr is shown.
     let queue = repo.sim_queue("2");
     assert_eq!(queue["holders"].as_array().unwrap().len(), 1, "{queue}");
+    assert_eq!(queue["device_waiters"], serde_json::json!([]), "{queue}");
     repo.release("owner");
     ends(&mut owner);
     let report = repo.output("2", &["report", "--json"]);

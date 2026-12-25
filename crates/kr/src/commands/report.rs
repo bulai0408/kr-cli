@@ -740,8 +740,6 @@ fn device_waits(runs: &[RunEvents]) -> DeviceWaits {
             .filter(|e| e.fields["resource"] == "sim")
             .find_map(|e| e.fields["capacity"].as_u64())
             .unwrap_or(0);
-        // Slots whose holder waits for a device at this point of the run.
-        let mut waiting = BTreeSet::new();
         for e in &r.events {
             let f = &e.fields;
             let (device, waited) = match e.kind {
@@ -761,14 +759,12 @@ fn device_waits(runs: &[RunEvents]) -> DeviceWaits {
                 .entry((e.project.as_deref(), kind, device))
                 .or_default();
             k.capacity = k.capacity.max(capacity);
-            let slot = f["slot"].as_u64();
             let Some(ms) = waited else {
                 k.started += 1;
-                waiting.insert(slot);
                 continue;
             };
             k.leases += 1;
-            k.leased_after_wait += usize::from(waiting.remove(&slot));
+            k.leased_after_wait += usize::from(ms > 0);
             if ms >= DEVICE_WAIT_MIN_MS {
                 k.waited.push(ms);
                 let of = f["candidates"].as_u64();

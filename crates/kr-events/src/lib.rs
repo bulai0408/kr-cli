@@ -108,7 +108,7 @@ pub enum EventKind {
     FilterMismatch,
     /// A task holds a `sim` slot and every pool device that would do is taken; written
     /// once, when the wait starts, so a waiter that is killed leaves a trace too. Fields:
-    /// resource (`sim`), task, pid, slot, kind (device kind), device (the one device
+    /// resource (`sim`), task, pid, kind (device kind), device (the one device
     /// asked for by name or UDID, else null), candidates (how many devices would do).
     DeviceWait,
     /// A pool simulator was leased and booted. Fields: device, udid, kind, task, slot,
