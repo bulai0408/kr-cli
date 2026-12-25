@@ -50,10 +50,15 @@ pub enum EventKind {
     /// A task got a slot. Fields include `waited_ms`, all the time since it asked. If it
     /// took a pool device with it, `device_wait_ms` is the part it waited for the device
     /// while a slot was free.
+    ///
+    /// With a pool device also `kind`, the device kind it asked for. A lane of `kr run` adds
+    /// `lane` (from 0) and `extra`: true for one that did not queue but took a slot and a
+    /// device nobody waited for (ADR 0035 §3).
     SlotAcquired,
     /// A task gave a slot back. Fields include `held_ms`. `kr lock --compilation-cache`
     /// adds `compilation_cache` (ADR 0028): enabled, and dir and xcconfig when on, or
-    /// the reason it was ignored.
+    /// the reason it was ignored. `yielded` (true) is there when a lane gave its slot and
+    /// device back before its run was done, because somebody waited.
     SlotReleased,
     /// kr took a slot back from a holder that went over a limit and ended its command
     /// (ADR 0030). Fields: resource, slot, task, reason (`stall` or `max_hold`),
@@ -164,8 +169,9 @@ pub enum EventKind {
     /// fifteen}, pressure.
     LoadSample,
     /// The device listed the tests and kr picked those of `kr run --only` and split them
-    /// (ADR 0035). Fields: tests (how many were picked), lanes (how many devices they were split for), parts (each:
-    /// item, part of parts, tests, `estimate_ms`), missing (filters that selected none),
+    /// (ADR 0035). Fields: tests (how many were picked), lanes (how many devices the run may
+    /// use at once, which they were split for), parts (each: item, part of parts, tests,
+    /// `estimate_ms`), missing (filters that selected none),
     /// disabled (named tests that the scheme or test plan leaves out).
     PartsPlanned,
     /// The scheduler gave a simulator lane its next item. Fields: lane, kind (device

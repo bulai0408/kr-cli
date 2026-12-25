@@ -466,6 +466,10 @@ pub struct Recording {
     /// Recording does not set it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub panics: bool,
+    /// Replayed as often as it is asked for, not once: for what kr looks at again and
+    /// again, e.g. the load. Recording does not set it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repeats: bool,
     /// Files the command leaves, which a replay writes. Recording does not see them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub writes: Vec<Written>,
@@ -564,7 +568,10 @@ impl Runner for ReplayRunner {
     fn run(&self, cmd: &Command) -> Result<Output> {
         let mut pending = self.pending.lock().unwrap();
         if let Some(i) = pending.iter().position(|r| r.matches(cmd)) {
-            let rec = pending.remove(i).unwrap();
+            let rec = match pending[i].repeats {
+                true => pending[i].clone(),
+                false => pending.remove(i).unwrap(),
+            };
             drop(pending);
             assert!(!rec.panics, "the replay of `{}` panics", cmd.program);
             rec.write(cmd)?;
@@ -639,6 +646,7 @@ impl Sanitizer {
             timed_out: rec.timed_out,
             duration_ms: rec.duration_ms,
             panics: rec.panics,
+            repeats: rec.repeats,
             writes: rec.writes,
         }
     }
@@ -700,6 +708,7 @@ impl<R: Runner> RecordingRunner<R> {
             timed_out: out.timed_out,
             duration_ms: None,
             panics: false,
+            repeats: false,
             writes: Vec::new(),
         });
         std::fs::create_dir_all(&self.dir)?;

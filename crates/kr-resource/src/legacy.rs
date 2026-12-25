@@ -162,6 +162,17 @@ impl LegacyLock {
         self.acquire_while(task, on_wait, || Ok(()))
     }
 
+    /// A share of the lock if this process, or an ancestor of it, holds it now. Never waits
+    /// and never joins the lock's queue.
+    pub fn try_share(&self) -> Option<LegacyGuard> {
+        if let Some(count) = held_map().get_mut(&self.lock_dir) {
+            *count += 1;
+            return Some(self.guard(Kind::Shared));
+        }
+        let ancestor = self.owner().is_some_and(|o| crate::is_ancestor(o.pid));
+        ancestor.then(|| self.guard(Kind::Ancestor))
+    }
+
     /// Like [`Self::acquire`], but calls `keep_waiting` as soon as it cannot take the
     /// lock at once and then several times a second. An error from it ends the wait and
     /// removes the ticket. Also called while another thread of this process waits for

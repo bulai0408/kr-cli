@@ -118,6 +118,14 @@ pub struct Planned<T> {
     pub estimate: Duration,
 }
 
+/// How many devices one run of named tests may use at once: half the `sim` capacity, rounded
+/// up, so that others find a slot; no more than there are of its kind, and none that would
+/// have less than [`MIN_PART`] to do (ADR 0035 §3). At least one.
+pub fn most_lanes(capacity: usize, devices: usize, total: Duration) -> usize {
+    let worth = total.div_duration_f64(MIN_PART) as usize;
+    capacity.div_ceil(2).min(devices).min(worth).max(1)
+}
+
 /// Splits items into parts for `lanes` devices, longest first. `items` are the tests of
 /// each item with how long each should take. An item longer than an even share of the
 /// lanes becomes several parts, of neighbouring tests in their order; none is planned
@@ -354,6 +362,19 @@ mod tests {
         match items.end(part(0, 2), Done(())) {
             Some(ItemEnd::Done(_, took)) => assert!(took >= Duration::from_millis(20)),
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_run_uses_at_most_half_the_slots_and_no_device_for_less_than_a_minute() {
+        let hour = Duration::from_secs(3600);
+        for (capacity, half) in [(1, 1), (2, 1), (3, 2), (5, 3), (8, 4)] {
+            assert_eq!(most_lanes(capacity, 9, hour), half, "sim {capacity}");
+        }
+        assert_eq!(most_lanes(8, 2, hour), 2, "two devices");
+        for (seconds, lanes) in [(0, 1), (119, 1), (120, 2), (200, 3)] {
+            let total = Duration::from_secs(seconds);
+            assert_eq!(most_lanes(8, 9, total), lanes, "{seconds} s");
         }
     }
 }
