@@ -12,6 +12,8 @@ cargo run -p kr-exec --example record -- tests/fixtures/simctl/list-devices.json
 # 命令输出可能含凭证时，加 --redact-file <KEY=VALUE 文件>，文件里的每个值都会被替换成 <redacted>
 ```
 
+要录 `swift` 或会解析 Swift 包的 `xcodebuild`，先 `cargo build -p kr-exec --example record`，再直接执行 `target/debug/examples/record`：`cargo run` 起的程序在沙箱里，SwiftPM 会失败（ADR 0008）。
+
 提交前看一遍新文件，确认没有个人信息。
 
 ## 现有素材
