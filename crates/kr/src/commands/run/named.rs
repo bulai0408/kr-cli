@@ -3,6 +3,7 @@
 //! Every test named must run and pass: nothing is run again, nothing is left to decide.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -13,7 +14,7 @@ use kr_events::{Event, EventKind};
 use kr_run::Final;
 use kr_run::parts::{PartEnd, PartOf, split, unaccounted};
 use kr_sim::{Simctl, existing_and_planned};
-use kr_xcode::{Enumeration, selects};
+use kr_xcode::{Enumeration, XcTestRun, selects};
 use serde_json::json;
 
 use super::{ItemResult, Part, Shared, WorkItem, XctestRun, end_part, ensure_products, evidence};
@@ -53,6 +54,13 @@ pub struct NamedArgs {
     /// With --only: the task name shown in `kr queue`. Default: `run --only <first> +N`.
     #[arg(long)]
     task: Option<String>,
+
+    /// With --only: run the tests of this `.xctestrun`, which `xcodebuild
+    /// build-for-testing` left with its products, instead of building the project's
+    /// scheme. Whether they are current and how they are signed is up to you; kr checks
+    /// before each part that they are still the same.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["remote", "device"])]
+    xctestrun: Option<PathBuf>,
 }
 
 fn filter(text: &str) -> Result<String, String> {
@@ -77,16 +85,22 @@ impl NamedArgs {
     }
 
     /// What was asked for, or `None` without `--only`. `device`: the real device to run on.
-    pub fn resolve(&self, project: &ProjectConfig, device: Option<&str>) -> Result<Option<Named>> {
+    pub fn resolve(
+        &self,
+        project: &ProjectConfig,
+        device: Option<&str>,
+        cwd: &Path,
+    ) -> Result<Option<Named>> {
         let Some(first) = self.only.first() else {
             // Not clap's `requires`: it lets them pass next to a scenario, which `--only`
             // conflicts with.
             let alone = [
-                ("--kind", &self.kind),
-                ("--name", &self.name),
-                ("--task", &self.task),
+                ("--kind", self.kind.is_some()),
+                ("--name", self.name.is_some()),
+                ("--task", self.task.is_some()),
+                ("--xctestrun", self.xctestrun.is_some()),
             ];
-            if let Some((flag, _)) = alone.iter().find(|(_, value)| value.is_some()) {
+            if let Some((flag, _)) = alone.iter().find(|(_, given)| *given) {
                 return Err(BadArguments(format!(
                     "{flag} goes with --only; a scenario or suite has its device in .kr.toml"
                 ))
@@ -111,7 +125,17 @@ impl NamedArgs {
                 kind.to_owned()
             }
         };
-        if project.project.scheme.is_none() {
+        if let Some(file) = &self.xctestrun {
+            let is = file.extension().is_some_and(|x| x == "xctestrun")
+                && XcTestRun::read(&cwd.join(file)).is_ok_and(|run| !run.targets.is_empty());
+            if !is {
+                return Err(BadArguments(format!(
+                    "{} is no .xctestrun file; `xcodebuild build-for-testing` leaves one in its Build/Products",
+                    file.display()
+                ))
+                .into());
+            }
+        } else if project.project.scheme.is_none() {
             bail!("--only needs [project].scheme in .kr.toml: the scheme that builds the tests");
         }
         let mut only: Vec<String> = Vec::new();
@@ -125,15 +149,19 @@ impl NamedArgs {
             n => format!("run --only {first} +{}", n - 1),
         });
         let place = |flag: &str, value: &str| format!(" {flag} {}", quoted(value));
+        let xctestrun = self.xctestrun.as_ref();
+        let products = xctestrun.map(|file| place("--xctestrun", &file.display().to_string()));
         Ok(Some(Named {
             only,
             kind,
-            place: match (&self.name, &self.kind, device) {
-                (Some(name), ..) => place("--name", name),
-                (_, Some(kind), _) => place("--kind", kind),
-                (.., Some(device)) => place("--device", device),
-                _ => String::new(),
-            },
+            xctestrun: xctestrun.map(|file| cwd.join(file)),
+            again: products.unwrap_or_default()
+                + &match (&self.name, &self.kind, device) {
+                    (Some(name), ..) => place("--name", name),
+                    (_, Some(kind), _) => place("--kind", kind),
+                    (.., Some(device)) => place("--device", device),
+                    _ => String::new(),
+                },
             device: self.name.clone(),
             task,
         }))
@@ -161,8 +189,10 @@ pub(crate) struct Named {
     pub(crate) device: Option<String>,
     /// Shown in `kr queue`.
     pub(crate) task: String,
-    /// The flags that choose the same place again, with a space before them.
-    place: String,
+    /// The products to run, instead of building them: an absolute `.xctestrun` path.
+    pub(crate) xctestrun: Option<PathBuf>,
+    /// The other flags of a command that runs tests there again, with a space before them.
+    again: String,
 }
 
 impl Named {
@@ -224,6 +254,8 @@ impl Named {
         let lost = r.proof.iter().filter(|p| !p.ran);
         let lost: Vec<&str> = lost.map(|p| p.test.as_str()).collect();
         match (again.is_empty(), lost.is_empty()) {
+            // Its passes do not count either.
+            _ if r.products_changed.is_some() => again = vec![&r.name],
             // Some were skipped: running them there again changes nothing.
             (true, true) => return,
             (true, false) => again.push(&r.name),
@@ -234,7 +266,9 @@ impl Named {
             .map(|id| format!("--only {}", quoted(id)))
             .collect();
         let known = |at: &str| r.load.as_ref().is_some_and(|load| !load[at].is_null());
-        if let Some(high) = &r.high_load {
+        if r.products_changed.is_some() {
+            // Known why, and not the load.
+        } else if let Some(high) = &r.high_load {
             let note = format!("the load was high while it ran ({high}); it may be why");
             r.notes.push(note);
         } else if known("start") && known("end") {
@@ -245,7 +279,7 @@ impl Named {
             "{}{}{}",
             evidence::AGAIN,
             only.join(" "),
-            self.place
+            self.again
         ));
     }
 }
@@ -503,6 +537,7 @@ fn durations(s: &Shared<'_>, device: &str) -> BTreeMap<String, Duration> {
     let mut all: BTreeMap<String, Vec<Duration>> = BTreeMap::new();
     for e in s.loaded.events().read_since(since).unwrap_or_default() {
         if e.kind != EventKind::ItemEnd
+            || e.fields["products_changed"].is_string()
             || e.project.as_deref() != s.loaded.project()
             || !e.fields["device"].as_str().is_some_and(alike)
         {

@@ -218,6 +218,13 @@ fn additional_scenarios_include_project_scoped_cofailure_and_flaky_sample_counts
         log.append(&Event::now(run, Some("Krill"), EventKind::ItemEnd, fields))
             .unwrap();
     }
+    // Nobody knows which products ran.
+    let run = RunId::new();
+    for name in ["detail", "favorites"] {
+        let fields = json!({"item":name,"passed":false,"flaky":[],"tests":{"passed":1},"products_changed":"App was written again"});
+        log.append(&Event::now(run, Some("Krill"), EventKind::ItemEnd, fields))
+            .unwrap();
+    }
     // Nor are tests of `kr run --only` in a class of the same name.
     let run = RunId::new();
     for name in ["detail", "favorites"] {

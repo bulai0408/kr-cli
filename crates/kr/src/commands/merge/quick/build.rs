@@ -93,6 +93,7 @@ pub(super) fn run(
                     format!("generic/platform={platform}")
                 };
                 let job = BuildJob {
+                    given: None,
                     dir: PathBuf::new(),
                     action: "build",
                     scheme: scheme.clone(),

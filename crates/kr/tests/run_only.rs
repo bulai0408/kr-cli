@@ -880,11 +880,15 @@ fn only_passes_on_devices_of_the_same_kind_say_how_long_a_test_takes() {
     let day = jiff::Timestamp::now()
         .to_zoned(jiff::tz::TimeZone::UTC)
         .date();
+    // Of other products than the run was given, maybe.
+    let mut changed = end("KrSample-Verify-1", "passed", 300.0);
+    changed["fields"]["products_changed"] = json!("App was written again");
     let lines = [
         end("KrSample-Verify-2", "passed", 80.0), // the other device of the kind
         end("KrSample-Verify-1", "failed", 600.0),
         end("KrSample-Verify-iPad-1", "passed", 300.0),
         end("somebody's iPhone", "passed", 300.0),
+        changed,
     ];
     let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
     std::fs::write(events.join(format!("{day}.ndjson")), text).unwrap();
@@ -935,6 +939,291 @@ fn rejudging_a_named_test_does_not_use_the_quarantine_either() {
     );
 }
 
+/// The products of another build, outside of where kr builds, and their `.xctestrun`.
+fn given_products(s: &Sample) -> (PathBuf, PathBuf) {
+    let repo = s.home.path().join("repo");
+    let dir = repo.join("build/Mine/Products");
+    std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+    std::fs::rename(repo.join("build/kr/DerivedData/Build/Products"), &dir).unwrap();
+    // Not recorded: the executables.
+    std::fs::create_dir_all(dir.join("Debug-iphonesimulator/KrSampleUITests-Runner.app")).unwrap();
+    std::fs::write(app(&dir), "built once").unwrap();
+    // As an XCFramework that is linked and not embedded: only dyld is told of it.
+    let extra = dir.join("Debug-iphonesimulator/Extra.framework");
+    std::fs::create_dir(&extra).unwrap();
+    std::fs::write(extra.join("Extra"), "built once").unwrap();
+    let file = dir.join("KrSample_iphonesimulator27.1-arm64-x86_64.xctestrun");
+    (dir, file)
+}
+
+fn app(products: &Path) -> PathBuf {
+    let app = products.join("Debug-iphonesimulator/KrSample.app");
+    std::fs::create_dir_all(&app).unwrap();
+    app.join("KrSample")
+}
+
+const GIVEN: &str = "build/Mine/Products/KrSample_iphonesimulator27.1-arm64-x86_64.xctestrun";
+
+/// `recs` as recorded with the given products, and without anything that builds.
+fn with_given(recs: Vec<Recording>) -> Vec<Recording> {
+    let mut recs = recs;
+    recs.retain(|r| {
+        let builds = r.args.iter().any(|a| a == "build-for-testing");
+        !builds && !r.args.iter().any(|a| a.starts_with("xcodegen"))
+    });
+    for a in recs.iter_mut().flat_map(|r| &mut r.args) {
+        *a = a.replace("build/kr/DerivedData/Build/Products", "build/Mine/Products");
+    }
+    recs
+}
+
+#[test]
+fn given_products_are_run_and_not_built() {
+    let s = Sample::new();
+    given_products(&s);
+    let args = [&["--json"], &PASS[..], &["--xctestrun", GIVEN]].concat();
+    let ran = s.kr(&with_given(named("pass")), &args);
+    assert_eq!(ran.code, Some(0), "{}{}", ran.out, ran.err);
+    // Nothing was built and no build slot asked for.
+    let resources: Vec<Value> = s
+        .of("queue_start")
+        .iter()
+        .map(|f| f["resource"].clone())
+        .collect();
+    assert_eq!(resources, ["sim"]);
+    assert!(s.of("build_cache_hit").is_empty());
+    let build = &ran.json()["build"];
+    assert!(
+        build["xctestrun"].as_str().unwrap().ends_with(GIVEN),
+        "{build}"
+    );
+    let hash = build["products_hash"].as_str().unwrap();
+    assert_eq!(hash.len(), 64);
+    for end in s.of("item_end") {
+        assert_eq!(end["identity"]["products_hash"], hash);
+        assert_eq!(end["identity"]["input_hash"], Value::Null);
+    }
+    // Another run of the same products says so too; a person sees which they were.
+    let ran = s.kr(&with_given(named("pass")), &args[1..]);
+    assert!(
+        ran.out.contains("run: 3/3 PASS · tests of /"),
+        "{}",
+        ran.out
+    );
+    assert_eq!(
+        s.of("item_end").last().unwrap()["identity"]["products_hash"],
+        hash
+    );
+}
+
+/// What somebody does to the products in a directory.
+type Change = fn(&Path);
+
+/// Runs [`PASS`] with given products and does `change` to them while the `nth` class runs.
+/// Returns the classes in the order they ran, too.
+fn changed_during(s: &Sample, nth: usize, change: Change) -> (Ran, Vec<String>) {
+    let (dir, _) = given_products(s);
+    let recs = edited(with_given(named("pass")), runs, |r| {
+        r.duration_ms = Some(1500)
+    });
+    let args = [&PASS[..], &["--xctestrun", GIVEN]].concat();
+    let child = s.command(&recs, &args).spawn().unwrap();
+    // A part has its directory once kr has seen that the products are the same.
+    let parts = || {
+        let runs = std::fs::read_dir(s.home.path().join("repo/build/kr/evidence"));
+        let runs = runs.into_iter().flatten().map(|run| run.unwrap().path());
+        runs.flat_map(|run| std::fs::read_dir(run).unwrap())
+            .filter(|class| class.as_ref().unwrap().path().join("part-1").is_dir())
+            .count()
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while parts() < nth {
+        assert!(Instant::now() < deadline, "class {nth} did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    change(&dir);
+    let ran = finish(child);
+    let order = s.ended().into_iter().map(|(name, _)| name).collect();
+    (ran, order)
+}
+
+const REBUILT: Change = |dir| std::fs::write(app(dir), "built twice").unwrap();
+
+#[test]
+fn products_that_change_while_a_part_runs_fail_it_and_the_ones_after_it() {
+    let ways: [(Change, &str); 3] = [
+        (
+            |dir| {
+                let extra = dir.join("Debug-iphonesimulator/Extra.framework/Extra");
+                std::fs::write(extra, "built twice").unwrap();
+            },
+            "Extra.framework/Extra was written again",
+        ),
+        (REBUILT, "KrSample.app/KrSample was written again"),
+        (|dir| std::fs::remove_dir_all(dir).unwrap(), "cannot read /"),
+    ];
+    for (change, says) in ways {
+        let s = Sample::new();
+        let (ran, order) = changed_during(&s, 2, change);
+        assert_eq!(ran.code, Some(1), "{}{}", ran.out, ran.err);
+        // The one that had ended before was checked, and stands.
+        assert!(ran.out.contains("run: 1/3 PASS"), "{}", ran.out);
+        assert!(
+            ran.item(&order[0]).starts_with("PASS: "),
+            "{}",
+            ran.item(&order[0])
+        );
+        let during = ran.item(&order[1]);
+        let why = "the test products changed while this part ran: ";
+        assert!(during.starts_with("FAIL: "), "{during}");
+        assert!(during.contains(&format!("\n  {why}")), "{during}");
+        assert!(during.contains(says), "{says}: {during}");
+        // Its tests did not fail, but have to run again.
+        assert!(!during.contains("did not pass"), "{during}");
+        assert!(
+            during.contains(&format!("run it again: kr run --only {} ", order[1])),
+            "{during}"
+        );
+        let after = ran.item(&order[2]);
+        assert!(after.starts_with("FAIL: "), "{after}");
+        assert!(
+            after.contains("\n  the test products changed during the run: "),
+            "{after}"
+        );
+        // Nobody rebuilds what is not kr's.
+        assert!(s.of("queue_start").iter().all(|f| f["resource"] == "sim"));
+
+        let marked = |f: &Value| f["products_changed"].as_str().map(|w| w.starts_with(why));
+        let ends = s.of("item_end");
+        assert_eq!(
+            ends.iter().map(marked).collect::<Vec<_>>(),
+            [None, Some(true), None]
+        );
+        assert_eq!(ends[1]["tests"]["failed"], 0);
+        let result = read_json(&evidence(&s).join("result.json"));
+        let items = result["items"].as_array().unwrap();
+        let item = items.iter().find(|i| i["name"] == *order[1]).unwrap();
+        assert_eq!(marked(item), Some(true));
+        assert_eq!(item["parts"][0]["passed"], false);
+        for case in item["cases"].as_array().unwrap() {
+            assert_eq!(case["outcome"], "passed");
+            assert_eq!(case["failure"], item["products_changed"]);
+        }
+        // Judged again it is no pass either.
+        let again = s.kr(&[], &["--json", "rejudge"]).json();
+        assert_eq!(again["changed"], 0, "{again:#}");
+        let runs = s.state().join("runs");
+        let run = std::fs::read_dir(runs).unwrap().next().unwrap().unwrap();
+        let logs = format!("{}.part-1/verdict.json", order[1].replace('/', "."));
+        let verdict = read_json(&run.path().join(logs));
+        assert!(marked(&verdict["first"]).unwrap(), "{verdict:#}");
+        assert_eq!(verdict["verdict"]["reasons"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn products_that_change_while_the_last_part_runs_leave_no_pass() {
+    let s = Sample::new();
+    let (ran, order) = changed_during(&s, 3, REBUILT);
+    assert_eq!(ran.code, Some(1), "{}{}", ran.out, ran.err);
+    assert!(ran.out.contains("run: 2/3 PASS"), "{}", ran.out);
+    let last = ran.item(&order[2]);
+    assert!(last.contains("changed while this part ran"), "{last}");
+}
+
+#[test]
+fn products_written_again_as_they_were_while_a_part_runs_are_no_change() {
+    let s = Sample::new();
+    let (ran, _) = changed_during(&s, 1, |dir| {
+        std::fs::write(app(dir), "built once").unwrap();
+    });
+    assert_eq!(ran.code, Some(0), "{}{}", ran.out, ran.err);
+    assert!(ran.out.contains("run: 3/3 PASS"), "{}", ran.out);
+}
+
+#[test]
+fn the_command_to_run_again_names_the_given_products() {
+    let s = Sample::new();
+    given_products(&s);
+    let ran = s.kr(
+        &with_given(named("fail")),
+        &[
+            "run",
+            "--only",
+            SETTINGS,
+            "--xctestrun",
+            GIVEN,
+            "--kind",
+            "default",
+        ],
+    );
+    assert_eq!(ran.code, Some(1), "{}{}", ran.out, ran.err);
+    assert_eq!(
+        run_again(&ran),
+        [
+            "run",
+            "--only",
+            "KrSampleUITests/SettingsUITests/testFailsOnRequest()",
+            "--xctestrun",
+            GIVEN,
+            "--kind",
+            "default",
+        ]
+    );
+}
+
+#[test]
+fn given_products_need_no_scheme_and_are_checked_for_isolation() {
+    let s = Sample::new();
+    let (_, _) = given_products(&s);
+    let file = s.home.path().join("repo/.kr.toml");
+    let config = std::fs::read_to_string(&file).unwrap();
+    let ours = "scheme = \"KrSample\"\nconfiguration";
+    assert!(config.contains(ours));
+    let config = config.replace(ours, "configuration");
+    let suite = config.find("[suites.unit]").unwrap();
+    let rest = config[suite..].find("[scenarios.launch]").unwrap() + suite;
+    let config = format!("{}{}", &config[..suite], &config[rest..]);
+    let config = config.replace("suites = [\"unit\"]\n", "");
+    std::fs::write(&file, &config).unwrap();
+    let args = ["run", "--only", SETTINGS, "--xctestrun", GIVEN];
+    let ran = s.kr(&with_given(named("fail")), &args);
+    assert!(ran.out.contains("run: 0/1 PASS"), "{}{}", ran.out, ran.err);
+
+    let ids = "bundle_ids = [\"dev.kr.sample.e2e\"]";
+    assert!(config.contains(ids));
+    std::fs::write(&file, config.replace(ids, "bundle_ids = [\"other.app\"]")).unwrap();
+    let ran = s.kr(&with_given(named("fail")), &args);
+    assert!(
+        ran.out
+            .starts_with("FAIL: run · isolation failed; nothing ran"),
+        "{}",
+        ran.out
+    );
+
+    let wrong = ["run", "--only", "Nope/A", "--xctestrun", GIVEN];
+    let ran = s.kr(&with_given(named("fail")), &wrong);
+    assert!(
+        ran.out.contains("xctestrun does not have (it has "),
+        "{}",
+        ran.out
+    );
+}
+
+#[test]
+fn an_xctestrun_that_is_none_inside_is_a_bad_argument() {
+    let s = Sample::new();
+    let file = s.home.path().join("repo/broken.xctestrun");
+    let empty = r#"<plist version="1.0"><dict/></plist>"#;
+    for content in ["not a property list", empty] {
+        std::fs::write(&file, content).unwrap();
+        let args = ["run", "--only", LAUNCH, "--xctestrun", "broken.xctestrun"];
+        let ran = s.kr(&[], &args);
+        assert_eq!(ran.code, Some(2), "{}{}", ran.out, ran.err);
+        assert!(ran.err.contains("is no .xctestrun file"), "{}", ran.err);
+    }
+}
+
 #[test]
 fn arguments_that_make_no_sense_together_are_refused() {
     let s = Sample::new();
@@ -953,6 +1242,26 @@ fn arguments_that_make_no_sense_together_are_refused() {
             "cannot be used with",
         ),
         (vec!["launch", "--task", "x"], "--task goes with --only"),
+        (
+            vec!["launch", "--xctestrun", "x.xctestrun"],
+            "--xctestrun goes with --only",
+        ),
+        (
+            vec!["--only", LAUNCH, "--xctestrun", "nope.xctestrun"],
+            "nope.xctestrun is no .xctestrun file",
+        ),
+        (
+            vec!["--only", LAUNCH, "--xctestrun", ".kr.toml"],
+            ".kr.toml is no .xctestrun file",
+        ),
+        (
+            vec!["--only", LAUNCH, "--xctestrun", GIVEN, "--remote", "mini"],
+            "cannot be used with",
+        ),
+        (
+            vec!["--only", LAUNCH, "--xctestrun", GIVEN, "--device", "x"],
+            "cannot be used with",
+        ),
         (
             vec!["launch", "--kind", "default"],
             "--kind goes with --only",

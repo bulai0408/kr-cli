@@ -4,6 +4,7 @@
 
 pub(crate) mod evidence;
 pub(crate) mod named;
+mod products;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -108,7 +109,10 @@ pub fn run(ctx: &Ctx, args: RunArgs) -> Result<ExitCode> {
     }
     let loaded = ctx.load()?;
     let (project, root) = loaded.require_project()?;
-    let mut sel = match args.named.resolve(project, args.device.as_deref())? {
+    let mut sel = match args
+        .named
+        .resolve(project, args.device.as_deref(), &ctx.cwd)?
+    {
         Some(named) => Selection {
             named: Some(named),
             ..Selection::default()
@@ -236,6 +240,10 @@ pub(crate) struct ItemResult {
     /// but that says nothing about its tests: it counts in no statistics of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) kr_error: Option<String>,
+    /// Set when the products kr was given changed while a part ran, with what happened. The
+    /// item fails, whatever its tests did: kr cannot say which products they ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    products_changed: Option<String>,
     /// Only failed tests fail the item: nothing else (a timeout, missing tests, an
     /// invalid rerun filter, a lost device) does. Then classifying the failures can
     /// change the verdict.
@@ -293,6 +301,7 @@ impl ItemResult {
             parts: Vec::new(),
             proof: Vec::new(),
             kr_error: None,
+            products_changed: None,
             only_test_failures: false,
             decisions: Vec::new(),
         }
@@ -373,6 +382,7 @@ impl ItemResult {
             whole.proof.extend(part.proof);
             whole.high_load = whole.high_load.or(part.high_load);
             whole.unverified_reason = whole.unverified_reason.or(part.unverified_reason);
+            whole.products_changed = whole.products_changed.or(part.products_changed);
         }
         whole.summary.truncate(3);
         whole
@@ -502,6 +512,8 @@ struct Shared<'a> {
     named: Option<&'a Named>,
     /// What they turned out to be, once a device has listed them.
     listed: OnceLock<named::Listed>,
+    /// The products it runs, if kr did not build them.
+    given: Option<products::Given>,
     /// The real device the run's items run on (`kr run --device`).
     device: Option<kr_device::Device>,
 }
@@ -815,7 +827,7 @@ fn execute_run(
     let sel = &sel;
     let _sampler = LoadSampler::start(loaded, run_id);
     let developer_dir = loaded.developer_dir(ctx)?;
-    let identity = identity(ctx, loaded, root, runner.as_ref(), developer_dir.as_deref());
+    let mut identity = identity(ctx, loaded, root, runner.as_ref(), developer_dir.as_deref());
     let jobs = check::build_jobs(project, sel)?;
     let mut steps = Steps {
         loaded,
@@ -833,6 +845,11 @@ fn execute_run(
         runner.as_ref(),
         developer_dir.as_deref(),
     );
+    let given = sel.named.as_ref().and_then(|n| n.xctestrun.as_deref());
+    let given = given.map(products::Given::read).transpose()?;
+    if let Some(given) = &given {
+        identity["products_hash"] = json!(given.hash);
+    }
     let mut built = true;
     if !check::stale(&jobs, &hashes, root, &mut steps).is_empty() {
         let task = sel.named.as_ref().map_or(label, |named| &named.task);
@@ -899,6 +916,7 @@ fn execute_run(
         lane_errors: Mutex::default(),
         named: sel.named.as_ref(),
         listed: OnceLock::new(),
+        given,
         device,
     };
     let mut results: Vec<ItemResult> = Vec::new();
@@ -978,7 +996,7 @@ fn execute_run(
             not_started: shared.not_started.into_inner().unwrap(),
         };
         stop.record(loaded, run_id, &results)?;
-        let (build, build_text) = build_summary(&steps);
+        let (build, build_text) = build_summary(&steps, shared.given.as_ref());
         report(
             ctx,
             &Summary {
@@ -1055,7 +1073,7 @@ fn execute_run(
     if !pending.is_empty() {
         end["decisions_pending"] = json!(pending.len());
     }
-    let (build, build_text) = build_summary(&steps);
+    let (build, build_text) = build_summary(&steps, shared.given.as_ref());
     let summary = Summary {
         evidence: evidence.as_ref(),
         selection: sel.selection.as_ref(),
@@ -1820,6 +1838,9 @@ fn item_end(s: &Shared<'_>, r: &ItemResult) -> Result<()> {
             if let Some(error) = &r.kr_error {
                 fields["kr_error"] = json!(error);
             }
+            if let Some(what) = &r.products_changed {
+                fields["products_changed"] = json!(what);
+            }
             if !r.parts.is_empty() {
                 fields["parts"] = json!(r.parts);
             }
@@ -1980,7 +2001,12 @@ fn failed(
 /// Test products can disappear while a run waits (Krill: a workspace deleted midway).
 /// Before each item: if they are gone, rebuild them once under a `build` slot.
 /// `Ok(Some(note))` after a rebuild; `Err` says why the item cannot run and what to do.
+/// Products kr was given are not kr's to build: they must be the same as at the start.
 fn ensure_products(s: &Shared<'_>, item: &WorkItem) -> Result<Option<String>, String> {
+    if let Some(given) = &s.given {
+        let changed = |what| format!("the test products changed during the run: {what}");
+        return given.check().map(|()| None).map_err(changed);
+    }
     let job = &s.jobs[item.job];
     let products = job.products(s.root);
     let present = || job.xctestrun(s.root).is_ok();
@@ -2379,12 +2405,16 @@ impl<'s, 'data> XctestRun<'s, 'data> {
     ) -> Result<Self> {
         // Paths relative to the job's directory keep command lines independent of where
         // the repo lives.
-        let products = Path::new(check::DERIVED_DATA).join("Build/Products");
         let xctestrun = job.xctestrun(s.root)?;
+        let products = Path::new(check::DERIVED_DATA).join("Build/Products");
+        let xctestrun = match &job.given {
+            Some(file) => file.strip_prefix(s.root).unwrap_or(file).to_owned(),
+            None => products.join(xctestrun.file_name().unwrap_or_default()),
+        };
         Ok(Self {
             s,
             cwd: s.root.join(&job.dir),
-            xctestrun: products.join(xctestrun.file_name().unwrap_or_default()),
+            xctestrun,
             destination: match device {
                 Some((_, udid)) => format!("id={udid}"),
                 None => "platform=macOS".to_owned(),
@@ -2507,6 +2537,7 @@ fn run_part_once(
                 .timeout(item.timeout),
             &run_log(name),
         )?;
+        let changed = s.given.as_ref().and_then(|given| given.check().err());
         let read = s
             .runner
             .run(&with_xcode(results_command(&bundle), s.developer_dir).current_dir(cwd))?;
@@ -2520,6 +2551,8 @@ fn run_part_once(
                 timed_out: out.timed_out,
                 results,
                 bundle: Some(cwd.join(&bundle)),
+                products_changed: changed
+                    .map(|what| format!("the test products changed while this part ran: {what}")),
             },
             bundle,
         ))
@@ -2532,6 +2565,7 @@ fn run_part_once(
             timed_out: enum_timed_out,
             results: Some(Vec::new()),
             bundle: None,
+            products_changed: None,
         };
         save(&logs, &name, item, &enumeration, first, Vec::new())?
     } else {
@@ -2622,6 +2656,7 @@ fn run_part_once(
     let verdict = &saved.verdict;
 
     r.passed = verdict.passed();
+    r.products_changed = saved.first.products_changed.clone();
     r.only_test_failures = !r.passed
         && verdict.reasons.is_empty()
         && invalid.is_empty()
@@ -2764,7 +2799,19 @@ fn report_build_failure(
 }
 
 /// The build part of a report: `{steps, cached}` for `--json` and the human words.
-fn build_summary(steps: &Steps<'_>) -> (serde_json::Value, String) {
+fn build_summary(
+    steps: &Steps<'_>,
+    given: Option<&products::Given>,
+) -> (serde_json::Value, String) {
+    if let Some(given) = given {
+        return (
+            json!({
+                "steps": steps.results, "cached": steps.cached,
+                "xctestrun": given.file, "products_hash": given.hash,
+            }),
+            format!("tests of {}", given.file.display()),
+        );
+    }
     let text = if steps.results.iter().any(|s| s.step.starts_with("build")) {
         let ms: u64 = steps
             .results
@@ -3067,6 +3114,15 @@ mod tests {
         assert!(whole.passed);
         assert_eq!(whole.flaky, ["a", "b"]);
         assert_eq!(whole.tests.unwrap()["flaky"], 2);
+    }
+
+    #[test]
+    fn an_item_says_that_products_changed_also_when_another_part_failed_before() {
+        let mut changed = part("B", &["b"], &[]);
+        changed.passed = false;
+        changed.products_changed = Some("App was written again".to_owned());
+        let whole = ItemResult::merged(vec![part("A", &["a"], &["a"]), changed], TOOK);
+        assert!(whole.products_changed.is_some());
     }
 
     #[test]

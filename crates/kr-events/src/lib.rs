@@ -99,6 +99,10 @@ pub enum EventKind {
     /// `kr_error` (a string) is there when kr itself failed while it ran the item (#125): the
     /// item failed and has no tests, and statistics of tests leave it out.
     ///
+    /// `products_changed` (a string, what happened) is there when the products given with
+    /// `--xctestrun` changed while a part of the item ran (ADR 0035 §4): the item failed, its
+    /// tests say only what xcodebuild did, and statistics leave it out.
+    ///
     /// An item of `kr run --only` (kind "tests") is a test class. It has `parts`: each part's
     /// number, device, started, ended, passed, tests (how many), xcresult and log. What it
     /// ran was picked by hand, often while being written: it counts in no statistics by item
@@ -245,12 +249,14 @@ impl Event {
     /// Whether this is the end of an item that says how a registered scenario or suite does.
     /// Everything that counts by item goes through here. It leaves out:
     /// - an item kr itself failed on (`kr_error`, #125): that says nothing about its tests;
+    /// - an item whose products changed while it ran (`products_changed`);
     /// - tests of `kr run --only` (kind "tests"): often still being written, so their
     ///   failures are none kr "has seen" (ADR 0035 §5), and a class can have the name of a
     ///   scenario.
     pub fn is_item_sample(&self) -> bool {
         self.kind == EventKind::ItemEnd
             && !self.fields["kr_error"].is_string()
+            && !self.fields["products_changed"].is_string()
             && self.fields["kind"] != "tests"
     }
 

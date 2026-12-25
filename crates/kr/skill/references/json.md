@@ -16,6 +16,12 @@
   Every case has `failure` (why), `xcresult`, `log` and `attachments` [{name, file}]; a test
   without a result has the outcome "not_run". `evidence` is the run's directory; its
   `result.json` is this document. `disabled` are tests the scheme or test plan leaves out.
+- `kr run --only … --xctestrun <file>` runs products you built: `build` has `xctestrun` and
+  `products_hash` (of their content), and `identity.input_hash` is null. Do not build into
+  that directory during the run: when the content changed, the part that was running fails
+  (`products_changed` of its item says what happened) and those not started do not run.
+- `TEST_RUNNER_<VAR>=… kr run …` sets `<VAR>` for the tests, as with `xcodebuild`. `--remote`
+  does not pass your environment on.
 - Exit codes: 0 passed, 1 failed, 2 bad arguments, 4 decision points pending (only
   check, run, gate and decide), 3 only `kr plan --exit-code` with work to do, 124
   `kr lock` / `kr pool lease` took the slot back (stall or max hold, ADR 0030).

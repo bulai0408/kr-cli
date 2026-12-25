@@ -127,6 +127,8 @@ pub struct BuildJob {
     pub filters: Vec<Filter>,
     /// Holds the app the scenarios drive (isolation is checked on it).
     pub scenarios: bool,
+    /// Not kr's to build: the `.xctestrun` that says what to run (`kr run --xctestrun`).
+    pub given: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,8 +201,10 @@ pub fn build_jobs(project: &ProjectConfig, sel: &Selection) -> Result<Vec<BuildJ
         None => jobs.push(job),
     };
     if let Some(named) = &sel.named {
-        let Some(scheme) = &project.project.scheme else {
-            bail!("--only needs [project].scheme in .kr.toml");
+        let scheme = match (&named.xctestrun, &project.project.scheme) {
+            (Some(_), _) => String::new(),
+            (None, Some(scheme)) => scheme.clone(),
+            (None, None) => bail!("--only needs [project].scheme in .kr.toml"),
         };
         let runtime = runtime_of(project, Some(&named.kind)).unwrap_or("iOS");
         let filter = |(index, test): (usize, &String)| Filter {
@@ -212,7 +216,8 @@ pub fn build_jobs(project: &ProjectConfig, sel: &Selection) -> Result<Vec<BuildJ
             BuildJob {
                 dir: PathBuf::new(),
                 action: "build-for-testing",
-                scheme: scheme.clone(),
+                scheme,
+                given: named.xctestrun.clone(),
                 destination: if sel.on_device {
                     device_destination(sel)
                 } else {
@@ -240,6 +245,7 @@ pub fn build_jobs(project: &ProjectConfig, sel: &Selection) -> Result<Vec<BuildJ
                 dir: PathBuf::new(),
                 action: "build-for-testing",
                 scheme: scheme.clone(),
+                given: None,
                 destination,
                 filters: filters("scenarios", name, &scenario.only, &scenario.skip),
                 scenarios: true,
@@ -266,6 +272,7 @@ pub fn build_jobs(project: &ProjectConfig, sel: &Selection) -> Result<Vec<BuildJ
                             dir: dir.clone().unwrap_or_default(),
                             action: "build",
                             scheme: scheme.clone(),
+                            given: None,
                             destination: format!("generic/platform={}", p.as_str()),
                             filters: Vec::new(),
                             scenarios: false,
@@ -295,6 +302,7 @@ pub fn build_jobs(project: &ProjectConfig, sel: &Selection) -> Result<Vec<BuildJ
                         dir: dir.clone().unwrap_or_default(),
                         action: "build-for-testing",
                         scheme: scheme.clone(),
+                        given: None,
                         destination,
                         filters: filters("suites", name, only, skip),
                         scenarios: false,
@@ -343,6 +351,9 @@ impl BuildJob {
 
     /// The `.xctestrun` this job wrote.
     pub fn xctestrun(&self, root: &Path) -> Result<PathBuf> {
+        if let Some(file) = &self.given {
+            return Ok(file.clone());
+        }
         XcTestRun::find_for(&self.products(root), &self.scheme, self.for_device())
     }
 
@@ -355,6 +366,9 @@ impl BuildJob {
     }
 
     pub fn products(&self, root: &Path) -> PathBuf {
+        if let Some(dir) = self.given.as_deref().and_then(Path::parent) {
+            return dir.to_owned();
+        }
         root.join(&self.dir)
             .join(DERIVED_DATA)
             .join("Build/Products")
@@ -902,6 +916,9 @@ fn calculate_job_inputs(
     });
     jobs.iter()
         .map(|job| {
+            if job.given.is_some() {
+                return None; // kr does not know what it was built from
+            }
             let files = files.as_ref()?;
             let cmd = job.command(project, root);
             let xcode = developer_dir
@@ -977,6 +994,9 @@ pub fn stale<'j>(
 ) -> Vec<(&'j BuildJob, Option<String>)> {
     let mut todo = Vec::new();
     for (job, hash) in jobs.iter().zip(hashes) {
+        if job.given.is_some() {
+            continue; // not kr's to build
+        }
         if !is_fresh(job, root, hash.as_deref()) {
             todo.push((job, hash.clone()));
             continue;
@@ -1062,10 +1082,13 @@ fn check_filters(
         let where_ = at(project_file, &f.path, Some(f.index));
         if run.target(target).is_none() {
             let known: Vec<&str> = run.targets.iter().map(|t| t.name.as_str()).collect();
+            let builds = match &job.given {
+                Some(file) => format!("{} does not have", file.display()),
+                None => format!("scheme {} does not build", job.scheme),
+            };
             problems.push(format!(
-                "`{}` names test target `{target}`, which scheme {} does not build (it has {}){where_}",
+                "`{}` names test target `{target}`, which {builds} (it has {}){where_}",
                 f.test,
-                job.scheme,
                 known.join(", ")
             ));
         } else if f.path.is_empty() {

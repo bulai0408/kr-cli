@@ -90,6 +90,7 @@ impl Evidence {
             timed_out: false,
             results,
             bundle: Some(self.bundle.clone()),
+            products_changed: None,
         };
         rules(&enumeration, &first, &[])
     }
