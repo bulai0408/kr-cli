@@ -32,6 +32,7 @@ fn attempt(exit: i32, cases: Vec<TestCase>) -> Attempt {
         timed_out: false,
         results: Some(cases),
         bundle: None,
+        products_changed: None,
     }
 }
 
@@ -174,12 +175,25 @@ fn skipped_tests_are_reported_but_do_not_fail() {
 }
 
 #[test]
+fn a_pass_of_products_that_changed_meanwhile_is_a_failure_of_no_test() {
+    let a = Attempt {
+        products_changed: Some("App was written again".into()),
+        ..attempt(0, vec![case(A, TestOutcome::Passed)])
+    };
+    let v = judge(&enumeration(&[A]), &a, &[]);
+    assert!(!v.passed());
+    assert_eq!(v.reasons, ["App was written again"]);
+    assert_eq!((v.count(Final::Passed), v.count(Final::Failed)), (1, 0));
+}
+
+#[test]
 fn a_timeout_is_a_failure() {
     let a = Attempt {
         exit: None,
         timed_out: true,
         results: None,
         bundle: None,
+        products_changed: None,
     };
     let v = judge(&enumeration(&[A]), &a, &[]);
     assert!(!v.passed());
@@ -193,6 +207,7 @@ fn a_missing_result_bundle_is_a_failure() {
         timed_out: false,
         results: None,
         bundle: None,
+        products_changed: None,
     };
     let v = judge(&enumeration(&[A]), &a, &[]);
     assert_eq!(
@@ -208,6 +223,7 @@ fn a_missing_result_bundle_is_named_when_known() {
         timed_out: false,
         results: None,
         bundle: Some("/repo/build/kr/results/login/run.xcresult".into()),
+        products_changed: None,
     };
     let v = judge(&enumeration(&[A]), &a, &[]);
     assert_eq!(

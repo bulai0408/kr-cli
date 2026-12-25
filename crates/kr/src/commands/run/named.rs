@@ -253,6 +253,8 @@ impl Named {
         let lost = r.proof.iter().filter(|p| !p.ran);
         let lost: Vec<&str> = lost.map(|p| p.test.as_str()).collect();
         match (again.is_empty(), lost.is_empty()) {
+            // Its passes do not count either.
+            _ if r.products_changed.is_some() => again = vec![&r.name],
             // Some were skipped: running them there again changes nothing.
             (true, true) => return,
             (true, false) => again.push(&r.name),
@@ -263,7 +265,9 @@ impl Named {
             .map(|id| format!("--only {}", quoted(id)))
             .collect();
         let known = |at: &str| r.load.as_ref().is_some_and(|load| !load[at].is_null());
-        if let Some(high) = &r.high_load {
+        if r.products_changed.is_some() {
+            // Known why, and not the load.
+        } else if let Some(high) = &r.high_load {
             let note = format!("the load was high while it ran ({high}); it may be why");
             r.notes.push(note);
         } else if known("start") && known("end") {
@@ -532,6 +536,7 @@ fn durations(s: &Shared<'_>, device: &str) -> BTreeMap<String, Duration> {
     let mut all: BTreeMap<String, Vec<Duration>> = BTreeMap::new();
     for e in s.loaded.events().read_since(since).unwrap_or_default() {
         if e.kind != EventKind::ItemEnd
+            || e.fields["products_changed"].is_string()
             || e.project.as_deref() != s.loaded.project()
             || !e.fields["device"].as_str().is_some_and(alike)
         {

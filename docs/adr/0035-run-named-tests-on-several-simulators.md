@@ -122,7 +122,9 @@ Krill 该用 `--xctestrun`。让 kr 编出它的签名产物，要补下面这�
 - **kr 负责跑的是同一份产物**：
   - 开始时算产物的内容指纹：`.xctestrun` 本身，加上它的 `DependentProductPaths` 等列出的全部文件，按相对路径和内容算，产物搬到别处指纹不变。写进 `identity.products_hash`；`input_hash` 为 null，因为 kr 不知道它是从什么编出来的。开始时缺文件，或正在被写，直接报错，不跑。
   - 每份开始前核对文件大小和修改时间。对不上时再算一次内容：内容相同就不算变（什么都没改的增量构建也会重写文件）。内容变了或被删掉，这一份不跑，判 FAIL，写明「the test products changed during the run」和是哪个文件。kr 不替项目重编。这条是切份后才需要的：各份开始的时间不同，不核对就可能一半跑旧的、一半跑新的。
-  - 每份跑完再核对一次。这时才变的，不改这一份的结论，只在它下面注明：kr 分不清它跑的是不是开始时那份。
+  - 每份的 `xcodebuild` 一退出就再核对一次，在写结论之前。跑的过程中内容变了或被删掉，这一份判 FAIL，它里面的测试都通过也一样：kr 分不清它跑的是不是开始时那份，就不能算证明过。写明「the test products changed while this part ran」和是哪个文件。
+    - 只作废这一份。已经跑完并核对过的份不受影响，没开始的照上一条不跑。
+    - 它不是测试失败：测试的结果照 `xcodebuild` 报的记，那一项另带 `products_changed`（发生了什么），和 `kr_error` 一样不进任何统计，单条测试的耗时也不用它。核对结果存进 `verdict.json`，`kr rejudge` 不会把它重新判成通过。
   - `[isolation]` 的检查照做。
 - 输出里写明用的是哪个 `.xctestrun`，不说「build cached」；`--json` 与 `result.json` 的 `build` 里有 `xctestrun` 和 `products_hash`。
 - 这时 `.kr.toml` 不必有 `[project].scheme`。`--xctestrun` 不和 `--remote`、`--device` 一起用；文件不存在或不是 `.xctestrun` 是参数错误，退出 2。
@@ -140,6 +142,7 @@ Krill 该用 `--xctestrun`。让 kr 编出它的签名产物，要补下面这�
 | 有测试的结果不是 Passed，或它下面某个配置、某次运行不是 Passed | FAIL，写明哪条、哪个配置或哪次、为什么 |
 | 某份崩溃、没有结果包、少跑了几条 | 那一项 FAIL，写「ran k of n」和没跑的名字 |
 | 某份超时（每份 20 分钟） | 那一项 FAIL |
+| 给定的产物在某份跑的过程中变了或被删掉（第 4 节） | 那一项 FAIL，写明是哪个文件；不是测试失败 |
 | 某台设备开不了机 | 它的份由别的通道接着跑；没有通道能跑时 FAIL，写「not run」 |
 | 收到停止信号 | 没有结论（`concluded: false`），退出 128+n，列出跑完、中断、没开始的 |
 | 全部跑到且通过 | PASS |

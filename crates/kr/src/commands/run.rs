@@ -240,6 +240,10 @@ pub(crate) struct ItemResult {
     /// but that says nothing about its tests: it counts in no statistics of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) kr_error: Option<String>,
+    /// Set when the products kr was given changed while a part ran, with what happened. The
+    /// item fails, whatever its tests did: kr cannot say which products they ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    products_changed: Option<String>,
     /// Only failed tests fail the item: nothing else (a timeout, missing tests, an
     /// invalid rerun filter, a lost device) does. Then classifying the failures can
     /// change the verdict.
@@ -297,6 +301,7 @@ impl ItemResult {
             parts: Vec::new(),
             proof: Vec::new(),
             kr_error: None,
+            products_changed: None,
             only_test_failures: false,
             decisions: Vec::new(),
         }
@@ -377,6 +382,7 @@ impl ItemResult {
             whole.proof.extend(part.proof);
             whole.high_load = whole.high_load.or(part.high_load);
             whole.unverified_reason = whole.unverified_reason.or(part.unverified_reason);
+            whole.products_changed = whole.products_changed.or(part.products_changed);
         }
         whole.summary.truncate(3);
         whole
@@ -1832,6 +1838,9 @@ fn item_end(s: &Shared<'_>, r: &ItemResult) -> Result<()> {
             if let Some(error) = &r.kr_error {
                 fields["kr_error"] = json!(error);
             }
+            if let Some(what) = &r.products_changed {
+                fields["products_changed"] = json!(what);
+            }
             if !r.parts.is_empty() {
                 fields["parts"] = json!(r.parts);
             }
@@ -1995,7 +2004,8 @@ fn failed(
 /// Products kr was given are not kr's to build: they must be the same as at the start.
 fn ensure_products(s: &Shared<'_>, item: &WorkItem) -> Result<Option<String>, String> {
     if let Some(given) = &s.given {
-        return given.check().map(|()| None);
+        let changed = |what| format!("the test products changed during the run: {what}");
+        return given.check().map(|()| None).map_err(changed);
     }
     let job = &s.jobs[item.job];
     let products = job.products(s.root);
@@ -2264,11 +2274,6 @@ fn run_part_tests(s: &Shared<'_>, part: &Part, device: Option<(&str, &str)>) -> 
     let sample = || kr_machine::read_hardware(s.runner).ok();
     let before = sample();
     let mut r = run_part_once(s, part, device, "")?;
-    if let Some(Err(why)) = s.given.as_ref().map(products::Given::check) {
-        r.notes.push(format!(
-            "{why}. That happened while this ran: kr cannot tell whether it ran the ones it started with"
-        ));
-    }
     if !r.passed
         && let Some(why) = device_lost(s)?
     {
@@ -2532,6 +2537,7 @@ fn run_part_once(
                 .timeout(item.timeout),
             &run_log(name),
         )?;
+        let changed = s.given.as_ref().and_then(|given| given.check().err());
         let read = s
             .runner
             .run(&with_xcode(results_command(&bundle), s.developer_dir).current_dir(cwd))?;
@@ -2545,6 +2551,8 @@ fn run_part_once(
                 timed_out: out.timed_out,
                 results,
                 bundle: Some(cwd.join(&bundle)),
+                products_changed: changed
+                    .map(|what| format!("the test products changed while this part ran: {what}")),
             },
             bundle,
         ))
@@ -2557,6 +2565,7 @@ fn run_part_once(
             timed_out: enum_timed_out,
             results: Some(Vec::new()),
             bundle: None,
+            products_changed: None,
         };
         save(&logs, &name, item, &enumeration, first, Vec::new())?
     } else {
@@ -2647,6 +2656,7 @@ fn run_part_once(
     let verdict = &saved.verdict;
 
     r.passed = verdict.passed();
+    r.products_changed = saved.first.products_changed.clone();
     r.only_test_failures = !r.passed
         && verdict.reasons.is_empty()
         && invalid.is_empty()
@@ -3104,6 +3114,15 @@ mod tests {
         assert!(whole.passed);
         assert_eq!(whole.flaky, ["a", "b"]);
         assert_eq!(whole.tests.unwrap()["flaky"], 2);
+    }
+
+    #[test]
+    fn an_item_says_that_products_changed_also_when_another_part_failed_before() {
+        let mut changed = part("B", &["b"], &[]);
+        changed.passed = false;
+        changed.products_changed = Some("App was written again".to_owned());
+        let whole = ItemResult::merged(vec![part("A", &["a"], &["a"]), changed], TOOK);
+        assert!(whole.products_changed.is_some());
     }
 
     #[test]

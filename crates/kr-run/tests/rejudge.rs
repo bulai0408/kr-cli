@@ -27,6 +27,7 @@ fn attempt(exit: i32, cases: Vec<TestCase>) -> Attempt {
         timed_out: false,
         results: Some(cases),
         bundle: None,
+        products_changed: None,
     }
 }
 

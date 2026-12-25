@@ -880,11 +880,15 @@ fn only_passes_on_devices_of_the_same_kind_say_how_long_a_test_takes() {
     let day = jiff::Timestamp::now()
         .to_zoned(jiff::tz::TimeZone::UTC)
         .date();
+    // Of other products than the run was given, maybe.
+    let mut changed = end("KrSample-Verify-1", "passed", 300.0);
+    changed["fields"]["products_changed"] = json!("App was written again");
     let lines = [
         end("KrSample-Verify-2", "passed", 80.0), // the other device of the kind
         end("KrSample-Verify-1", "failed", 600.0),
         end("KrSample-Verify-iPad-1", "passed", 300.0),
         end("somebody's iPhone", "passed", 300.0),
+        changed,
     ];
     let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
     std::fs::write(events.join(format!("{day}.ndjson")), text).unwrap();
@@ -1008,61 +1012,122 @@ fn given_products_are_run_and_not_built() {
     );
 }
 
+/// What somebody does to the products in a directory.
+type Change = fn(&Path);
+
+/// Runs [`PASS`] with given products and does `change` to them while the `nth` class runs.
+/// Returns the classes in the order they ran, too.
+fn changed_during(s: &Sample, nth: usize, change: Change) -> (Ran, Vec<String>) {
+    let (dir, _) = given_products(s);
+    let recs = edited(with_given(named("pass")), runs, |r| {
+        r.duration_ms = Some(1500)
+    });
+    let args = [&PASS[..], &["--xctestrun", GIVEN]].concat();
+    let child = s.command(&recs, &args).spawn().unwrap();
+    // A part has its directory once kr has seen that the products are the same.
+    let parts = || {
+        let runs = std::fs::read_dir(s.home.path().join("repo/build/kr/evidence"));
+        let runs = runs.into_iter().flatten().map(|run| run.unwrap().path());
+        runs.flat_map(|run| std::fs::read_dir(run).unwrap())
+            .filter(|class| class.as_ref().unwrap().path().join("part-1").is_dir())
+            .count()
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while parts() < nth {
+        assert!(Instant::now() < deadline, "class {nth} did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    change(&dir);
+    let ran = finish(child);
+    let order = s.ended().into_iter().map(|(name, _)| name).collect();
+    (ran, order)
+}
+
+const REBUILT: Change = |dir| std::fs::write(app(dir), "built twice").unwrap();
+
 #[test]
-fn products_that_change_between_two_parts_fail_the_rest() {
-    type Change = fn(&Path);
+fn products_that_change_while_a_part_runs_fail_it_and_the_ones_after_it() {
     let ways: [(Change, &str); 2] = [
-        (
-            |dir| std::fs::write(app(dir), "built twice").unwrap(),
-            "KrSample.app/KrSample was written again",
-        ),
-        (
-            |dir| std::fs::remove_dir_all(dir).unwrap(),
-            "changed during the run",
-        ),
+        (REBUILT, "KrSample.app/KrSample was written again"),
+        (|dir| std::fs::remove_dir_all(dir).unwrap(), "cannot read /"),
     ];
     for (change, says) in ways {
         let s = Sample::new();
-        let (dir, _) = given_products(&s);
-        // The first class takes a moment; meanwhile somebody builds again.
-        let recs = edited(with_given(named("pass")), runs, |r| {
-            r.duration_ms = Some(1500)
-        });
-        let args = [&PASS[..], &["--xctestrun", GIVEN]].concat();
-        let child = s.command(&recs, &args).spawn().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while s.of("item_start").is_empty() {
-            assert!(Instant::now() < deadline, "no item started");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        std::thread::sleep(Duration::from_millis(300));
-        change(&dir);
-        let ran = finish(child);
+        let (ran, order) = changed_during(&s, 2, change);
         assert_eq!(ran.code, Some(1), "{}{}", ran.out, ran.err);
+        // The one that had ended before was checked, and stands.
         assert!(ran.out.contains("run: 1/3 PASS"), "{}", ran.out);
-        let fails: Vec<&str> = ran
-            .out
-            .lines()
-            .filter(|l| l.starts_with("FAIL: "))
-            .collect();
-        assert_eq!(fails.len(), 2);
-        assert_eq!(
-            ran.out
-                .matches("  the test products changed during the run: ")
-                .count(),
-            2
-        );
-        assert!(ran.out.contains(says), "{says}: {}", ran.out);
-        // The one that was running says that it cannot be sure.
-        assert_eq!(
-            ran.out.matches("That happened while this ran").count(),
-            1,
+        assert!(
+            ran.item(&order[0]).starts_with("PASS: "),
             "{}",
-            ran.out
+            ran.item(&order[0])
+        );
+        let during = ran.item(&order[1]);
+        let why = "the test products changed while this part ran: ";
+        assert!(during.starts_with("FAIL: "), "{during}");
+        assert!(during.contains(&format!("\n  {why}")), "{during}");
+        assert!(during.contains(says), "{says}: {during}");
+        // Its tests did not fail, but have to run again.
+        assert!(!during.contains("did not pass"), "{during}");
+        assert!(
+            during.contains(&format!("run it again: kr run --only {} ", order[1])),
+            "{during}"
+        );
+        let after = ran.item(&order[2]);
+        assert!(after.starts_with("FAIL: "), "{after}");
+        assert!(
+            after.contains("\n  the test products changed during the run: "),
+            "{after}"
         );
         // Nobody rebuilds what is not kr's.
         assert!(s.of("queue_start").iter().all(|f| f["resource"] == "sim"));
+
+        let marked = |f: &Value| f["products_changed"].as_str().map(|w| w.starts_with(why));
+        let ends = s.of("item_end");
+        assert_eq!(
+            ends.iter().map(marked).collect::<Vec<_>>(),
+            [None, Some(true), None]
+        );
+        assert_eq!(ends[1]["tests"]["failed"], 0);
+        let result = read_json(&evidence(&s).join("result.json"));
+        let items = result["items"].as_array().unwrap();
+        let item = items.iter().find(|i| i["name"] == *order[1]).unwrap();
+        assert_eq!(marked(item), Some(true));
+        assert_eq!(item["parts"][0]["passed"], false);
+        for case in item["cases"].as_array().unwrap() {
+            assert_eq!(case["outcome"], "passed");
+            assert_eq!(case["failure"], item["products_changed"]);
+        }
+        // Judged again it is no pass either.
+        let again = s.kr(&[], &["--json", "rejudge"]).json();
+        assert_eq!(again["changed"], 0, "{again:#}");
+        let runs = s.state().join("runs");
+        let run = std::fs::read_dir(runs).unwrap().next().unwrap().unwrap();
+        let logs = format!("{}.part-1/verdict.json", order[1].replace('/', "."));
+        let verdict = read_json(&run.path().join(logs));
+        assert!(marked(&verdict["first"]).unwrap(), "{verdict:#}");
+        assert_eq!(verdict["verdict"]["reasons"].as_array().unwrap().len(), 1);
     }
+}
+
+#[test]
+fn products_that_change_while_the_last_part_runs_leave_no_pass() {
+    let s = Sample::new();
+    let (ran, order) = changed_during(&s, 3, REBUILT);
+    assert_eq!(ran.code, Some(1), "{}{}", ran.out, ran.err);
+    assert!(ran.out.contains("run: 2/3 PASS"), "{}", ran.out);
+    let last = ran.item(&order[2]);
+    assert!(last.contains("changed while this part ran"), "{last}");
+}
+
+#[test]
+fn products_written_again_as_they_were_while_a_part_runs_are_no_change() {
+    let s = Sample::new();
+    let (ran, _) = changed_during(&s, 1, |dir| {
+        std::fs::write(app(dir), "built once").unwrap();
+    });
+    assert_eq!(ran.code, Some(0), "{}{}", ran.out, ran.err);
+    assert!(ran.out.contains("run: 3/3 PASS"), "{}", ran.out);
 }
 
 #[test]

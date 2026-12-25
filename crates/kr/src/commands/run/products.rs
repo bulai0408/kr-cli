@@ -44,13 +44,11 @@ impl Given {
         })
     }
 
-    /// Fails, with what happened, unless the products are still the ones kr started with.
-    /// A build that wrote the same again is no change.
+    /// Fails, with what happened and what to do, unless the products are still the ones kr
+    /// started with. A build that wrote the same again is no change.
     pub(super) fn check(&self) -> Result<(), String> {
         let mut seen = self.seen.lock().unwrap();
-        let now = stamps(&self.file).map_err(|e| {
-            format!("the test products changed during the run: {e:#}; build them, then run again")
-        })?;
+        let now = stamps(&self.file).map_err(|e| format!("{e:#}; build them, then run again"))?;
         if now == *seen {
             return Ok(());
         }
@@ -73,9 +71,7 @@ impl Given {
             (None, Some((path, _))) => format!("{} was written again", name(path)),
             (None, None) => "they were written again".to_owned(),
         };
-        Err(format!(
-            "the test products changed during the run: {what}; let their build end, then run again"
-        ))
+        Err(format!("{what}; let their build end, then run again"))
     }
 }
 
@@ -196,11 +192,6 @@ mod tests {
         let gone = given.check().unwrap_err();
         assert!(gone.contains(&format!("{APP} is gone")), "{gone}");
         std::fs::remove_file(&file).unwrap();
-        assert!(
-            given
-                .check()
-                .unwrap_err()
-                .contains("changed during the run")
-        );
+        assert!(given.check().unwrap_err().contains("cannot read"));
     }
 }

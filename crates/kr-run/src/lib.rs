@@ -25,6 +25,10 @@ pub struct Attempt {
     pub results: Option<Vec<TestCase>>,
     /// Where the result bundle should be, to name it when it is missing.
     pub bundle: Option<PathBuf>,
+    /// What happened, if by the time it ended the products it was to run were no longer
+    /// the ones the run started with: nobody can say which of them it ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub products_changed: Option<String>,
 }
 
 /// The four results a test can end with.
@@ -128,6 +132,7 @@ impl Verdict {
 /// `first` (see [`Verdict::to_rerun`]); `None` if it was not run again.
 pub fn judge(enumeration: &Enumeration, first: &Attempt, reruns: &[Option<Attempt>]) -> Verdict {
     let mut v = Verdict::default();
+    v.reasons.extend(first.products_changed.clone());
     if first.timed_out {
         v.reasons.push("timed out".to_owned());
     }

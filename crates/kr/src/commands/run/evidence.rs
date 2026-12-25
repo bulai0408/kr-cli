@@ -46,7 +46,7 @@ pub(super) struct Proof {
     /// False for a test that was to run and has no result.
     #[serde(skip)]
     pub(super) ran: bool,
-    /// Why it did not pass.
+    /// Why it did not pass, or why its pass does not count.
     #[serde(skip_serializing_if = "Option::is_none")]
     failure: Option<String>,
     part: Option<usize>,
@@ -69,7 +69,7 @@ pub(super) fn proofs(
         .map(|t| Proof {
             test: t.id.clone(),
             ran: true,
-            failure: t.failure.clone(),
+            failure: t.failure.clone().or_else(|| r.products_changed.clone()),
             part: Some(of.index + 1),
             device: r.device.clone(),
             xcresult: r.xcresult.clone(),
