@@ -244,6 +244,10 @@ pub(crate) struct ItemResult {
     /// item fails, whatever its tests did: kr cannot say which products they ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     products_changed: Option<String>,
+    /// Why no test of it is known to have started ([`Start::Never`]). It has no result to
+    /// count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    not_run: Option<String>,
     /// Only failed tests fail the item: nothing else (a timeout, missing tests, an
     /// invalid rerun filter, a lost device) does. Then classifying the failures can
     /// change the verdict.
@@ -269,13 +273,28 @@ pub(crate) struct PartReport {
     log: Option<PathBuf>,
 }
 
+/// Whether an item had started a test, or its command, when it got its result. Every result
+/// says so ([`ItemResult::new`]): what never started counts in no statistics (#128).
+#[derive(Debug, Clone)]
+enum Start {
+    Started,
+    /// Why not: also the first line of the item's summary.
+    Never(String),
+}
+
 impl ItemResult {
     /// Tests from `kr run --only`, which have rules of their own (ADR 0035 §5).
     pub(crate) fn is_named(&self) -> bool {
         self.kind == named::KIND
     }
 
-    fn new(name: &str, kind: &str) -> Self {
+    /// The result of an item that did not pass, until more is known. The only place that makes
+    /// one.
+    fn new(name: &str, kind: &str, start: Start) -> Self {
+        let not_run = match start {
+            Start::Started => None,
+            Start::Never(why) => Some(why),
+        };
         Self {
             name: name.to_owned(),
             preparation: Vec::new(),
@@ -287,7 +306,7 @@ impl ItemResult {
             device: None,
             tests: None,
             flaky: Vec::new(),
-            summary: Vec::new(),
+            summary: not_run.iter().cloned().collect(),
             notes: Vec::new(),
             xcresult: None,
             log: None,
@@ -302,6 +321,7 @@ impl ItemResult {
             proof: Vec::new(),
             kr_error: None,
             products_changed: None,
+            not_run,
             only_test_failures: false,
             decisions: Vec::new(),
         }
@@ -356,7 +376,9 @@ impl ItemResult {
         }
         let telling = parts.iter().position(|p| !p.passed).unwrap_or(0);
         let only_test_failures = parts.iter().all(|p| p.passed || p.only_test_failures);
+        let some_ran = parts.iter().any(|p| p.not_run.is_none());
         let mut whole = parts[telling].clone();
+        whole.not_run.take_if(|_| some_ran);
         whole.only_test_failures = !whole.passed && only_test_failures;
         whole.duration_ms = took.as_millis() as u64;
         whole.tests = None;
@@ -508,6 +530,8 @@ struct Shared<'a> {
     not_started: Mutex<Vec<String>>,
     /// Items a lane was running when it failed, with the lane's error.
     lane_errors: Mutex<BTreeMap<String, String>>,
+    /// The parts, by item and number, whose tests or command were started.
+    started: Mutex<BTreeSet<(String, usize)>>,
     /// The tests the run was asked for by name.
     named: Option<&'a Named>,
     /// What they turned out to be, once a device has listed them.
@@ -914,6 +938,7 @@ fn execute_run(
         interrupted: Mutex::default(),
         not_started: Mutex::default(),
         lane_errors: Mutex::default(),
+        started: Mutex::default(),
         named: sel.named.as_ref(),
         listed: OnceLock::new(),
         given,
@@ -923,7 +948,8 @@ fn execute_run(
     // Build suites passed when their build did.
     for name in &sel.suites {
         if let Suite::Build { .. } = &project.suites[name] {
-            let mut r = ItemResult::new(name, "suite");
+            // Its build did.
+            let mut r = ItemResult::new(name, "suite", Start::Started);
             r.passed = true;
             results.push(r);
         }
@@ -940,7 +966,7 @@ fn execute_run(
                     shared.interrupted.lock().unwrap().push(name.clone());
                 }
                 Err(e) => {
-                    let r = failed(&shared, name, "suite", None, &e);
+                    let r = failed(&shared, name, "suite", PartOf::whole(0), None, &e);
                     item_event(&shared, &r)?;
                     results.push(r);
                 }
@@ -1236,8 +1262,8 @@ fn run_command_suite_once(
         .args(["-c", run])
         .current_dir(s.root.join(dir.unwrap_or(Path::new(""))))
         .timeout(timeout.and_then(parse_timeout).unwrap_or(COMMAND_TIMEOUT));
-    let out = s.runner.run_logged(&cmd, &log)?;
-    let mut r = ItemResult::new(name, "suite");
+    let out = s.starting(name, PartOf::whole(0), || s.runner.run_logged(&cmd, &log))?;
+    let mut r = ItemResult::new(name, "suite", Start::Started);
     r.passed = out.success();
     r.duration_ms = started.elapsed().as_millis() as u64;
     r.log = Some(log);
@@ -1287,7 +1313,8 @@ fn fail_unaccounted(s: &Shared<'_>, sel: &Selection, results: &mut Vec<ItemResul
         };
         let error = s.lane_errors.lock().unwrap().get(&name).cloned();
         let error = error.unwrap_or_else(|| "no lane reported an error".to_owned());
-        let mut r = ItemResult::new(&name, kind).kr_failed(&error);
+        let start = s.start_of(&name, None, &error);
+        let mut r = ItemResult::new(&name, kind, start).kr_failed(&error);
         without_results(s, &mut r);
         s.quarantine.apply(&mut r);
         item_event(s, &r)?;
@@ -1347,23 +1374,24 @@ fn run_work(s: &Shared<'_>, work: Vec<Work>) -> Result<Vec<ItemResult>> {
     let capacity = s.loaded.capacity(Resource::Sim, s.runner)? as usize;
     let mut collected = Vec::new();
     // Kinds without devices fail right away.
+    let mut nowhere = Vec::new();
     let mut devices = BTreeMap::new();
     let mut queues = schedule::queues(sim, |w| w.device().cloned().unwrap_or_default());
     queues.retain(|kind, queue| {
         let count = kr_sim::candidates(pool, kind).len();
         if count == 0 {
             let what = one.map_or_else(|| format!("`{kind}` simulator"), |n| format!("`{n}`"));
-            for part in queue.drain(..).flat_map(Work::parts) {
-                let mut r = ItemResult::new(&part.item.name, part.item.kind);
-                r.summary = vec![format!(
-                    "no usable {what} in the pool; run `kr pool sync` and `kr doctor`"
-                )];
-                collected.push(r);
-            }
+            let why = format!("no usable {what} in the pool; run `kr pool sync` and `kr doctor`");
+            let parts = queue.drain(..).flat_map(Work::parts);
+            nowhere.extend(parts.map(|part| (part, why.clone())));
         }
         devices.insert(kind.clone(), count);
         count > 0
     });
+    for (part, why) in nowhere {
+        let r = ItemResult::new(&part.item.name, part.item.kind, Start::Never(why));
+        collected.extend(end_part(s, &part, PartEnd::Done(r))?);
+    }
     let lanes = schedule::lanes(queues, &devices, capacity, Order::IpadFirst, |kind| {
         is_ipad(s.project, kind)
     });
@@ -1402,8 +1430,8 @@ fn run_work(s: &Shared<'_>, work: Vec<Work>) -> Result<Vec<ItemResult>> {
             .find(|(k, _)| *k == kind)
             .map_or_else(|| "no lane ran it".to_owned(), |(_, e)| format!("{e:#}"));
         for part in &left {
-            let mut r = ItemResult::new(&part.item.name, part.item.kind);
-            r.summary = vec![format!("not run: the `{kind}` lane failed: {why}")];
+            let why = Start::Never(format!("not run: the `{kind}` lane failed: {why}"));
+            let r = ItemResult::new(&part.item.name, part.item.kind, why);
             collected.extend(end_part(s, part, PartEnd::Done(r))?);
         }
     }
@@ -1444,10 +1472,12 @@ fn run_on_device(
         let result = if kr_exec::stop_signal().is_some() {
             end_part(s, part, PartEnd::NotStarted)?
         } else if let Some(why) = device_lost(s)? {
-            let mut r = ItemResult::new(&part.item.name, part.item.kind);
+            let why = format!("{why}; the item did not start");
+            let start = Start::Never(why.clone());
+            let mut r = ItemResult::new(&part.item.name, part.item.kind, start);
             r.device = Some(device.name.clone());
             r.job = Some(part.item.job);
-            let r = r.unverified(format!("{why}; the item did not start"));
+            let r = r.unverified(why);
             end_part(s, part, PartEnd::Done(r))?
         } else {
             run_part_or_fail(s, part, Some((&device.name, udid)))?
@@ -1841,6 +1871,9 @@ fn item_end(s: &Shared<'_>, r: &ItemResult) -> Result<()> {
             if let Some(what) = &r.products_changed {
                 fields["products_changed"] = json!(what);
             }
+            if let Some(why) = &r.not_run {
+                fields["not_run"] = json!(why);
+            }
             if !r.parts.is_empty() {
                 fields["parts"] = json!(r.parts);
             }
@@ -1882,6 +1915,34 @@ fn results_dir(item: &str) -> PathBuf {
     Path::new(RESULTS).join(item)
 }
 
+impl Shared<'_> {
+    /// Does `run`, which starts the tests of a part or the command of a suite.
+    fn starting<T>(&self, item: &str, of: PartOf, run: impl FnOnce() -> Result<T>) -> Result<T> {
+        let part = (item.to_owned(), of.index);
+        // Before: kr may crash while they run.
+        let first = self.started.lock().unwrap().insert(part.clone());
+        run().inspect_err(|_| {
+            // It could not be started.
+            if first {
+                self.started.lock().unwrap().remove(&part);
+            }
+        })
+    }
+
+    /// Whether the part, or any part, of an item had started when `why` ended it.
+    fn start_of(&self, item: &str, part: Option<usize>, why: &str) -> Start {
+        let started = self.started.lock().unwrap();
+        let this = |(name, index): &(String, usize)| {
+            name == item && part.is_none_or(|part| part == *index)
+        };
+        if started.iter().any(this) {
+            Start::Started
+        } else {
+            Start::Never(why.to_owned())
+        }
+    }
+}
+
 /// Runs one part; an error fails just its item (Krill #125: one error lost every
 /// verdict of a finished run). Returns the item's result if this was its last part.
 fn run_part_or_fail(
@@ -1907,7 +1968,7 @@ fn end_on_error(
         return Ok(PartEnd::Interrupted);
     }
     let item = &part.item;
-    let r = failed(s, &item.name, item.kind, device, error);
+    let r = failed(s, &item.name, item.kind, part.of, device, error);
     Ok(PartEnd::Done(match device_lost(s)? {
         Some(why) => ItemResult {
             job: Some(item.job),
@@ -1984,17 +2045,20 @@ fn failed(
     s: &Shared<'_>,
     name: &str,
     kind: &'static str,
+    of: PartOf,
     device: Option<&str>,
     error: &anyhow::Error,
 ) -> ItemResult {
-    let mut r = ItemResult::new(name, kind);
+    let error = format!("{error:#}");
+    let mut r = ItemResult::new(name, kind, s.start_of(name, Some(of.index), &error));
     r.device = device.map(str::to_owned);
-    r.summary = vec![format!("{error:#}")];
-    r.log = Some(if kind == named::KIND {
-        s.root.join(evidence::run_dir(s.run_id))
+    r.summary = vec![error];
+    r.log = if kind == named::KIND {
+        let dir = s.root.join(evidence::part_dir(s.run_id, name, of));
+        Some(dir.join(evidence::LOG)).filter(|log| log.exists())
     } else {
-        s.loaded.run_dir(s.run_id).join(name)
-    });
+        Some(s.loaded.run_dir(s.run_id).join(name))
+    };
     r
 }
 
@@ -2112,9 +2176,8 @@ fn run_part(s: &Shared<'_>, part: &Part, device: Option<(&str, &str)>) -> Result
         ))?;
     }
     if let Some(why) = &item.missing {
-        let mut r = ItemResult::new(&item.name, item.kind);
+        let mut r = ItemResult::new(&item.name, item.kind, Start::Never(why.clone()));
         r.device = device.map(|d| d.0.to_owned());
-        r.summary = vec![why.clone()];
         r.log = Some(
             s.root
                 .join(evidence::run_dir(s.run_id))
@@ -2192,7 +2255,10 @@ fn run_part(s: &Shared<'_>, part: &Part, device: Option<(&str, &str)>) -> Result
     }
     let failed = reports.iter().find_map(|i| i.reason.clone());
     let result = match failed {
-        Some(why) => Ok(ItemResult::new(&item.name, item.kind).unverified(why)),
+        Some(why) => {
+            let start = Start::Never(why.clone());
+            Ok(ItemResult::new(&item.name, item.kind, start).unverified(why))
+        }
         None => run_part_tests(s, part, device),
     };
     for (index, step) in steps.iter().enumerate().rev() {
@@ -2209,7 +2275,8 @@ fn run_part(s: &Shared<'_>, part: &Part, device: Option<(&str, &str)>) -> Result
             if kr_exec::stop_signal().is_some() {
                 s.interrupted.lock().unwrap().push(item.name.clone());
             }
-            let mut failed = ItemResult::new(&item.name, item.kind);
+            let start = s.start_of(&item.name, Some(part.of.index), &format!("{e:#}"));
+            let mut failed = ItemResult::new(&item.name, item.kind, start);
             failed.summary = vec![format!("{e:#}")];
             failed.log = Some(dir.clone());
             if kr_exec::stop_signal().is_some() {
@@ -2262,10 +2329,9 @@ fn run_part_tests(s: &Shared<'_>, part: &Part, device: Option<(&str, &str)>) -> 
     let rebuilt = match ensure_products(s, item) {
         Ok(note) => note,
         Err(why) => {
-            let mut r = ItemResult::new(&item.name, item.kind);
+            let mut r = ItemResult::new(&item.name, item.kind, Start::Never(why));
             r.device = device.map(|d| d.0.to_owned());
             r.job = Some(item.job);
-            r.summary = vec![why];
             r.duration_ms = started.elapsed().as_millis() as u64;
             return Ok(r);
         }
@@ -2342,6 +2408,7 @@ fn run_part_tests(s: &Shared<'_>, part: &Part, device: Option<(&str, &str)>) -> 
                 again.load = r.load.take();
                 r = again;
             } else {
+                r.not_run.take_if(|_| again.not_run.is_none());
                 r.notes.push(format!("{note}; failed again when run again"));
             }
         }
@@ -2467,9 +2534,8 @@ fn run_part_once(
 ) -> Result<ItemResult> {
     let started = Instant::now();
     let item = &part.item;
-    let mut r = ItemResult::new(&item.name, item.kind);
-    r.device = device.map(|d| d.0.to_owned());
-    r.job = Some(item.job);
+    let mut notes = Vec::new();
+    let mut persistent_failure = None;
     let run = XctestRun::new(s, &s.jobs[item.job], device, item.timeout)?;
     let cwd = &run.cwd;
     let name = match (&item.tests, round) {
@@ -2520,7 +2586,7 @@ fn run_part_once(
                 EventKind::FilterMismatch,
                 json!({ "item": item.name, "filter": f }),
             ))?;
-            r.notes.push(note);
+            notes.push(note);
         }
     }
 
@@ -2531,12 +2597,11 @@ fn run_part_once(
             .args(extra)
             .args(["-resultBundlePath".to_owned(), bundle.display().to_string()])
             .command();
-        let out = s.runner.run_logged(
-            &with_xcode(cmd, s.developer_dir)
-                .current_dir(cwd)
-                .timeout(item.timeout),
-            &run_log(name),
-        )?;
+        let cmd = with_xcode(cmd, s.developer_dir)
+            .current_dir(cwd)
+            .timeout(item.timeout);
+        let run = || s.runner.run_logged(&cmd, &run_log(name));
+        let out = s.starting(&item.name, part.of, run)?;
         let changed = s.given.as_ref().and_then(|given| given.check().err());
         let read = s
             .runner
@@ -2569,8 +2634,7 @@ fn run_part_once(
         };
         save(&logs, &name, item, &enumeration, first, Vec::new())?
     } else {
-        let (first, bundle) = attempt("run", filters.clone())?;
-        r.xcresult = Some(cwd.join(&bundle));
+        let (first, _) = attempt("run", filters.clone())?;
         let mut reruns = Vec::new();
         let to_rerun = Verdict::to_rerun(&first);
         // A failed test that was named has failed: whoever named it decides what is next.
@@ -2636,7 +2700,7 @@ fn run_part_once(
                     .flatten()
                     .any(|c| &c.id == test && c.outcome == kr_xcode::TestOutcome::Failed)
             {
-                r.persistent_failure =
+                persistent_failure =
                     Some(json!({ "test": test, "load": load, "load_state": load_state }));
             }
             let passed = again.results.as_ref().is_some_and(|r| {
@@ -2655,6 +2719,22 @@ fn run_part_once(
     };
     let verdict = &saved.verdict;
 
+    let first = &saved.first;
+    let start = if first.results.iter().flatten().next().is_some()
+        || (first.timed_out && first.bundle.is_some())
+    {
+        Start::Started
+    } else {
+        // Nothing was listed, or xcodebuild ended without the result of any test.
+        let why = verdict.reasons.first().cloned();
+        Start::Never(why.unwrap_or_else(|| "no test has a result".to_owned()))
+    };
+    let mut r = ItemResult::new(&item.name, item.kind, start);
+    r.device = device.map(|d| d.0.to_owned());
+    r.job = Some(item.job);
+    r.notes = notes;
+    r.persistent_failure = persistent_failure;
+    r.xcresult = first.bundle.clone();
     r.passed = verdict.passed();
     r.products_changed = saved.first.products_changed.clone();
     r.only_test_failures = !r.passed
@@ -3043,7 +3123,7 @@ mod tests {
     /// A part's result as [`run_part_once`] leaves it, with one test per name; the names
     /// in `failed` failed.
     fn part(device: &str, tests: &[&str], failed: &[&str]) -> ItemResult {
-        let mut r = ItemResult::new("UITests/Login", "tests");
+        let mut r = ItemResult::new("UITests/Login", "tests", Start::Started);
         r.passed = failed.is_empty();
         r.only_test_failures = !r.passed;
         r.device = Some(device.to_owned());
@@ -3126,6 +3206,16 @@ mod tests {
     }
 
     #[test]
+    fn an_item_did_not_run_only_if_none_of_its_parts_did() {
+        let never = ItemResult::new("A", "tests", Start::Never("no lane".to_owned()));
+        let whole = ItemResult::merged(vec![never.clone(), never.clone()], TOOK);
+        assert_eq!(whole.not_run.as_deref(), Some("no lane"));
+        let whole = ItemResult::merged(vec![never, part("A", &["a"], &[])], TOOK);
+        assert!(!whole.passed);
+        assert_eq!(whole.not_run, None);
+    }
+
+    #[test]
     fn an_item_says_why_a_part_is_unverified_also_when_another_part_failed() {
         let lost = part("B", &["b"], &["b"]).unverified("lost B".to_owned());
         for parts in [
@@ -3160,7 +3250,7 @@ mod tests {
 
     #[test]
     fn a_part_without_results_fails_the_item_for_more_than_its_tests() {
-        let mut crashed = ItemResult::new("UITests/Login", "tests");
+        let mut crashed = ItemResult::new("UITests/Login", "tests", Start::Started);
         crashed.summary = vec!["no test results".to_owned()];
         for parts in [
             vec![part("A", &["a"], &["a"]), crashed.clone()],
