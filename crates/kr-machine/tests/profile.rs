@@ -48,16 +48,16 @@ fn reads_the_m3_imac_hardware() {
 }
 
 #[test]
-fn low_end_m3_gets_one_build_two_sims_one_light() {
+fn low_end_m3_gets_one_of_each() {
     let s = suggest(&m3());
-    assert_eq!((s.build.value, s.sim.value, s.light.value), (1, 2, 1));
+    assert_eq!((s.build.value, s.sim.value, s.light.value), (1, 1, 1));
     assert_eq!(
         s.build.formula,
         "clamp(min(P/5, M/16), 1, 2) with P=4, M=24 → min(0, 1) → 1"
     );
     assert_eq!(
         s.sim.formula,
-        "clamp(min(P/2, (M-8)/4), 1, 6) with P=4, M=24 → min(2, 4) → 2"
+        "clamp(min(P/2, (M-8)/10), 1, 6) with P=4, M=24 → min(2, 1) → 1"
     );
     assert_eq!(s.light.formula, "clamp(P/4, 1, 4) with P=4 → 1 → 1");
 }
@@ -66,7 +66,75 @@ fn low_end_m3_gets_one_build_two_sims_one_light() {
 fn high_end_m4_max_gets_more_slots() {
     let runner = ReplayRunner::new(vec![sysctl(16, Some(12), 64, 3.0, 1, "Apple M4 Max")]);
     let s = suggest(&read_hardware(&runner).unwrap());
-    assert_eq!((s.build.value, s.sim.value, s.light.value), (2, 6, 3));
+    assert_eq!((s.build.value, s.sim.value, s.light.value), (2, 5, 3));
+}
+
+/// `sysctl` with a second performance level. The M3 recording's Mac predates these keys in
+/// kr's call, so its answer has none.
+fn second_level(perf: u32, second: &str, mem_gb: u64, chip: &str) -> Hardware {
+    let mut r = sysctl(perf, Some(perf), mem_gb, 1.0, 1, chip);
+    r.stdout.push_str(second);
+    read_hardware(&ReplayRunner::new(vec![r])).unwrap()
+}
+
+#[test]
+fn the_m5_max_counts_its_performance_cores_next_to_the_super_cores() {
+    let runner = ReplayRunner::new(vec![rec("sysctl/m5max-studio.json")]);
+    let hw = read_hardware(&runner).unwrap();
+    assert_eq!(hw.chip, "Apple M5 Max");
+    assert_eq!((hw.cores, hw.perf_cores), (18, 18));
+    let s = suggest(&hw);
+    assert_eq!((s.build.value, s.sim.value, s.light.value), (2, 5, 4));
+    assert_eq!(
+        s.sim.formula,
+        "clamp(min(P/2, (M-8)/10), 1, 6) with P=18, M=64 → min(9, 5) → 5"
+    );
+}
+
+/// Second levels as reported for other Macs:
+/// https://gist.github.com/chockenberry/1d08129bdf41bfb70e98c3a75ce74578
+#[test]
+fn efficiency_cores_are_not_performance_cores() {
+    for (chip, perf, efficiency) in [("Apple M4 Max", 12, 4), ("Apple M5", 4, 6)] {
+        let second =
+            format!("hw.perflevel1.physicalcpu: {efficiency}\nhw.perflevel1.name: Efficiency\n");
+        assert_eq!(second_level(perf, &second, 64, chip).perf_cores, perf);
+    }
+}
+
+#[test]
+fn a_second_level_without_a_known_name_is_not_counted() {
+    for second in [
+        "hw.perflevel1.physicalcpu: 12\nhw.perflevel1.name: Turbo\n",
+        "hw.perflevel1.physicalcpu: 12\nhw.perflevel1.name: \n",
+        "hw.perflevel1.physicalcpu: 12\n",
+        "hw.perflevel1.name: Performance\n",
+    ] {
+        let hw = second_level(6, second, 64, "Apple M9");
+        assert_eq!(hw.perf_cores, 6, "{second}");
+    }
+}
+
+/// The table in ADR 0033: chip, P, memory → build, sim, light.
+#[test]
+fn suggestions_for_common_macs() {
+    for (chip, p, mem_gb, want) in [
+        ("Apple M1", 4, 8, (1, 1, 1)),
+        ("Apple M2", 4, 16, (1, 1, 1)),
+        ("Apple M3", 4, 24, (1, 1, 1)),
+        ("Apple M4", 4, 32, (1, 2, 1)),
+        ("Apple M1 Pro", 8, 16, (1, 1, 2)),
+        ("Apple M1 Max", 8, 64, (1, 4, 2)),
+        ("Apple M3 Pro", 6, 36, (1, 2, 1)),
+        ("Apple M4 Pro", 10, 24, (1, 1, 2)),
+        ("Apple M4 Pro", 10, 48, (2, 4, 2)),
+        ("Apple M4 Max", 12, 128, (2, 6, 3)),
+        ("Apple M1 Ultra", 16, 128, (2, 6, 4)),
+    ] {
+        let s = suggest(&second_level(p, "", mem_gb, chip));
+        let got = (s.build.value, s.sim.value, s.light.value);
+        assert_eq!(got, want, "{chip} {mem_gb} GB");
+    }
 }
 
 #[test]

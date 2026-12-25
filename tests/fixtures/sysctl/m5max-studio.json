@@ -1,0 +1,17 @@
+{
+  "program": "sysctl",
+  "args": [
+    "hw.ncpu",
+    "hw.perflevel0.physicalcpu",
+    "hw.perflevel1.physicalcpu",
+    "hw.perflevel1.name",
+    "hw.memsize",
+    "vm.loadavg",
+    "kern.memorystatus_vm_pressure_level",
+    "vm.swapusage",
+    "machdep.cpu.brand_string"
+  ],
+  "status": 0,
+  "stdout": "hw.ncpu: 18\nhw.perflevel0.physicalcpu: 6\nhw.perflevel1.physicalcpu: 12\nhw.perflevel1.name: Performance\nhw.memsize: 68719476736\nvm.loadavg: { 11.28 24.06 20.67 }\nkern.memorystatus_vm_pressure_level: 1\nvm.swapusage: total = 1024.00M  used = 189.06M  free = 834.94M  (encrypted)\nmachdep.cpu.brand_string: Apple M5 Max\n",
+  "stderr": ""
+}

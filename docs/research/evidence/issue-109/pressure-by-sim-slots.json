@@ -1,0 +1,30 @@
+{
+ "source": "kr events of the M5 Max, 64 GB: load samples taken when a slot is acquired or released, by sim slots held at that moment. A sim slot may be held while its task still waits for a device (#110).",
+ "from": "2026-12-24T03:27:08.669839Z",
+ "to": "2026-12-25T04:40:38.953922Z",
+ "by_sim_slots_held": {
+  "0": {
+   "normal": 143
+  },
+  "1": {
+   "normal": 171
+  },
+  "2": {
+   "normal": 115
+  },
+  "3": {
+   "normal": 121
+  },
+  "4": {
+   "normal": 115
+  },
+  "5": {
+   "normal": 74,
+   "warn": 1
+  },
+  "6": {
+   "normal": 165,
+   "warn": 31
+  }
+ }
+}

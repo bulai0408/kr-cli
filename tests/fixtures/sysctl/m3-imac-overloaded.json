@@ -3,6 +3,8 @@
   "args": [
     "hw.ncpu",
     "hw.perflevel0.physicalcpu",
+    "hw.perflevel1.physicalcpu",
+    "hw.perflevel1.name",
     "hw.memsize",
     "vm.loadavg",
     "kern.memorystatus_vm_pressure_level",

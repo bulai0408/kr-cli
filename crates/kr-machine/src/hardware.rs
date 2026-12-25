@@ -9,6 +9,8 @@ use serde::Serialize;
 const SYSCTL_KEYS: &[&str] = &[
     "hw.ncpu",
     "hw.perflevel0.physicalcpu",
+    "hw.perflevel1.physicalcpu",
+    "hw.perflevel1.name",
     "hw.memsize",
     "vm.loadavg",
     "kern.memorystatus_vm_pressure_level",
@@ -21,7 +23,8 @@ pub struct Hardware {
     pub chip: String,
     /// Logical cores.
     pub cores: u32,
-    /// Performance cores; all cores on Macs without performance levels.
+    /// Super and Performance cores, not Efficiency cores; all cores on Macs without
+    /// performance levels.
     pub perf_cores: u32,
     pub memory_bytes: u64,
     pub load: Load,
@@ -98,7 +101,15 @@ pub fn read_hardware(runner: &dyn Runner) -> Result<Hardware> {
             .with_context(|| format!("sysctl {key} is not a number"))
     };
     let cores = number("hw.ncpu")? as u32;
-    let perf_cores = number("hw.perflevel0.physicalcpu").map_or(cores, |n| n as u32);
+    // Level 0 is the fastest core type on every Mac. Level 1 is "Efficiency" on M1 to M5,
+    // but "Performance" on M5 Pro and M5 Max, whose level 0 is "Super". Only that name
+    // counts: a name kr does not know, or none, leaves level 1 out (ADR 0033).
+    let second_level = match value("hw.perflevel1.name").as_deref() {
+        Some("Performance") => number("hw.perflevel1.physicalcpu").unwrap_or(0),
+        _ => 0,
+    };
+    let perf_cores =
+        number("hw.perflevel0.physicalcpu").map_or(cores, |n| (n + second_level) as u32);
     let load: Vec<f64> = value("vm.loadavg")
         .context("sysctl did not report vm.loadavg")?
         .trim_matches(|c| c == '{' || c == '}' || c == ' ')
@@ -193,12 +204,13 @@ pub struct Suggestion {
 
 /// Capacities from P (performance cores) and M (memory in GB). ADR 0022 calibrates
 /// two builds on 10 performance cores; retain 16 GB per build and the tested cap.
-/// A simulator with its test runner budgets ~2 cores and ~4 GB.
+/// A simulator with its test runner budgets ~2 cores and ~10 GB: iOS 27.3 measured 9 to
+/// 12 GB, iOS 18.6 about 5 GB (ADR 0033).
 pub fn suggest(hw: &Hardware) -> Suggestion {
     let p = hw.perf_cores as u64;
     let m = hw.memory_gb();
     let build_raw = (p / 5).min(m / 16);
-    let sim_raw = (p / 2).min(m.saturating_sub(8) / 4);
+    let sim_raw = (p / 2).min(m.saturating_sub(8) / 10);
     let light_raw = p / 4;
     let clamp = |v: u64, max: u64| v.clamp(1, max) as u32;
     let build = clamp(build_raw, 2);
@@ -216,9 +228,9 @@ pub fn suggest(hw: &Hardware) -> Suggestion {
         sim: Derived {
             value: sim,
             formula: format!(
-                "clamp(min(P/2, (M-8)/4), 1, 6) with P={p}, M={m} → min({}, {}) → {sim}",
+                "clamp(min(P/2, (M-8)/10), 1, 6) with P={p}, M={m} → min({}, {}) → {sim}",
                 p / 2,
-                m.saturating_sub(8) / 4
+                m.saturating_sub(8) / 10
             ),
         },
         light: Derived {
