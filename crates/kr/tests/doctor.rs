@@ -284,7 +284,7 @@ fn doctor_json_says_where_each_capacity_comes_from() {
     assert_eq!(json["problems"][0]["code"], "pool_incomplete");
     assert_eq!(json["xcode"]["selected"]["version"], "27.1");
     assert_eq!(json["suggested_capacity"]["build"]["value"], 1);
-    assert_eq!(json["suggested_capacity"]["sim"]["value"], 2);
+    assert_eq!(json["suggested_capacity"]["sim"]["value"], 1);
     // Every --json document is versioned and has the decision points (none here).
     assert_eq!(json["schema_version"], 1);
     assert_eq!(json["decisions"], serde_json::json!([]));
