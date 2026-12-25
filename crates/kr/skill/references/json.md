@@ -8,7 +8,8 @@
 - `kr run` / `kr gate` / `kr decide`: `ok` (every item passed), `concluded` (false while
   decision points wait), `passed`, `total`, `items` (each with `passed`, `tests` counts
   per outcome, `flaky`, `summary`, `xcresult`, `cases`, and `decisions`: the IDs of its
-  decision points), `build`, `duration_ms`, `aborted`.
+  decision points), `build`, `duration_ms`, `aborted`. An item with `kr_error` failed
+  because kr itself did while running it: run it again, and report the error as a kr bug.
 - Exit codes: 0 passed, 1 failed, 2 bad arguments, 4 decision points pending (only
   check, run, gate and decide), 3 only `kr plan --exit-code` with work to do, 124
   `kr lock` / `kr pool lease` took the slot back (stall or max hold, ADR 0030).

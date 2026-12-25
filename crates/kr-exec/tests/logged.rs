@@ -68,6 +68,7 @@ fn a_replayed_logged_run_writes_the_recorded_output_to_the_log() {
         stderr: "** BUILD FAILED **\n".into(),
         timed_out: false,
         duration_ms: None,
+        panics: false,
     }]);
 
     let out = runner

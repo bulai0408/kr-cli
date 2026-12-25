@@ -210,6 +210,14 @@ fn additional_scenarios_include_project_scoped_cofailure_and_flaky_sample_counts
             }
         }
     }
+    // kr itself failed: no sample of how the scenarios do.
+    let run = RunId::new();
+    for name in ["detail", "favorites"] {
+        let fields =
+            json!({"item":name,"passed":false,"flaky":[],"tests":null,"kr_error":"panicked"});
+        log.append(&Event::now(run, Some("Krill"), EventKind::ItemEnd, fields))
+            .unwrap();
+    }
     let v = s.plan(&["unknown.txt"], &[]);
     let history = &v["decisions"][0]["evidence"]["history"];
     let detail = history["scenarios"]

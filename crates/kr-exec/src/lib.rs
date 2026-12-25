@@ -438,6 +438,10 @@ pub struct Recording {
     /// runs (e.g. a stop signal). Recording does not set it: replays stay instant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    /// A replay of this call panics, for tests of what kr does when a part of it crashes.
+    /// Recording does not set it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub panics: bool,
 }
 
 impl Recording {
@@ -510,6 +514,7 @@ impl Runner for ReplayRunner {
         if let Some(i) = pending.iter().position(|r| r.matches(cmd)) {
             let rec = pending.remove(i).unwrap();
             drop(pending);
+            assert!(!rec.panics, "the replay of `{}` panics", cmd.program);
             let out = rec.output();
             let duration = rec.duration_ms.map(Duration::from_millis);
             self.calls.lock().unwrap().push(cmd.to_string());
@@ -580,6 +585,7 @@ impl Sanitizer {
             stderr: self.clean(&rec.stderr),
             timed_out: rec.timed_out,
             duration_ms: rec.duration_ms,
+            panics: rec.panics,
         }
     }
 
@@ -639,6 +645,7 @@ impl<R: Runner> RecordingRunner<R> {
             stderr: out.stderr.clone(),
             timed_out: out.timed_out,
             duration_ms: None,
+            panics: false,
         });
         std::fs::create_dir_all(&self.dir)?;
         let path = self.dir.join(format!("{n:03}-{name}.json"));

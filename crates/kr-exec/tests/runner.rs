@@ -9,6 +9,7 @@ fn recording(program: &str, args: &[&str], status: i32, stdout: &str) -> Recordi
         stderr: String::new(),
         timed_out: false,
         duration_ms: None,
+        panics: false,
     }
 }
 
