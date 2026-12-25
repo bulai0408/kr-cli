@@ -1,0 +1,22 @@
+{
+  "program": "xcrun",
+  "args": [
+    "xcresulttool",
+    "export",
+    "attachments",
+    "--path",
+    "build/kr/evidence/01a2aca0-caef-72af-9a0a-85684174efdd/KrSampleUITests.ManyUITests/part-1/run.xcresult",
+    "--output-path",
+    "build/kr/evidence/01a2aca0-caef-72af-9a0a-85684174efdd/KrSampleUITests.ManyUITests/part-1/attachments"
+  ],
+  "status": 0,
+  "stdout": "",
+  "stderr": "",
+  "writes": [
+    {
+      "into": "--output-path",
+      "name": "manifest.json",
+      "text": "[\n  {\n    \"attachments\" : [\n      {\n        \"configurationName\" : \"Test Scheme Action\",\n        \"deviceId\" : \"31038384-DFE3-45BC-8984-78A3857E5A5F\",\n        \"deviceName\" : \"KrSample-Verify-1\",\n        \"exportedFileName\" : \"4F7E8640-0436-4695-A1AF-4FD8FA82672D.mp4\",\n        \"isAssociatedWithFailure\" : false,\n        \"suggestedHumanReadableName\" : \"Screen Recording 2026-12-25 at 17.56.01.mp4\",\n        \"timestamp\" : 1798192561.907\n      }\n    ],\n    \"testIdentifier\" : \"ManyUITests/testA()\",\n    \"testIdentifierURL\" : \"test://com.apple.xcode/KrSample/KrSampleUITests/ManyUITests/testA\"\n  },\n  {\n    \"attachments\" : [\n      {\n        \"configurationName\" : \"Test Scheme Action\",\n        \"deviceId\" : \"31038384-DFE3-45BC-8984-78A3857E5A5F\",\n        \"deviceName\" : \"KrSample-Verify-1\",\n        \"exportedFileName\" : \"69F2AAAA-5DA7-4AA4-9A55-9B9ABCD6A2C3.mp4\",\n        \"isAssociatedWithFailure\" : false,\n        \"suggestedHumanReadableName\" : \"Screen Recording 2026-12-25 at 17.56.01.mp4\",\n        \"timestamp\" : 1798192561.954\n      }\n    ],\n    \"testIdentifier\" : \"ManyUITests/testB()\",\n    \"testIdentifierURL\" : \"test://com.apple.xcode/KrSample/KrSampleUITests/ManyUITests/testB\"\n  },\n  {\n    \"attachments\" : [\n      {\n        \"configurationName\" : \"Test Scheme Action\",\n        \"deviceId\" : \"31038384-DFE3-45BC-8984-78A3857E5A5F\",\n        \"deviceName\" : \"KrSample-Verify-1\",\n        \"exportedFileName\" : \"064F5CD2-CA1A-4E05-8B66-82DC746BE8CF.mp4\",\n        \"isAssociatedWithFailure\" : false,\n        \"suggestedHumanReadableName\" : \"Screen Recording 2026-12-25 at 17.56.01.mp4\",\n        \"timestamp\" : 1798192561.986\n      }\n    ],\n    \"testIdentifier\" : \"ManyUITests/testC()\",\n    \"testIdentifierURL\" : \"test://com.apple.xcode/KrSample/KrSampleUITests/ManyUITests/testC\"\n  },\n  {\n    \"attachments\" : [\n      {\n        \"configurationName\" : \"Test Scheme Action\",\n        \"deviceId\" : \"31038384-DFE3-45BC-8984-78A3857E5A5F\",\n        \"deviceName\" : \"KrSample-Verify-1\",\n        \"exportedFileName\" : \"09339337-2FD6-4023-B73A-6738FAA9450C.mp4\",\n        \"isAssociatedWithFailure\" : false,\n        \"suggestedHumanReadableName\" : \"Screen Recording 2026-12-25 at 17.56.02.mp4\",\n        \"timestamp\" : 1798192562.018\n      }\n    ],\n    \"testIdentifier\" : \"ManyUITests/testD()\",\n    \"testIdentifierURL\" : \"test://com.apple.xcode/KrSample/KrSampleUITests/ManyUITests/testD\"\n  },\n  {\n    \"attachments\" : [\n      {\n        \"configurationName\" : \"Test Scheme Action\",\n        \"deviceId\" : \"31038384-DFE3-45BC-8984-78A3857E5A5F\",\n        \"deviceName\" : \"KrSample-Verify-1\",\n        \"exportedFileName\" : \"3F327145-DEE5-4E5D-B073-43D1ADF7203B.mp4\",\n        \"isAssociatedWithFailure\" : false,\n        \"suggestedHumanReadableName\" : \"Screen Recording 2026-12-25 at 17.56.02.mp4\",\n        \"timestamp\" : 1798192562.05\n      }\n    ],\n    \"testIdentifier\" : \"ManyUITests/testE()\",\n    \"testIdentifierURL\" : \"test://com.apple.xcode/KrSample/KrSampleUITests/ManyUITests/testE\"\n  }\n]"
+    }
+  ]
+}

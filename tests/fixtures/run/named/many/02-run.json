@@ -1,0 +1,26 @@
+{
+  "program": "xcodebuild",
+  "args": [
+    "test-without-building",
+    "-quiet",
+    "-skipMacroValidation",
+    "-destination",
+    "id=31038384-DFE3-45BC-8984-78A3857E5A5F",
+    "-xctestrun",
+    "build/kr/DerivedData/Build/Products/KrSample_iphonesimulator27.1-arm64-x86_64.xctestrun",
+    "-collect-test-diagnostics",
+    "never",
+    "-parallel-testing-enabled",
+    "NO",
+    "-only-testing:KrSampleUITests/ManyUITests/testA()",
+    "-only-testing:KrSampleUITests/ManyUITests/testB()",
+    "-only-testing:KrSampleUITests/ManyUITests/testC()",
+    "-only-testing:KrSampleUITests/ManyUITests/testD()",
+    "-only-testing:KrSampleUITests/ManyUITests/testE()",
+    "-resultBundlePath",
+    "build/kr/evidence/01a2aca0-caef-72af-9a0a-85684174efdd/KrSampleUITests.ManyUITests/part-1/run.xcresult"
+  ],
+  "status": 65,
+  "stdout": "Writing result bundle at path:\n\t/private/tmp/krs/repo/build/kr/evidence/01a2aca0-caef-72af-9a0a-85684174efdd/KrSampleUITests.ManyUITests/part-1/run.xcresult\n\n2026-12-25 17:56:02.360 xcodebuild[71186:21982575] [MT] IDETestOperationsObserverDebug: 1.392 elapsed -- Testing started completed.\n2026-12-25 17:56:02.360 xcodebuild[71186:21982575] [MT] IDETestOperationsObserverDebug: 0.000 sec, +0.000 sec -- start\n2026-12-25 17:56:02.360 xcodebuild[71186:21982575] [MT] IDETestOperationsObserverDebug: 1.392 sec, +1.392 sec -- end\nFailing tests:\n\tManyUITests.testA()\n\tManyUITests.testB()\n\tManyUITests.testC()\n\tManyUITests.testD()\n\tManyUITests.testE()\n\n** TEST EXECUTE FAILED **\n\nTesting started\n",
+  "stderr": ""
+}

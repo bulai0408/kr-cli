@@ -62,3 +62,33 @@ class ParentUITests: XCTestCase {
 
 /// Has no method of its own.
 final class ChildUITests: ParentUITests {}
+
+/// Leaves attachments, as evidence for people. A failed UI test also gets a recording.
+final class AttachUITests: XCTestCase {
+    func testKeepsAPicture() {
+        let app = XCUIApplication()
+        app.launch()
+        let picture = XCTAttachment(screenshot: app.screenshot())
+        picture.name = "root"
+        picture.lifetime = .keepAlways
+        add(picture)
+        if ProcessInfo.processInfo.environment["KR_FAIL_ALWAYS"] != nil {
+            XCTFail("asked to fail")
+        }
+    }
+}
+
+/// More failures than fit in a short report.
+final class ManyUITests: XCTestCase {
+    func testA() { failWhenAsked() }
+    func testB() { failWhenAsked() }
+    func testC() { failWhenAsked() }
+    func testD() { failWhenAsked() }
+    func testE() { failWhenAsked() }
+
+    private func failWhenAsked(_ test: String = #function) {
+        if ProcessInfo.processInfo.environment["KR_FAIL_ALWAYS"] != nil {
+            XCTFail("\(test) asked to fail")
+        }
+    }
+}

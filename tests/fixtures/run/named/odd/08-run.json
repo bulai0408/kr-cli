@@ -12,11 +12,11 @@
     "never",
     "-parallel-testing-enabled",
     "NO",
-    "-only-testing:KrSampleTests/freeFunction()",
+    "-only-testing:KrSampleTests/FailParam/fails(n:)",
     "-resultBundlePath",
-    "build/kr/results/KrSampleTests/run.xcresult"
+    "build/kr/evidence/01a2ac9f-8906-77ef-9828-f8c3be0758b0/KrSampleTests.FailParam/part-1/run.xcresult"
   ],
   "status": 0,
-  "stdout": "Writing result bundle at path:\n\t/private/tmp/krs/repo/build/kr/results/KrSampleTests/run.xcresult\n\n2026-12-25 17:07:03.598 xcodebuild[38545:20643690] [MT] IDETestOperationsObserverDebug: 0.975 elapsed -- Testing started completed.\n2026-12-25 17:07:03.599 xcodebuild[38545:20643690] [MT] IDETestOperationsObserverDebug: 0.000 sec, +0.000 sec -- start\n2026-12-25 17:07:03.599 xcodebuild[38545:20643690] [MT] IDETestOperationsObserverDebug: 0.975 sec, +0.975 sec -- end\nTesting started\n",
+  "stdout": "Writing result bundle at path:\n\t/private/tmp/krs/repo/build/kr/evidence/01a2ac9f-8906-77ef-9828-f8c3be0758b0/KrSampleTests.FailParam/part-1/run.xcresult\n\n2026-12-25 17:54:39.821 xcodebuild[66178:21954855] [MT] IDETestOperationsObserverDebug: 0.793 elapsed -- Testing started completed.\n2026-12-25 17:54:39.821 xcodebuild[66178:21954855] [MT] IDETestOperationsObserverDebug: 0.000 sec, +0.000 sec -- start\n2026-12-25 17:54:39.821 xcodebuild[66178:21954855] [MT] IDETestOperationsObserverDebug: 0.793 sec, +0.793 sec -- end\nTesting started\n",
   "stderr": ""
 }

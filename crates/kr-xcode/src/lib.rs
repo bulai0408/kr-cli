@@ -5,8 +5,8 @@
 mod results;
 
 pub use results::{
-    Enumeration, NotPassed, TestCase, TestOutcome, only_testing_id, parse_test_results,
-    results_command, selects,
+    Attachment, Enumeration, NotPassed, TestCase, TestOutcome, attachments_command,
+    only_testing_id, parse_attachments, parse_test_results, results_command, selects,
 };
 
 use std::collections::{BTreeMap, BTreeSet};

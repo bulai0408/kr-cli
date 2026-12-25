@@ -42,6 +42,7 @@ pub enum Final {
 pub struct TestVerdict {
     pub id: String,
     pub outcome: Final,
+    /// Why it did not pass.
     pub failure: Option<String>,
     pub duration_s: f64,
 }
@@ -98,6 +99,7 @@ impl Verdict {
             let skipped = |run: &NotPassed| run.result.as_deref() == Some("Skipped");
             if result.not_passed.iter().all(skipped) {
                 test.outcome = Final::Skipped;
+                test.failure = Some(why.clone());
                 self.reasons.push(format!("{} was {why}", test.id));
             } else {
                 test.outcome = Final::Failed;

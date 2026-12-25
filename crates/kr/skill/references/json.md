@@ -13,6 +13,9 @@
   With `kr run --only` (`--kind iPad` picks the simulator), an item is a test class (`kind`
   "tests") and `parts` says where it ran. A skip, a known issue or a pass on a retry fails
   it, no failure is run again (`notes` has the command that does), and it never exits 4.
+  Every case has `failure` (why), `xcresult`, `log` and `attachments` [{name, file}]; a test
+  without a result has the outcome "not_run". `evidence` is the run's directory; its
+  `result.json` is this document. `disabled` are tests the scheme or test plan leaves out.
 - Exit codes: 0 passed, 1 failed, 2 bad arguments, 4 decision points pending (only
   check, run, gate and decide), 3 only `kr plan --exit-code` with work to do, 124
   `kr lock` / `kr pool lease` took the slot back (stall or max hold, ADR 0030).

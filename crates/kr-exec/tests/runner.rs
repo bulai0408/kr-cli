@@ -1,4 +1,4 @@
-use kr_exec::{Command, RealRunner, Recording, ReplayRunner, Runner, Sanitizer};
+use kr_exec::{Command, RealRunner, Recording, ReplayRunner, Runner, Sanitizer, Written};
 
 fn recording(program: &str, args: &[&str], status: i32, stdout: &str) -> Recording {
     Recording {
@@ -10,6 +10,7 @@ fn recording(program: &str, args: &[&str], status: i32, stdout: &str) -> Recordi
         timed_out: false,
         duration_ms: None,
         panics: false,
+        writes: Vec::new(),
     }
 }
 
@@ -164,4 +165,33 @@ fn replay_takes_as_long_as_the_recorded_duration() {
     let started = std::time::Instant::now();
     runner.run(&Command::new("xcodebuild").arg("test")).unwrap();
     assert!(started.elapsed() >= std::time::Duration::from_millis(300));
+}
+
+#[test]
+fn a_replay_answers_whatever_run_a_path_is_of() {
+    let path = |id: &str| format!("build/{id}/part-1/run.xcresult");
+    let recorded = path("01a2ac9f-3540-76be-8bc2-4bfae76dbf74");
+    let runner = ReplayRunner::new(vec![recording("x", &["-o", &recorded], 0, "")]);
+    // A simulator is no run: its UUID has to be the recorded one.
+    let other = path("31038384-DFE3-45BC-8984-78A3857E5A5F");
+    assert!(runner.run(&Command::new("x").args(["-o", &other])).is_err());
+    let later = path("019f0000-0000-7000-8000-000000000001");
+    assert!(runner.run(&Command::new("x").args(["-o", &later])).is_ok());
+}
+
+#[test]
+fn a_replay_leaves_the_files_the_command_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rec = recording("export", &["--to", "out"], 0, "");
+    rec.writes = vec![Written {
+        into: "--to".to_owned(),
+        name: "manifest.json".to_owned(),
+        text: "[]".to_owned(),
+    }];
+    let cmd = Command::new("export").args(["--to", "out"]);
+    ReplayRunner::new(vec![rec])
+        .run(&cmd.current_dir(dir.path()))
+        .unwrap();
+    let file = dir.path().join("out/manifest.json");
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "[]");
 }

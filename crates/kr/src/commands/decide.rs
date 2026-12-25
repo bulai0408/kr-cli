@@ -180,6 +180,7 @@ fn decide(ctx: &Ctx, choices: &[(String, String)], reason: &str, via: &str) -> R
         ))?;
     }
     let summary = Summary {
+        evidence: None,
         selection: None,
         label: &pending.label,
         build: &pending.build,

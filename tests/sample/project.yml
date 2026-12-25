@@ -67,3 +67,12 @@ schemes:
       testPlans:
         - path: Retry.xctestplan
           defaultPlan: true
+  # A test plan that leaves tests out.
+  KrSampleSkips:
+    build:
+      targets:
+        KrSample: all
+    test:
+      testPlans:
+        - path: Skips.xctestplan
+          defaultPlan: true

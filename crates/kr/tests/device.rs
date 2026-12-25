@@ -676,7 +676,11 @@ fn named_tests_run_on_the_device_class_by_class() {
             }
         }
         for a in &mut r.args {
-            *a = a.replace("results/launch/", "results/KrSampleUITests.LaunchUITests/");
+            // Which run it is does not matter to the replay.
+            *a = a.replace(
+                "results/launch/",
+                "evidence/019f0000-0000-7000-8000-000000000001/KrSampleUITests.LaunchUITests/part-1/",
+            );
         }
         let bundle = r.args.iter().any(|a| a == "-resultBundlePath");
         // kr lists the whole target and picks the class.

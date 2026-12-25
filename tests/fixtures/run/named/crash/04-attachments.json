@@ -1,0 +1,22 @@
+{
+  "program": "xcrun",
+  "args": [
+    "xcresulttool",
+    "export",
+    "attachments",
+    "--path",
+    "build/kr/evidence/01a2aca1-e1b3-739f-85fa-058018fd2fdd/KrSampleUITests.CrashUITests/part-1/run.xcresult",
+    "--output-path",
+    "build/kr/evidence/01a2aca1-e1b3-739f-85fa-058018fd2fdd/KrSampleUITests.CrashUITests/part-1/attachments"
+  ],
+  "status": 0,
+  "stdout": "",
+  "stderr": "",
+  "writes": [
+    {
+      "into": "--output-path",
+      "name": "manifest.json",
+      "text": "[\n  {\n    \"attachments\" : [\n      {\n        \"configurationName\" : \"Test Scheme Action\",\n        \"deviceId\" : \"31038384-DFE3-45BC-8984-78A3857E5A5F\",\n        \"deviceName\" : \"KrSample-Verify-1\",\n        \"exportedFileName\" : \"83E153DD-FC58-432C-9068-1A61FB72F393.mp4\",\n        \"isAssociatedWithFailure\" : false,\n        \"suggestedHumanReadableName\" : \"Screen Recording 2026-12-25 at 17.57.09.mp4\",\n        \"timestamp\" : 1798192629.755\n      },\n      {\n        \"configurationName\" : \"Test Scheme Action\",\n        \"deviceId\" : \"31038384-DFE3-45BC-8984-78A3857E5A5F\",\n        \"deviceName\" : \"KrSample-Verify-1\",\n        \"exportedFileName\" : \"35E17568-57B9-479B-8AF7-C9D50020E63E.ips\",\n        \"isAssociatedWithFailure\" : true,\n        \"suggestedHumanReadableName\" : \"Crash Log 2026-12-25 at 17.57.11.ips\",\n        \"timestamp\" : 1798192631.35\n      }\n    ],\n    \"testIdentifier\" : \"CrashUITests/testACrash()\",\n    \"testIdentifierURL\" : \"test://com.apple.xcode/KrSample/KrSampleUITests/CrashUITests/testACrash\"\n  }\n]"
+    }
+  ]
+}

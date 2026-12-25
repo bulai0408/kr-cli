@@ -1,0 +1,15 @@
+{
+  "program": "xcrun",
+  "args": [
+    "xcresulttool",
+    "get",
+    "test-results",
+    "tests",
+    "--path",
+    "build/kr/evidence/01a2ac9f-8906-77ef-9828-f8c3be0758b0/KrSampleTests/part-1/run.xcresult",
+    "--compact"
+  ],
+  "status": 0,
+  "stdout": "{\"devices\":[{\"architecture\":\"arm64\",\"deviceId\":\"31038384-DFE3-45BC-8984-78A3857E5A5F\",\"deviceName\":\"KrSample-Verify-1\",\"modelName\":\"iPhone 16 Pro\",\"osBuildNumber\":\"22G86\",\"osVersion\":\"18.6\",\"platform\":\"iOS Simulator\"}],\"testNodes\":[{\"children\":[{\"children\":[{\"duration\":\"0.000031s\",\"durationInSeconds\":3.0994415283203125e-05,\"name\":\"freeFunction()\",\"nodeIdentifier\":\"freeFunction()\",\"nodeIdentifierURL\":\"test://com.apple.xcode/KrSample/KrSampleTests/freeFunction()\",\"nodeType\":\"Test Case\",\"result\":\"Passed\"}],\"name\":\"KrSampleTests\",\"nodeIdentifierURL\":\"test://com.apple.xcode/KrSample/KrSampleTests\",\"nodeType\":\"Unit test bundle\",\"result\":\"Passed\"}],\"name\":\"KrSample\",\"nodeType\":\"Test Plan\",\"result\":\"Passed\"}],\"testPlanConfigurations\":[{\"configurationId\":\"1\",\"configurationName\":\"Test Scheme Action\"}]}\n",
+  "stderr": ""
+}

@@ -24,3 +24,8 @@ struct KnownIssueTests {
         withKnownIssue("a known bug") { #expect(Bool(false)) }
     }
 }
+
+struct DisabledTests {
+    @Test(.disabled("not now")) func isOff() {}
+    @Test func isOn() {}
+}

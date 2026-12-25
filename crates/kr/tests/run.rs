@@ -1267,6 +1267,7 @@ fn tree() -> Recording {
         timed_out: false,
         duration_ms: None,
         panics: false,
+        writes: Vec::new(),
     }
 }
 
@@ -2284,6 +2285,7 @@ fn shell_recording(script: &str, status: i32) -> Recording {
         timed_out: false,
         duration_ms: None,
         panics: false,
+        writes: Vec::new(),
     }
 }
 
@@ -2756,6 +2758,7 @@ fn changed_run_and_gate_default_efficiency_decisions_continue_and_record_pending
                 timed_out: false,
                 duration_ms: None,
                 panics: false,
+                writes: Vec::new(),
             });
         }
         let (code, out) = s.kr(
@@ -2806,6 +2809,7 @@ fn selection_defaults_are_recorded_even_when_the_build_fails() {
             timed_out: false,
             duration_ms: None,
             panics: false,
+            writes: Vec::new(),
         });
     }
     let (code, out) = s.kr(&recs, &["--json", "gate", "--changed", "base"]);
@@ -2873,6 +2877,7 @@ fn selection_review_and_a_failure_decision_have_distinct_ids_and_independent_ver
             timed_out: false,
             duration_ms: None,
             panics: false,
+            writes: Vec::new(),
         });
     }
     let (code, text) = s.kr(&recs, &["--json", "run", "broken", "--changed", "base"]);
@@ -2932,6 +2937,7 @@ fn changed_runs_keep_selection_and_quarantine_decisions_in_one_namespace() {
             timed_out: false,
             duration_ms: None,
             panics: false,
+            writes: Vec::new(),
         });
     }
     let out = s.json(&recs, &["run", "--changed", "base"]);

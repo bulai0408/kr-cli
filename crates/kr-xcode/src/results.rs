@@ -1,7 +1,8 @@
 //! What xcodebuild says about tests: `-enumerate-tests` JSON and
 //! `xcresulttool get test-results tests` JSON.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use kr_exec::Command;
@@ -268,4 +269,67 @@ pub fn results_command(xcresult: &Path) -> Command {
         xcresult.display().to_string(),
         "--compact".to_owned(),
     ])
+}
+
+/// A file a test attached to its results: a screenshot, a recording of a failed UI test.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    /// What the test called it, as far as xcresulttool still knows.
+    pub name: String,
+    /// The exported file.
+    pub file: PathBuf,
+}
+
+/// Exports the attachments of a result bundle to a directory, with a `manifest.json`.
+pub fn attachments_command(xcresult: &Path, dir: &Path) -> Command {
+    Command::new("xcrun").args([
+        "xcresulttool".to_owned(),
+        "export".to_owned(),
+        "attachments".to_owned(),
+        "--path".to_owned(),
+        xcresult.display().to_string(),
+        "--output-path".to_owned(),
+        dir.display().to_string(),
+    ])
+}
+
+/// The attachments of each test ("Target/Class/method()") in the `manifest.json` that
+/// [`attachments_command`] writes, with file names as they are there.
+pub fn parse_attachments(manifest: &str) -> Result<BTreeMap<String, Vec<Attachment>>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Of {
+        test_identifier: String,
+        #[serde(rename = "testIdentifierURL")]
+        test_identifier_url: Option<String>,
+        #[serde(default)]
+        attachments: Vec<Exported>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Exported {
+        exported_file_name: PathBuf,
+        suggested_human_readable_name: Option<String>,
+    }
+    let all: Vec<Of> =
+        serde_json::from_str(manifest).context("cannot read the attachments manifest")?;
+    let mut out: BTreeMap<String, Vec<Attachment>> = BTreeMap::new();
+    for of in all {
+        // "test://com.apple.xcode/<project>/<target>/<class>/<method>"
+        let target = of
+            .test_identifier_url
+            .as_deref()
+            .and_then(|url| url.strip_prefix("test://"))
+            .and_then(|url| url.split('/').nth(2));
+        let id = match target {
+            Some(target) => format!("{target}/{}", of.test_identifier),
+            None => of.test_identifier,
+        };
+        let files = of.attachments.into_iter().map(|a| Attachment {
+            name: a.suggested_human_readable_name.unwrap_or_default(),
+            file: a.exported_file_name,
+        });
+        out.entry(id).or_default().extend(files);
+    }
+    Ok(out)
 }

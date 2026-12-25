@@ -2,6 +2,7 @@
 //! suite on leased pool simulators, check the results against the enumeration, rerun
 //! failures once, and report PASS/FAIL per item.
 
+pub(crate) mod evidence;
 pub(crate) mod named;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -228,6 +229,9 @@ pub(crate) struct ItemResult {
     /// Of named tests: where each part of the item ran, in the order of its tests.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) parts: Vec<PartReport>,
+    /// Of named tests: what each one's result rests on.
+    #[serde(skip)]
+    proof: Vec<evidence::Proof>,
     /// Set when kr itself failed while it ran the item, with its error. The item fails,
     /// but that says nothing about its tests: it counts in no statistics of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -287,6 +291,7 @@ impl ItemResult {
             cases: Vec::new(),
             unverified_reason: None,
             parts: Vec::new(),
+            proof: Vec::new(),
             kr_error: None,
             only_test_failures: false,
             decisions: Vec::new(),
@@ -351,6 +356,7 @@ impl ItemResult {
         whole.notes.clear();
         whole.cases.clear();
         whole.parts.clear();
+        whole.proof.clear();
         for part in parts {
             for (outcome, count) in part.tests.into_iter().flatten() {
                 *whole
@@ -364,6 +370,7 @@ impl ItemResult {
             whole.notes.extend(part.notes);
             whole.cases.extend(part.cases);
             whole.parts.extend(part.parts);
+            whole.proof.extend(part.proof);
             whole.high_load = whole.high_load.or(part.high_load);
             whole.unverified_reason = whole.unverified_reason.or(part.unverified_reason);
         }
@@ -406,6 +413,7 @@ impl WorkItem {
     fn concluded(&self, mut r: ItemResult, named: Option<&Named>) -> ItemResult {
         if let Some(tests) = &self.tests {
             r = named::all_listed_ran(r, tests);
+            evidence::account_for(&mut r, tests);
         }
         if let Some(named) = named {
             named.advise(&mut r);
@@ -493,8 +501,9 @@ struct Shared<'a> {
     lane_errors: Mutex<BTreeMap<String, String>>,
     /// The tests the run was asked for by name.
     named: Option<&'a Named>,
-    /// The items they turned out to be, once a device has listed them.
-    listed: OnceLock<Vec<String>>,
+    /// The items they turned out to be, once a device has listed them, and the tests among
+    /// them that are disabled.
+    listed: OnceLock<(Vec<String>, Vec<String>)>,
     /// The real device the run's items run on (`kr run --device`).
     device: Option<kr_device::Device>,
 }
@@ -947,6 +956,14 @@ fn execute_run(
     }
 
     fail_unaccounted(&shared, sel, &mut results)?;
+    let evidence = sel.named.as_ref().map(|_| evidence::Evidence {
+        dir: root.join(evidence::run_dir(run_id)),
+        disabled: shared
+            .listed
+            .get()
+            .map(|(_, disabled)| disabled.clone())
+            .unwrap_or_default(),
+    });
 
     // Report in the order of the selection.
     let order = selected(&shared, sel);
@@ -967,6 +984,7 @@ fn execute_run(
         report(
             ctx,
             &Summary {
+                evidence: evidence.as_ref(),
                 selection: sel.selection.as_ref(),
                 label,
                 build: &build,
@@ -1041,6 +1059,7 @@ fn execute_run(
     }
     let (build, build_text) = build_summary(&steps);
     let summary = Summary {
+        evidence: evidence.as_ref(),
         selection: sel.selection.as_ref(),
         label,
         build: &build,
@@ -1218,7 +1237,8 @@ fn run_command_suite_once(
 
 /// The items the run was asked for. Of named tests: their classes, once they are listed.
 fn selected(s: &Shared<'_>, sel: &Selection) -> Vec<String> {
-    s.listed.get().cloned().unwrap_or_else(|| sel.names())
+    let listed = s.listed.get().map(|(items, _)| items.clone());
+    listed.unwrap_or_else(|| sel.names())
 }
 
 /// Fails every selected item that has no result although no stop signal kept it from one:
@@ -1909,6 +1929,9 @@ fn end_part(s: &Shared<'_>, part: &Part, end: PartEnd<ItemResult>) -> Result<Opt
     if r.unverified_reason.is_none() {
         r = r.kr_failed(&format!("{e:#}"));
     }
+    if let Some(tests) = &part.item.tests {
+        evidence::account_for(&mut r, tests);
+    }
     s.quarantine.apply(&mut r);
     // The saved verdict may be what could not be written; the event says enough.
     let _ = super::quarantine::save_state(&r);
@@ -1927,12 +1950,11 @@ fn failed(
     let mut r = ItemResult::new(name, kind);
     r.device = device.map(str::to_owned);
     r.summary = vec![format!("{error:#}")];
-    let dir = if kind == named::KIND {
-        named::dir_name(name, PartOf::whole(0))
+    r.log = Some(if kind == named::KIND {
+        s.root.join(evidence::run_dir(s.run_id))
     } else {
-        name.to_owned()
-    };
-    r.log = Some(s.loaded.run_dir(s.run_id).join(dir));
+        s.loaded.run_dir(s.run_id).join(name)
+    });
     r
 }
 
@@ -2048,7 +2070,11 @@ fn run_part(s: &Shared<'_>, part: &Part, device: Option<(&str, &str)>) -> Result
         let mut r = ItemResult::new(&item.name, item.kind);
         r.device = device.map(|d| d.0.to_owned());
         r.summary = vec![why.clone()];
-        r.log = Some(s.loaded.run_dir(s.run_id));
+        r.log = Some(
+            s.root
+                .join(evidence::run_dir(s.run_id))
+                .join("enumerate.log"),
+        );
         return Ok(r);
     }
     let began = Timestamp::now();
@@ -2286,7 +2312,14 @@ fn mentions_ui_automation(r: &ItemResult) -> bool {
     let log = r
         .log
         .as_ref()
-        .and_then(|l| std::fs::read_to_string(l.join("run.log")).ok())
+        .map(|l| {
+            if r.is_named() {
+                l.clone()
+            } else {
+                l.join("run.log")
+            }
+        })
+        .and_then(|l| std::fs::read_to_string(l).ok())
         .unwrap_or_default();
     r.summary.iter().any(|l| l.contains("kAXError")) || log.contains("kAXError")
 }
@@ -2390,14 +2423,21 @@ fn run_part_once(
     let run = XctestRun::new(s, &s.jobs[item.job], device, item.timeout)?;
     let cwd = &run.cwd;
     let name = match (&item.tests, round) {
-        (Some(_), _) => named::dir_name(&item.name, part.of),
+        (Some(_), _) => format!("{}.part-{}", item.name.replace('/', "."), part.of.index + 1),
         (None, "") => item.name.clone(),
         (None, _) => format!("{}-{round}", item.name),
     };
-    let dir = results_dir(&name);
+    let dir = match &item.tests {
+        Some(_) => evidence::part_dir(s.run_id, &item.name, part.of),
+        None => results_dir(&name),
+    };
     let _ = std::fs::remove_dir_all(cwd.join(&dir));
     std::fs::create_dir_all(cwd.join(&dir))?;
     let logs = s.loaded.run_dir(s.run_id).join(&name);
+    let run_log = |attempt: &str| match &item.tests {
+        Some(_) => cwd.join(&dir).join("xcodebuild.log"),
+        None => logs.join(format!("{attempt}.log")),
+    };
     let filters: Vec<String> = part
         .only
         .iter()
@@ -2445,7 +2485,7 @@ fn run_part_once(
             &with_xcode(cmd, s.developer_dir)
                 .current_dir(cwd)
                 .timeout(item.timeout),
-            &logs.join(format!("{name}.log")),
+            &run_log(name),
         )?;
         let read = s
             .runner
@@ -2593,7 +2633,23 @@ fn run_part_once(
         .map(|(k, n)| (k.to_owned(), n))
         .collect(),
     );
-    r.log = Some(logs);
+    r.log = Some(match &item.tests {
+        Some(_) => run_log("run"),
+        None => logs,
+    });
+    if item.tests.is_some() {
+        let mut attached = BTreeMap::new();
+        if saved.first.results.is_some() {
+            let bundle = dir.join("run.xcresult");
+            match evidence::export(&run, &bundle, &dir.join("attachments")) {
+                Ok(all) => attached = all,
+                Err(e) => r
+                    .notes
+                    .push(format!("its attachments were not exported: {e:#}")),
+            }
+        }
+        r.proof = evidence::proofs(&r, part.of, verdict, attached);
+    }
     r.duration_ms = started.elapsed().as_millis() as u64;
     Ok(r)
 }
@@ -2691,6 +2747,8 @@ fn build_summary(steps: &Steps<'_>) -> (serde_json::Value, String) {
 
 /// What a run report says besides its items.
 pub(crate) struct Summary<'a> {
+    /// Of a run of named tests.
+    pub(crate) evidence: Option<&'a evidence::Evidence>,
     pub(crate) selection: Option<&'a crate::selection::SelectionReport>,
     pub(crate) label: &'a str,
     /// `{steps, cached}`.
@@ -2719,23 +2777,38 @@ pub(crate) fn report(
     let label = summary.label;
     let elapsed = summary.elapsed;
     let passed = results.iter().filter(|r| r.passed).count();
-    if ctx.json {
-        let out = json!({
+    if ctx.json || summary.evidence.is_some() {
+        let items = match summary.evidence {
+            Some(_) => {
+                let items = results.iter().map(evidence::item_json);
+                items.collect::<Result<serde_json::Value>>()?
+            }
+            None => json!(results),
+        };
+        let mut out = json!({
             "ok": ok,
             "label": label,
             "passed": passed,
             "total": results.len(),
             "quarantined": results.iter().map(|r| r.quarantined.len()).sum::<usize>(),
             "build": summary.build,
-            "items": results,
+            "items": items,
             "duration_ms": elapsed.as_millis() as u64,
             "aborted": stopped.map(Stopped::json),
             "concluded": !pending_conclusions && stopped.is_none(),
             "decisions": pending,
             "selection": summary.selection,
         });
-        crate::output::print_json(&out)?;
-        return Ok(());
+        if let Some(evidence) = summary.evidence {
+            out["evidence"] = json!(evidence.dir);
+            out["disabled"] = json!(evidence.disabled);
+            out = crate::output::document(&out)?;
+            evidence.write(&out);
+        }
+        if ctx.json {
+            crate::output::print_json(&out)?;
+            return Ok(());
+        }
     }
     let undecided = |r: &ItemResult| conclusions.iter().any(|d| r.decisions.contains(&d.id));
     for r in results {
@@ -2801,7 +2874,9 @@ pub(crate) fn report(
             for line in r.summary.iter().take(3) {
                 println!("  {line}");
             }
-            if let Some(x) = &r.xcresult {
+            if let Some(evidence) = summary.evidence.filter(|_| !r.parts.is_empty()) {
+                evidence.print_under(r);
+            } else if let Some(x) = &r.xcresult {
                 println!("  xcresult: {}", x.display());
             } else if let Some(log) = &r.log {
                 println!("  log: {}", log.display());
@@ -2813,6 +2888,9 @@ pub(crate) fn report(
     }
     if let Some(stop) = stopped {
         println!("{}", stop.line(label));
+        if let Some(evidence) = summary.evidence {
+            evidence.print_after();
+        }
         return Ok(());
     }
     if let Some(selection) = summary.selection.filter(|s| s.explain) {
@@ -2865,6 +2943,9 @@ pub(crate) fn report(
         summary.build_text,
         human_duration(elapsed)
     );
+    if let Some(evidence) = summary.evidence {
+        evidence.print_after();
+    }
     Ok(())
 }
 
