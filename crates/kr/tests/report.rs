@@ -841,3 +841,37 @@ fn leases_by_an_older_kr_are_named_as_not_recording_their_wait() {
     assert_eq!(v["device_waits"]["kinds"], json!([]));
     assert_eq!(v["time"]["queued_ms"], 0);
 }
+
+#[test]
+fn lanes_that_wait_for_a_device_at_the_same_time_count_once_as_queued() {
+    // Two lanes of one run get their slots together. One waits 60 s for a device, the
+    // other 90 s, both from 10:00:00: the run waited 90 s, and its leases 150 s.
+    let home = Home::empty();
+    let run = run_id(1);
+    let lane = |slot: u64, wait_s: i64| {
+        let start: jiff::Timestamp = "2026-10-15T10:00:00Z".parse().unwrap();
+        let leased = start + jiff::SignedDuration::from_secs(wait_s + 2);
+        vec![
+            event(
+                "2026-10-15T10:00:00Z",
+                &run,
+                "slot_acquired",
+                json!({ "resource": "sim", "slot": slot, "task": "run default lane", "waited_ms": 0 }),
+            ),
+            event(
+                &leased.to_string(),
+                &run,
+                "sim_leased",
+                json!({ "device": format!("Krill-Verify-{slot}"), "udid": "U", "kind": "default", "task": "run default lane", "slot": slot, "candidates": 2, "device_wait_ms": wait_s * 1000, "boot_ms": 2000 }),
+            ),
+        ]
+    };
+    let lines = [lane(1, 60), lane(2, 90)].concat();
+    home.add("events", "2026-10-15", &lines);
+    let v = home.json(&OCT_15);
+    for of in [&v["time"], &v["runs"][0]] {
+        assert_eq!(of["queued_ms"], 90_000, "{of}");
+        assert_eq!(of["device_wait_ms"], 90_000, "{of}");
+    }
+    assert_eq!(v["device_waits"]["kinds"][0]["waited_ms"], 150_000);
+}

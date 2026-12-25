@@ -19,8 +19,9 @@
   device, waited_seconds}; `device` is null when any device of the kind will do.
 - `kr report`: `reclaimed_slots` {count, stall, max_hold, by_waiter, held_ms, slots};
   `device_waits` {min_wait_ms, leases_without_wait_time, kinds: [{project, kind, device,
-  leases, waits, waited_ms, max_waited_ms, unfinished, candidates, suggestion}]}. The
-  waits are part of `queued_ms`; `time` and each run also have `device_wait_ms`.
+  leases, waits, waited_ms, max_waited_ms, unfinished, candidates, suggestion}]}. Its
+  `waited_ms` adds up leases. `time` and each run have `device_wait_ms`, the part of
+  `queued_ms` in which the run waited for a device: lanes waiting at once count once.
   `leases_without_wait_time` are leases by kr 0.1.8 or older, whose wait is unknown and
   sits in their running time.
 - Events: `sim_leased` has `device_wait_ms` and `boot_ms` (the boot alone). Without

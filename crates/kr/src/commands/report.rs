@@ -102,7 +102,7 @@ struct Time {
     wall_ms: u64,
     /// Waits for a slot, a pool device, the old machine-wide lock or the load.
     queued_ms: u64,
-    /// The waits for a pool device, a part of `queued_ms`.
+    /// The part of `queued_ms` in which a run waited for a pool device.
     device_wait_ms: u64,
     running_ms: u64,
     /// queued_ms ÷ wall_ms, 0 without runs.
@@ -192,6 +192,7 @@ struct DeviceWaitsOfKind {
     device: Option<String>,
     leases: usize,
     waits: usize,
+    /// Per lease, so lanes that waited at the same time add up.
     waited_ms: u64,
     max_waited_ms: u64,
     /// Waits with no lease after them: stopped, failed, or still going on.
@@ -577,55 +578,67 @@ impl RunEvents<'_> {
             .expect("a run has events")
     }
 
-    /// Wall time from the first step (or the start of the first wait) to the last, and
-    /// the union of the waits for a slot, a pool device, the old machine-wide lock or
-    /// the load.
-    fn times(&self) -> (u64, u64) {
-        let mut waits: Vec<(Timestamp, Timestamp)> = self
-            .steps()
-            .into_iter()
+    /// Wall time from the first step (or the start of the first wait) to the last, the
+    /// time the run waited for a slot, a pool device, the old machine-wide lock or the
+    /// load, and the part of it in which a lane waited for a device. Lanes that wait at
+    /// the same time count once.
+    fn times(&self) -> Times {
+        let steps = self.steps();
+        let before = |end: Timestamp, ms: u64| (end - SignedDuration::from_millis(ms as i64), end);
+        let device_waits: Vec<(Timestamp, Timestamp)> = steps
+            .iter()
+            .filter(|e| e.kind == EventKind::SimLeased)
             .filter_map(|e| {
-                let (ms, end) = match e.kind {
-                    EventKind::SlotAcquired | EventKind::MachineLock | EventKind::LoadOk => {
-                        (e.fields["waited_ms"].as_u64()?, e.ts)
-                    }
-                    // Written after the boot, which followed the wait.
-                    EventKind::SimLeased => (
-                        device_wait_ms(e).filter(|ms| *ms > 0)?,
-                        e.ts - SignedDuration::from_millis(e.boot_ms()? as i64),
-                    ),
-                    _ => return None,
-                };
-                Some((end - SignedDuration::from_millis(ms as i64), end))
+                let ms = device_wait_ms(e).filter(|ms| *ms > 0)?;
+                // Written after the boot, which followed the wait.
+                Some(before(before(e.ts, e.boot_ms()?).0, ms))
             })
             .collect();
-        waits.sort();
-        let mut queued = SignedDuration::ZERO;
-        let mut current: Option<(Timestamp, Timestamp)> = None;
-        for (from, to) in waits.iter().copied() {
-            match &mut current {
-                Some((_, end)) if from <= *end => *end = (*end).max(to),
-                _ => {
-                    if let Some((a, b)) = current {
-                        queued += b.duration_since(a);
-                    }
-                    current = Some((from, to));
-                }
-            }
-        }
-        if let Some((a, b)) = current {
-            queued += b.duration_since(a);
-        }
-        let first = self.started();
-        let start = waits.first().map_or(first, |w| w.0.min(first));
-        let end = self
-            .steps()
+        let mut waits: Vec<(Timestamp, Timestamp)> = steps
             .iter()
-            .map(|e| e.ts)
-            .max()
-            .expect("a run has events");
-        (millis(end.duration_since(start)), millis(queued))
+            .filter(|e| {
+                matches!(
+                    e.kind,
+                    EventKind::SlotAcquired | EventKind::MachineLock | EventKind::LoadOk
+                )
+            })
+            .filter_map(|e| Some(before(e.ts, e.fields["waited_ms"].as_u64()?)))
+            .collect();
+        waits.extend(&device_waits);
+        let first = self.started();
+        let start = waits
+            .iter()
+            .map(|w| w.0)
+            .min()
+            .map_or(first, |w| w.min(first));
+        let end = steps.iter().map(|e| e.ts).max().expect("a run has events");
+        Times {
+            wall_ms: millis(end.duration_since(start)),
+            queued_ms: covered_ms(waits),
+            device_wait_ms: covered_ms(device_waits),
+        }
     }
+}
+
+struct Times {
+    wall_ms: u64,
+    queued_ms: u64,
+    device_wait_ms: u64,
+}
+
+/// How much time `spans` cover together.
+fn covered_ms(mut spans: Vec<(Timestamp, Timestamp)>) -> u64 {
+    spans.sort();
+    let mut covered = SignedDuration::ZERO;
+    let mut until: Option<Timestamp> = None;
+    for (from, to) in spans {
+        let from = until.map_or(from, |u| from.max(u));
+        if to > from {
+            covered += to.duration_since(from);
+            until = Some(to);
+        }
+    }
+    millis(covered)
 }
 
 /// How long a `sim_leased` waited for a device; `None` from an older kr.
@@ -814,7 +827,11 @@ fn device_waits(runs: &[RunEvents]) -> DeviceWaits {
 
 fn summary(r: &RunEvents) -> Run {
     let command = r.command();
-    let (wall_ms, queued_ms) = r.times();
+    let Times {
+        wall_ms,
+        queued_ms,
+        device_wait_ms,
+    } = r.times();
     let requester = r.requester();
     let text = |key: &str| requester.and_then(|q| q[key].as_str()).map(str::to_owned);
     Run {
@@ -824,7 +841,7 @@ fn summary(r: &RunEvents) -> Run {
         started: r.started(),
         wall_ms,
         queued_ms,
-        device_wait_ms: r.of(EventKind::SimLeased).filter_map(device_wait_ms).sum(),
+        device_wait_ms,
         items: r.of(EventKind::ItemEnd).count(),
         result: r.result(command),
         worktree: text("worktree"),
