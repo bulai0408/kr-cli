@@ -480,6 +480,20 @@ fn a_nested_lock_that_cannot_read_who_holds_its_slot_fails_and_does_not_queue() 
 }
 
 #[test]
+fn a_damaged_record_that_nobody_holds_does_not_stop_the_next_command() {
+    let m = Machine::new();
+    let build = m.dir.path().join("state/resources/build");
+    std::fs::create_dir_all(&build).unwrap();
+    std::fs::write(build.join("slot-1.lock"), "").unwrap();
+    std::fs::write(build.join("slot-1.json"), "").unwrap();
+    let queue = m.queue_json();
+    assert_eq!(queue["resources"][0]["holders"], serde_json::json!([]));
+    let next = m.lock("build", 1, "echo next >> \"$LOG\"");
+    assert_eq!(finish(next, Duration::from_secs(20)), 0);
+    assert_eq!(m.lines(), ["next"]);
+}
+
+#[test]
 fn a_held_variable_from_a_non_ancestor_is_not_trusted() {
     let m = Machine::new();
     let holder = m.lock("build", 1, &step("holder", "1"));

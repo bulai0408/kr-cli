@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use jiff::Timestamp;
-use kr_resource::hold::{Progress, Sample};
+use kr_resource::hold::{Progress, Sample, SystemProbe};
 use kr_resource::{Holder, Pool, RESERVATION, Resource, Turn, Wants, estimate_waits};
 
 fn holder(task: &str) -> Holder {
@@ -83,24 +83,55 @@ fn a_record_that_cannot_be_read_is_an_error_and_not_a_free_slot() {
     std::fs::create_dir_all(dir.path().join("build")).unwrap();
     std::fs::write(dir.path().join("build/slot-1.lock"), "").unwrap();
     let record = dir.path().join("build/slot-1.json");
-    let fails = |why: &str| {
-        let errors = [
-            pool.holder(Resource::Build, 1).err(),
-            pool.is_held(Resource::Build, 1).err(),
-            pool.status(Resource::Build, 1).err(),
-            pool.try_acquire(Resource::Build, 1, &holder("next")).err(),
-        ];
-        for e in errors {
-            let e = format!("{:#}", e.expect(why));
-            assert!(e.contains("build/slot-1.json") && e.contains(why), "{e}");
-        }
-    };
     // Reading a directory fails, for root too.
     std::fs::create_dir(&record).unwrap();
-    fails("failed to read");
-    std::fs::remove_dir(&record).unwrap();
-    std::fs::write(&record, "{").unwrap();
-    fails("is damaged; delete it");
+    let errors = [
+        pool.holder(Resource::Build, 1).err(),
+        pool.is_held(Resource::Build, 1).err(),
+        pool.status(Resource::Build, 1).err(),
+        pool.try_acquire(Resource::Build, 1, &holder("next")).err(),
+        pool.reclaim_orphans(Resource::Build, &SystemProbe, Duration::ZERO)
+            .err(),
+    ];
+    for e in errors {
+        let e = format!("{:#}", e.unwrap());
+        assert!(e.contains("failed to read") && e.contains("build/slot-1.json"));
+    }
+}
+
+#[test]
+fn a_damaged_record_is_no_holder_unless_somebody_has_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::new(dir.path());
+    std::fs::create_dir_all(dir.path().join("build")).unwrap();
+    std::fs::write(dir.path().join("build/slot-1.lock"), "").unwrap();
+    let record = dir.path().join("build/slot-1.json");
+    // What a power failure can leave: nothing, zeros, or the beginning.
+    for damaged in ["", "\0\0\0\0", "{\"project\":null,\"ta"] {
+        std::fs::write(&record, damaged).unwrap();
+        assert!(!pool.is_held(Resource::Build, 1).unwrap());
+        assert!(pool.status(Resource::Build, 1).unwrap().holders.is_empty());
+        let slot = pool.try_acquire(Resource::Build, 1, &holder("next"));
+        let slot = slot.unwrap().unwrap();
+        let now = pool.holder(Resource::Build, 1).unwrap().unwrap();
+        assert_eq!(now.task, "next");
+
+        std::fs::write(&record, damaged).unwrap();
+        assert!(pool.is_held(Resource::Build, 1).unwrap());
+        for e in [
+            pool.holder(Resource::Build, 1).err(),
+            pool.status(Resource::Build, 1).err(),
+        ] {
+            let e = format!("{:#}", e.unwrap());
+            assert!(e.contains("slot-1.json is damaged; delete it"), "{e}");
+        }
+        drop(slot);
+
+        std::fs::write(&record, damaged).unwrap();
+        let reclaimed = pool.reclaim_orphans(Resource::Build, &SystemProbe, Duration::ZERO);
+        assert!(reclaimed.unwrap().is_empty());
+        assert!(!record.exists(), "cleared");
+    }
 }
 
 #[test]

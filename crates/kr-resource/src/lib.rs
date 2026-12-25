@@ -18,7 +18,8 @@
 //! writes the record before it starts anything, and removes it when it is done. (After a
 //! killed kr, the old record is there for that moment instead.) Only whoever has the lock
 //! writes or removes the record. A record or ticket that is there but cannot be read is an
-//! error, never "none".
+//! error, never "none". Damaged content is one too while somebody has the lock; otherwise it
+//! is what a power failure left, and counts as none ([`read_left`]).
 //!
 //! So a ticket's path can get another file while somebody has the old one open. Whoever
 //! judges, replaces or removes the ticket of another waiter goes through [`find_ticket`],
@@ -400,7 +401,9 @@ impl Pool {
             if file.try_lock().is_err() {
                 continue;
             }
-            let Some(mut holder) = read_holder(&record)? else {
+            let Some(mut holder) = read_left(&record)? else {
+                // Damaged. Cleared, or whoever sees the lock taken for a look stumbles on it.
+                let _ = std::fs::remove_file(&record);
                 continue;
             };
             let pgid = match recorded_command(&holder) {
@@ -633,12 +636,7 @@ fn reservation(path: &Path) -> Result<Option<Holder>> {
     if gone_for.unwrap_or_default() >= RESERVATION {
         return Ok(None);
     }
-    match read_holder(path) {
-        Ok(holder) => Ok(holder.filter(|h| h.worktree.is_some())),
-        // Garbage that nobody waits with, e.g. after a power failure.
-        Err(e) if e.is::<serde_json::Error>() => Ok(None),
-        Err(e) => Err(e),
-    }
+    Ok(read_left(path)?.filter(|h| h.worktree.is_some()))
 }
 
 /// Replaces the holder record at `path`. Only for whoever has the lock of its slot.
@@ -691,9 +689,21 @@ fn read_holder(path: &Path) -> Result<Option<Holder>> {
     Ok(Some(holder))
 }
 
-/// True if the slot record names a command group that still has live processes.
+/// [`read_holder`] for a slot or ticket that nobody else has the lock of: the caller has it.
+/// A damaged one counts as none. kr replaces it as a whole, so only a power failure leaves
+/// one, when the rename reached the disk and the content did not; and no command that kr
+/// started has outlived that.
+fn read_left(path: &Path) -> Result<Option<Holder>> {
+    match read_holder(path) {
+        Err(e) if e.is::<serde_json::Error>() => Ok(None),
+        read => read,
+    }
+}
+
+/// True if the record of a slot that nobody else has the lock of names a command group that
+/// still has live processes.
 fn orphan_alive(path: &Path) -> Result<bool> {
-    Ok(read_holder(path)?.is_some_and(|h| {
+    Ok(read_left(path)?.is_some_and(|h| {
         matches!(
             recorded_command(&h),
             Recorded::Same(_) | Recorded::Unproven(_)
