@@ -679,6 +679,11 @@ fn named_tests_run_on_the_device_class_by_class() {
             *a = a.replace("results/launch/", "results/KrSampleUITests.LaunchUITests/");
         }
         let bundle = r.args.iter().any(|a| a == "-resultBundlePath");
+        // kr lists the whole target and picks the class.
+        if r.args.iter().any(|a| a == "-enumerate-tests") {
+            let last = r.args.last_mut().unwrap();
+            *last = "-only-testing:KrSampleUITests".to_owned();
+        }
         if let Some(at) = r.args.iter().position(|a| a.starts_with("-only-testing:"))
             && bundle
         {

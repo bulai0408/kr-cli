@@ -1038,6 +1038,11 @@ fn check_filters(
             .join(target.bundle.file_stem().unwrap_or_default());
         let cmd = with_xcode(TestSymbols::command(&binary), developer_dir).current_dir(&products);
         let out = runner.run(&cmd)?;
+        // Without symbols the device still finds out which named tests there are.
+        let named = |f: &Filter| f.path.is_empty();
+        if !out.success() && job.filters.iter().all(named) {
+            continue;
+        }
         if !out.success() {
             problems.push(format!(
                 "cannot read the symbols of {}: {}",
@@ -1063,6 +1068,13 @@ fn check_filters(
                 job.scheme,
                 known.join(", ")
             ));
+        } else if f.path.is_empty() {
+            // A device decides what a name on the command line selects; stop only one that
+            // certainly selects nothing (ADR 0035).
+            if !symbols.may_match(&as_module) {
+                let known = "no class, suite or function of that name is in the test bundle";
+                problems.push(format!("`{}` matches no test: {known}{where_}", f.test));
+            }
         } else if !symbols.matches(&as_module) {
             problems.push(format!("`{}` matches no test{where_}", f.test));
         }

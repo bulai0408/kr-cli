@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use kr_xcode::{Enumeration, TestOutcome, only_testing_id, parse_test_results};
+use kr_xcode::{Enumeration, TestOutcome, only_testing_id, parse_test_results, selects};
 
 fn fixture(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -145,18 +145,103 @@ fn without_a_url_rerun_filters_fall_back_to_the_method_name() {
     );
 }
 
+/// Each test of a recorded result bundle that did not simply pass, with why.
+fn not_passed(name: &str) -> Vec<String> {
+    let results = parse_test_results(&read(&format!("xcresult/named-{name}-tests.json"))).unwrap();
+    results
+        .iter()
+        .flat_map(|t| {
+            let test = t.id.rsplit('/').next().unwrap().to_owned();
+            t.not_passed.iter().map(move |run| format!("{test} {run}"))
+        })
+        .collect()
+}
+
 #[test]
-fn a_skipped_test_says_why() {
-    // The nodes of a real skip (Xcode 27.3), with the sample's names.
-    let json = r#"{"testNodes":[{"name":"KrSampleUITests","nodeType":"UI test bundle","children":[
-        {"name":"testOnlyOnIPad()","nodeType":"Test Case","result":"Skipped","durationInSeconds":0.16,
-         "nodeIdentifier":"LaunchUITests/testOnlyOnIPad()",
-         "children":[{"name":"Test skipped - only on an iPad","nodeType":"Skip Message"}]}]}]}"#;
-    let results = parse_test_results(json).unwrap();
-    assert_eq!(results[0].outcome, TestOutcome::Skipped);
+fn a_result_below_the_test_that_is_no_pass_shows() {
+    // Real bundles of the sample project (Xcode 27.3). xcresulttool calls testSkipsInFrench
+    // and testFailsTheFirstTime "Passed".
     assert_eq!(
-        results[0].skipped.as_deref(),
-        Some("Test skipped - only on an iPad")
+        not_passed("languages"),
+        [
+            "testFailsInFrench() failed in French: failed - mauvais",
+            "testSkipsInFrench() skipped in French: Test skipped - not translated yet",
+        ]
     );
-    assert_eq!(results[0].failure, None);
+    assert_eq!(
+        not_passed("retry"),
+        ["testFailsTheFirstTime() failed in First Run: failed - first run"]
+    );
+    assert_eq!(
+        not_passed("odd"),
+        [
+            "fails(n:) failed in 2: Expectation failed: n != 2 || !failAlways",
+            "hasAKnownIssue() failed as expected, which is no pass: a known bug",
+            "testFailsWhenAsked() failed: failed - asked to fail",
+            "testFailsAsExpected() failed as expected, which is no pass: a known bug",
+        ]
+    );
+}
+
+#[test]
+fn only_passed_is_a_pass_whatever_else_a_result_may_say() {
+    let of = |test: &str| {
+        let json = format!(
+            r#"{{"testNodes":[{{"name":"T","nodeType":"UI test bundle","children":[{test}]}}]}}"#
+        );
+        let results = parse_test_results(&json).unwrap();
+        let all: Vec<String> = results[0]
+            .not_passed
+            .iter()
+            .map(|n| n.to_string())
+            .collect();
+        all
+    };
+    let case = |result: &str, children: &str| {
+        of(&format!(
+            r#"{{"name":"a()","nodeType":"Test Case"{result},"children":[{children}]}}"#
+        ))
+    };
+    let passed = r#","result":"Passed""#;
+    assert!(case(passed, "").is_empty());
+    assert_eq!(case(r#","result":"unknown""#, ""), ["ended as `unknown`"]);
+    assert_eq!(case(r#","result":"Dazed""#, ""), ["ended as `Dazed`"]);
+    assert_eq!(case("", ""), ["has no result"]);
+    // A run without a result, and a node kr does not know with one.
+    let run = r#"{"name":"French","nodeType":"Test Plan Configuration"}"#;
+    assert_eq!(case(passed, run), ["has no result in French"]);
+    let new = r#"{"name":"Moon","nodeType":"Gravity","result":"Skipped"}"#;
+    assert_eq!(case(passed, new), ["skipped in Moon"]);
+    // Two levels, and an attachment, which has no result to have.
+    let deep = r#"{"name":"French","nodeType":"Test Plan Configuration","result":"Passed","children":[
+        {"name":"First Run","nodeType":"Repetition","result":"Failed"},
+        {"name":"Retry 1","nodeType":"Repetition","result":"Passed"}]},
+        {"name":"shot.png","nodeType":"Attachment"}"#;
+    assert_eq!(case(passed, deep), ["failed in French, First Run"]);
+}
+
+#[test]
+fn a_name_selects_a_test_with_or_without_its_parentheses() {
+    for (filter, id) in [
+        ("T", "T/A/test()"),
+        ("T/A", "T/A/test()"),
+        ("T/A/test", "T/A/test()"),
+        ("T/A/test()", "T/A/test()"),
+        ("T/Outer", "T/Outer/Inner/works()"),
+        ("T/Outer/Inner/works", "T/Outer/Inner/works()"),
+        ("T/P/fails", "T/P/fails(n:)"),
+        ("T/P/fails(n:)", "T/P/fails(n:)"),
+        ("T/free", "T/free()"),
+    ] {
+        assert!(selects(filter, id), "{filter} {id}");
+    }
+    for (filter, id) in [
+        ("T/A", "T/AB/test()"),
+        ("T/A/tes", "T/A/test()"),
+        ("T/P/fails()", "T/P/fails(n:)"),
+        ("T/P/fails(m:)", "T/P/fails(n:)"),
+        ("Inner", "T/Outer/Inner/works()"),
+    ] {
+        assert!(!selects(filter, id), "{filter} {id}");
+    }
 }

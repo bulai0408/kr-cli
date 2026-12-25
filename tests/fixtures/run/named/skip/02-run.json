@@ -18,6 +18,6 @@
     "build/kr/results/KrSampleUITests.SkippedUITests/run.xcresult"
   ],
   "status": 0,
-  "stdout": "Writing result bundle at path:\n\t/private/tmp/krs/repo/build/kr/results/KrSampleUITests.SkippedUITests/run.xcresult\n\n2026-12-25 16:17:11.964 xcodebuild[28880:19330104] [MT] IDETestOperationsObserverDebug: 7.424 elapsed -- Testing started completed.\n2026-12-25 16:17:11.964 xcodebuild[28880:19330104] [MT] IDETestOperationsObserverDebug: 0.000 sec, +0.000 sec -- start\n2026-12-25 16:17:11.964 xcodebuild[28880:19330104] [MT] IDETestOperationsObserverDebug: 7.424 sec, +7.424 sec -- end\nTesting started\n",
+  "stdout": "Writing result bundle at path:\n\t/private/tmp/krs/repo/build/kr/results/KrSampleUITests.SkippedUITests/run.xcresult\n\n2026-12-25 17:08:37.699 xcodebuild[43411:20676211] [MT] IDETestOperationsObserverDebug: 1.283 elapsed -- Testing started completed.\n2026-12-25 17:08:37.699 xcodebuild[43411:20676211] [MT] IDETestOperationsObserverDebug: 0.000 sec, +0.000 sec -- start\n2026-12-25 17:08:37.699 xcodebuild[43411:20676211] [MT] IDETestOperationsObserverDebug: 1.283 sec, +1.283 sec -- end\nTesting started\n",
   "stderr": ""
 }

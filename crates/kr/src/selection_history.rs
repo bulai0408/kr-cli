@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 
 use anyhow::Result;
 use jiff::{SignedDuration, Timestamp};
-use kr_events::EventKind;
 use serde_json::{Value, json};
 
 use crate::Loaded;
@@ -15,8 +14,7 @@ pub fn read(loaded: &Loaded) -> Result<Value> {
     let mut runs = BTreeMap::<_, BTreeMap<String, Value>>::new();
     for e in events
         .iter()
-        .filter(|e| e.kind == EventKind::ItemEnd && e.project.as_deref() == loaded.project())
-        .filter(|e| !e.kr_failed())
+        .filter(|e| e.is_item_sample() && e.project.as_deref() == loaded.project())
     {
         let Some(item) = e.fields["item"].as_str() else {
             continue;

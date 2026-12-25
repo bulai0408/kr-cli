@@ -1,6 +1,7 @@
 import XCTest
 
-/// Tests that do not simply pass or fail, for `kr run --only`.
+// Tests that do not simply pass or fail, for `kr run --only`.
+
 final class SkippedUITests: XCTestCase {
     func testOnlyOnIPad() throws {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "only on an iPad")
@@ -19,3 +20,45 @@ final class CrashUITests: XCTestCase {
 
     func testBAfterIt() {}
 }
+
+final class ExpectedUITests: XCTestCase {
+    func testFailsAsExpected() {
+        XCTExpectFailure("a known bug")
+        XCTFail("the bug")
+    }
+}
+
+/// Under the test plans: `Languages` runs every test in two configurations, `Retry` runs a
+/// failed one again.
+final class PlanUITests: XCTestCase {
+    private nonisolated(unsafe) static var runs = 0
+
+    func testSkipsInFrench() throws {
+        let language = ProcessInfo.processInfo.environment["KR_LANGUAGE"]
+        try XCTSkipIf(language == "French", "not translated yet")
+    }
+
+    func testFailsInFrench() {
+        if ProcessInfo.processInfo.environment["KR_LANGUAGE"] == "French" {
+            XCTFail("mauvais")
+        }
+    }
+
+    func testFailsTheFirstTime() {
+        Self.runs += 1
+        if ProcessInfo.processInfo.environment["KR_RETRY"] != nil, Self.runs == 1 {
+            XCTFail("first run")
+        }
+    }
+}
+
+class ParentUITests: XCTestCase {
+    func testFailsWhenAsked() {
+        if ProcessInfo.processInfo.environment["KR_FAIL_ALWAYS"] != nil {
+            XCTFail("asked to fail")
+        }
+    }
+}
+
+/// Has no method of its own.
+final class ChildUITests: ParentUITests {}

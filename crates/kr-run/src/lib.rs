@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Result;
-use kr_xcode::{Enumeration, TestCase, TestOutcome};
+use kr_xcode::{Enumeration, NotPassed, TestCase, TestOutcome};
 use serde::{Deserialize, Serialize};
 
 /// One `test-without-building` run and what it left behind.
@@ -80,20 +80,33 @@ impl Verdict {
             .collect()
     }
 
-    /// The rule for tests named one by one (ADR 0035): each must run and pass, so a skipped
-    /// one fails them. In a registered scenario a skip was known when it was written down.
+    /// The rule for tests named one by one (ADR 0035 §5): a test passes only if its result
+    /// is "Passed" and so is that of every configuration, repetition and argument under it.
+    /// In a registered scenario a skip or a known issue was there when it was written down.
     /// `first` is what this verdict judged.
     #[must_use]
     pub fn with_every_test_required(mut self, first: &Attempt) -> Self {
-        let skipped = first
-            .results
-            .iter()
-            .flatten()
-            .filter(|t| t.outcome == TestOutcome::Skipped);
-        self.reasons.extend(skipped.map(|t| match &t.skipped {
-            Some(why) => format!("{} was skipped: {why}", t.id),
-            None => format!("{} was skipped", t.id),
-        }));
+        for result in first.results.iter().flatten() {
+            if result.not_passed.is_empty() {
+                continue;
+            }
+            let Some(test) = self.tests.iter_mut().find(|t| t.id == result.id) else {
+                continue;
+            };
+            let why: Vec<String> = result.not_passed.iter().map(ToString::to_string).collect();
+            let why = why.join("; ");
+            let skipped = |run: &NotPassed| run.result.as_deref() == Some("Skipped");
+            if result.not_passed.iter().all(skipped) {
+                test.outcome = Final::Skipped;
+                self.reasons.push(format!("{} was {why}", test.id));
+            } else {
+                test.outcome = Final::Failed;
+                // One plain failure keeps its message as it is.
+                if test.failure.is_none() {
+                    test.failure = Some(why);
+                }
+            }
+        }
         self
     }
 

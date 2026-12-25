@@ -2,7 +2,7 @@
 //! (pitfalls T5, R2): zero tests, a swallowed exit code, half a run, an ignored filter.
 
 use kr_run::{Attempt, Final, judge};
-use kr_xcode::{Enumeration, TestCase, TestOutcome};
+use kr_xcode::{Enumeration, NotPassed, TestCase, TestOutcome};
 
 fn enumeration(ids: &[&str]) -> Enumeration {
     Enumeration {
@@ -17,7 +17,7 @@ fn case(id: &str, outcome: TestOutcome) -> TestCase {
         outcome,
         duration_s: 1.0,
         failure: (outcome == TestOutcome::Failed).then(|| format!("{id} broke")),
-        skipped: None,
+        not_passed: Vec::new(),
         filter: id.trim_end_matches("()").into(),
     }
 }
@@ -216,21 +216,78 @@ fn a_missing_result_bundle_is_named_when_known() {
     );
 }
 
-#[test]
-fn a_skipped_test_fails_only_tests_named_one_by_one() {
-    let mut skipped = case(B, TestOutcome::Skipped);
-    skipped.skipped = Some("Test skipped - only on an iPad".into());
-    let first = attempt(0, vec![case(A, TestOutcome::Passed), skipped]);
-    let v = judge(&enumeration(&[A, B]), &first, &[]);
-    assert!(v.passed(), "as in a scenario");
-    let v = v.with_every_test_required(&first);
-    assert!(!v.passed());
-    assert_eq!(
-        v.reasons,
-        [format!("{B} was skipped: Test skipped - only on an iPad")]
-    );
+fn not_passed(run: &[&str], result: &str, why: &str) -> NotPassed {
+    NotPassed {
+        run: run.iter().map(|r| (*r).to_owned()).collect(),
+        result: Some(result.to_owned()),
+        why: Some(why.to_owned()),
+    }
+}
 
-    let all_ran = attempt(0, vec![case(A, TestOutcome::Passed)]);
-    let v = judge(&enumeration(&[A]), &all_ran, &[]).with_every_test_required(&all_ran);
-    assert!(v.passed());
+#[test]
+fn a_named_test_passes_only_if_every_run_of_it_did() {
+    let french = &["French"][..];
+    for (outcome, runs, is, says) in [
+        (
+            TestOutcome::Skipped,
+            vec![not_passed(&[], "Skipped", "no iPad")],
+            Final::Skipped,
+            "was skipped: no iPad",
+        ),
+        (
+            TestOutcome::Passed,
+            vec![not_passed(french, "Skipped", "later")],
+            Final::Skipped,
+            "was skipped in French: later",
+        ),
+        (
+            TestOutcome::Passed,
+            vec![not_passed(&["First Run"], "Failed", "once")],
+            Final::Failed,
+            ": failed in First Run: once",
+        ),
+        (
+            TestOutcome::Other,
+            vec![not_passed(&[], "Expected Failure", "a bug")],
+            Final::Failed,
+            ": failed as expected, which is no pass: a bug",
+        ),
+        (
+            TestOutcome::Passed,
+            vec![
+                not_passed(&["English"], "Skipped", "x"),
+                not_passed(french, "unknown", "y"),
+            ],
+            Final::Failed,
+            ": skipped in English: x; ended as `unknown` in French: y",
+        ),
+    ] {
+        let mut odd = case(B, outcome);
+        odd.not_passed = runs;
+        let first = attempt(0, vec![case(A, TestOutcome::Passed), odd]);
+        let scenario = judge(&enumeration(&[A, B]), &first, &[]);
+        assert!(
+            scenario.passed(),
+            "a scenario goes by the test's own result"
+        );
+        let named = scenario.with_every_test_required(&first);
+        assert!(!named.passed(), "{says}");
+        assert_eq!(named.tests[1].outcome, is, "{says}");
+        assert_eq!(named.tests[0].outcome, Final::Passed);
+        let summary = named.summary();
+        assert_eq!(summary.len(), 1, "{summary:?}");
+        assert!(
+            summary[0].starts_with(B) && summary[0].ends_with(says),
+            "{summary:?}"
+        );
+    }
+}
+
+#[test]
+fn a_named_test_that_simply_failed_keeps_its_message() {
+    let mut failed = case(A, TestOutcome::Failed);
+    failed.not_passed = vec![not_passed(&[], "Failed", &format!("{A} broke"))];
+    let first = attempt(65, vec![failed]);
+    let v = judge(&enumeration(&[A]), &first, &[]).with_every_test_required(&first);
+    assert_eq!(v.summary(), [format!("{A}: {A} broke")]);
 }

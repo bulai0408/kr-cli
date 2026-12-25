@@ -18,7 +18,7 @@ use kr_config::{
     DEFAULT_DEVICE, DEFAULT_TIMEOUT, Destination, ProjectConfig, Suite, parse_timeout,
 };
 use kr_events::{Event, EventKind, RunId};
-use kr_exec::{Command, Runner};
+use kr_exec::{Command, Output, Runner};
 use kr_resource::Resource;
 use kr_run::decision::{Affects, Decision};
 use kr_run::parts::{ItemEnd, OpenItems, PartEnd, PartOf, unaccounted};
@@ -134,6 +134,9 @@ pub fn run(ctx: &Ctx, args: RunArgs) -> Result<ExitCode> {
         return remote::execute(ctx, &loaded, project, &root, &sel, host, kr_args);
     }
     remote::check_signing_in_ssh_session(ctx, project, &sel)?;
+    if let Some(named) = &sel.named {
+        named.check_device(ctx, &loaded, project)?;
+    }
     let label = match &args.device {
         Some(name) => format!("run on {name}"),
         None => "run".to_owned(),
@@ -1744,8 +1747,7 @@ pub(crate) fn durations(loaded: &Loaded) -> BTreeMap<String, Duration> {
     let since = Timestamp::now() - jiff::SignedDuration::from_hours(24 * 14);
     let mut all: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     for e in loaded.events().read_since(since).unwrap_or_default() {
-        if e.kind == EventKind::ItemEnd
-            && !e.kr_failed()
+        if e.is_item_sample()
             && let (Some(name), Some(ms)) =
                 (e.fields["item"].as_str(), e.fields["duration_ms"].as_u64())
         {
@@ -2344,8 +2346,8 @@ impl<'s, 'data> XctestRun<'s, 'data> {
             .destination(&self.destination)
     }
 
-    /// The tests `filters` select there, and whether listing them timed out.
-    fn enumerate(&self, filters: &[String], log: &Path) -> Result<(Enumeration, bool)> {
+    /// The tests `filters` select there, and how xcodebuild ended.
+    fn enumerate(&self, filters: &[String], log: &Path) -> Result<(Enumeration, Output)> {
         let cmd = self
             .xcodebuild()
             .args([
@@ -2368,7 +2370,7 @@ impl<'s, 'data> XctestRun<'s, 'data> {
         let enumeration = json_tail(&text)
             .and_then(|j| Enumeration::parse(j).ok())
             .unwrap_or_default();
-        Ok((enumeration, out.timed_out))
+        Ok((enumeration, out))
     }
 }
 
@@ -2413,7 +2415,10 @@ fn run_part_once(
             };
             (known, false)
         }
-        None => run.enumerate(&filters, &logs.join("enumerate.log"))?,
+        None => {
+            let (listed, out) = run.enumerate(&filters, &logs.join("enumerate.log"))?;
+            (listed, out.timed_out)
+        }
     };
     // An enumeration that failed (e.g. the runner was not installed) says nothing about filters.
     for f in part.only.iter().filter(|_| enumeration.errors.is_empty()) {

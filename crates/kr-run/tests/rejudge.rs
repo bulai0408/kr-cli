@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use kr_run::rejudge::{Evidence, SCHEMA_VERSION, Saved, TestChange, parse_enabled_tests};
 use kr_run::{Attempt, Final, judge};
-use kr_xcode::{Enumeration, TestCase, TestOutcome};
+use kr_xcode::{Enumeration, NotPassed, TestCase, TestOutcome};
 
 const FLAKY: &str = "AppUITests/LoginUITests/testFlaky()";
 const STEADY: &str = "AppUITests/LoginUITests/testSteady()";
@@ -16,7 +16,7 @@ fn case(id: &str, outcome: TestOutcome) -> TestCase {
         outcome,
         duration_s: 1.0,
         failure: (outcome == TestOutcome::Failed).then(|| "XCTAssertTrue failed".to_owned()),
-        skipped: None,
+        not_passed: Vec::new(),
         filter: id.trim_end_matches("()").into(),
     }
 }
@@ -144,7 +144,11 @@ fn evidence_with_an_enumeration_shows_selected_tests_that_did_not_run() {
 fn tests_named_one_by_one_are_judged_again_by_their_own_rule() {
     let mut saved = saved_with_a_flaky_test();
     let mut skipped = case("AppUITests/A/testS()", TestOutcome::Skipped);
-    skipped.skipped = Some("not here".to_owned());
+    skipped.not_passed = vec![NotPassed {
+        run: Vec::new(),
+        result: Some("Skipped".to_owned()),
+        why: Some("not here".to_owned()),
+    }];
     saved.enumeration.enabled.push(skipped.id.clone());
     saved.first.results.as_mut().unwrap().push(skipped);
     saved.verdict = saved.judge(&judge);

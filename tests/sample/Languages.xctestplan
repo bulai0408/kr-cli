@@ -1,0 +1,48 @@
+{
+  "configurations": [
+    {
+      "id": "6A1D6C52-0000-4000-8000-000000000001",
+      "name": "English",
+      "options": {
+        "environmentVariableEntries": [
+          {
+            "key": "KR_LANGUAGE",
+            "value": "English"
+          }
+        ],
+        "language": "en"
+      }
+    },
+    {
+      "id": "6A1D6C52-0000-4000-8000-000000000002",
+      "name": "French",
+      "options": {
+        "environmentVariableEntries": [
+          {
+            "key": "KR_LANGUAGE",
+            "value": "French"
+          }
+        ],
+        "language": "fr"
+      }
+    }
+  ],
+  "defaultOptions": {},
+  "testTargets": [
+    {
+      "target": {
+        "containerPath": "container:KrSample.xcodeproj",
+        "identifier": "43AACF0B5A3A2C0EB2DDD0E5",
+        "name": "KrSampleTests"
+      }
+    },
+    {
+      "target": {
+        "containerPath": "container:KrSample.xcodeproj",
+        "identifier": "F5BD552EBB8939392701F791",
+        "name": "KrSampleUITests"
+      }
+    }
+  ],
+  "version": 1
+}

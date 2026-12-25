@@ -18,6 +18,6 @@
     "build/kr/results/KrSampleUITests.CrashUITests/run.xcresult"
   ],
   "status": 65,
-  "stdout": "Writing result bundle at path:\n\t/private/tmp/krs/repo/build/kr/results/KrSampleUITests.CrashUITests/run.xcresult\n\n2026-12-25 16:17:51.139 xcodebuild[34716:19356332] [MT] IDETestOperationsObserverDebug: 9.629 elapsed -- Testing started completed.\n2026-12-25 16:17:51.139 xcodebuild[34716:19356332] [MT] IDETestOperationsObserverDebug: 0.000 sec, +0.000 sec -- start\n2026-12-25 16:17:51.139 xcodebuild[34716:19356332] [MT] IDETestOperationsObserverDebug: 9.629 sec, +9.629 sec -- end\nFailing tests:\n\tCrashUITests.testACrash()\n\n** TEST EXECUTE FAILED **\n\nTesting started\n",
+  "stdout": "Writing result bundle at path:\n\t/private/tmp/krs/repo/build/kr/results/KrSampleUITests.CrashUITests/run.xcresult\n\n2026-12-25 17:09:24.678 xcodebuild[46182:20693055] [MT] IDETestOperationsObserverDebug: 4.651 elapsed -- Testing started completed.\n2026-12-25 17:09:24.678 xcodebuild[46182:20693055] [MT] IDETestOperationsObserverDebug: 0.000 sec, +0.000 sec -- start\n2026-12-25 17:09:24.678 xcodebuild[46182:20693055] [MT] IDETestOperationsObserverDebug: 4.651 sec, +4.651 sec -- end\nFailing tests:\n\tCrashUITests.testACrash()\n\n** TEST EXECUTE FAILED **\n\nTesting started\n",
   "stderr": ""
 }

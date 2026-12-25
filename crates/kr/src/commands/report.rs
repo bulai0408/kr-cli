@@ -1088,7 +1088,10 @@ fn rework(runs: &[RunEvents]) -> Rework {
 fn flaky(runs: &[RunEvents]) -> Vec<Flaky> {
     let mut item_runs: BTreeMap<&str, usize> = BTreeMap::new();
     let mut counts: BTreeMap<(String, &str), usize> = BTreeMap::new();
-    for (_, e) in item_ends(runs).into_iter().filter(|(_, e)| !e.kr_failed()) {
+    for (_, e) in item_ends(runs)
+        .into_iter()
+        .filter(|(_, e)| e.is_item_sample())
+    {
         let item = e.fields["item"].as_str().unwrap_or_default();
         *item_runs.entry(item).or_default() += 1;
         for test in e.fields["flaky"].as_array().into_iter().flatten() {
@@ -1153,7 +1156,7 @@ pub(crate) fn test_health(
     let (mut complete, mut bad) = (0, 0);
     for (_, e) in item_ends(&runs)
         .into_iter()
-        .filter(|(_, e)| e.fields["item"] == item)
+        .filter(|(_, e)| e.is_item_sample() && e.fields["item"] == item)
     {
         let case = e.fields["cases"]
             .as_array()

@@ -101,8 +101,8 @@ pub enum EventKind {
     ///
     /// An item of `kr run --only` (kind "tests") is a test class. It has `parts`: each part's
     /// number, device, started, ended, passed, tests (how many), xcresult and log. What it
-    /// ran was picked by hand, often while being written: it counts in no statistics of
-    /// failures ([`Event::of_named_tests`]).
+    /// ran was picked by hand, often while being written: it counts in no statistics by item
+    /// ([`Event::is_item_sample`]).
     ///
     /// Since #29 also (ADR 0010): xcresult (the bundle the verdict came from); cases
     /// (each test: id, outcome, `duration_s`, and for failed or flaky tests signature and
@@ -155,8 +155,8 @@ pub enum EventKind {
     /// The machine load during a run, every 15 s from its start. Fields: load {one, five,
     /// fifteen}, pressure.
     LoadSample,
-    /// The device listed the tests of `kr run --only` and kr split them (ADR 0035). Fields:
-    /// listed (how many tests), lanes (how many devices they were split for), parts (each:
+    /// The device listed the tests and kr picked those of `kr run --only` and split them
+    /// (ADR 0035). Fields: tests (how many were picked), lanes (how many devices they were split for), parts (each:
     /// item, part of parts, tests, `estimate_ms`), missing (filters that selected none).
     PartsPlanned,
     /// The scheduler gave a simulator lane its next item. Fields: lane, kind (device
@@ -241,16 +241,16 @@ impl Event {
         }
     }
 
-    /// Whether kr itself failed on the item of this [`EventKind::ItemEnd`]: then the item
-    /// failed, but that is no sample of how it or its tests do.
-    pub fn kr_failed(&self) -> bool {
-        self.fields["kr_error"].is_string()
-    }
-
-    /// Whether this [`EventKind::ItemEnd`] is of `kr run --only`. Its failures are often of
-    /// tests still being written, so they are no failures kr "has seen" (ADR 0035 §5).
-    pub fn of_named_tests(&self) -> bool {
-        self.fields["kind"] == "tests"
+    /// Whether this is the end of an item that says how a registered scenario or suite does.
+    /// Everything that counts by item goes through here. It leaves out:
+    /// - an item kr itself failed on (`kr_error`, #125): that says nothing about its tests;
+    /// - tests of `kr run --only` (kind "tests"): often still being written, so their
+    ///   failures are none kr "has seen" (ADR 0035 §5), and a class can have the name of a
+    ///   scenario.
+    pub fn is_item_sample(&self) -> bool {
+        self.kind == EventKind::ItemEnd
+            && !self.fields["kr_error"].is_string()
+            && self.fields["kind"] != "tests"
     }
 
     /// The boot time of a [`EventKind::SimLeased`], or `None` when an older kr mixed the

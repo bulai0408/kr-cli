@@ -1,0 +1,75 @@
+{
+ "testNodes": [
+  {
+   "name": "Retry",
+   "nodeType": "Test Plan",
+   "result": "Passed",
+   "children": [
+    {
+     "name": "KrSampleUITests",
+     "nodeType": "UI test bundle",
+     "nodeIdentifierURL": "test://com.apple.xcode/KrSample/KrSampleUITests",
+     "result": "Passed",
+     "children": [
+      {
+       "name": "PlanUITests",
+       "nodeType": "Test Suite",
+       "nodeIdentifierURL": "test://com.apple.xcode/KrSample/KrSampleUITests/PlanUITests",
+       "result": "Passed",
+       "children": [
+        {
+         "name": "testFailsInFrench()",
+         "nodeType": "Test Case",
+         "nodeIdentifier": "PlanUITests/testFailsInFrench()",
+         "nodeIdentifierURL": "test://com.apple.xcode/KrSample/KrSampleUITests/PlanUITests/testFailsInFrench",
+         "result": "Passed",
+         "durationInSeconds": 0.03581106662750244
+        },
+        {
+         "name": "testFailsTheFirstTime()",
+         "nodeType": "Test Case",
+         "nodeIdentifier": "PlanUITests/testFailsTheFirstTime()",
+         "nodeIdentifierURL": "test://com.apple.xcode/KrSample/KrSampleUITests/PlanUITests/testFailsTheFirstTime",
+         "result": "Passed",
+         "durationInSeconds": 0.030567526817321777,
+         "children": [
+          {
+           "name": "First Run",
+           "nodeType": "Repetition",
+           "nodeIdentifier": "1",
+           "nodeIdentifierURL": "test://com.apple.xcode/KrSample/KrSampleUITests/PlanUITests/testFailsTheFirstTime?i=1",
+           "result": "Failed",
+           "durationInSeconds": 0.03142106533050537,
+           "children": [
+            {
+             "name": "failed - first run",
+             "nodeType": "Failure Message"
+            }
+           ]
+          },
+          {
+           "name": "Retry 1",
+           "nodeType": "Repetition",
+           "nodeIdentifier": "2",
+           "nodeIdentifierURL": "test://com.apple.xcode/KrSample/KrSampleUITests/PlanUITests/testFailsTheFirstTime?i=2",
+           "result": "Passed",
+           "durationInSeconds": 0.029713988304138184
+          }
+         ]
+        },
+        {
+         "name": "testSkipsInFrench()",
+         "nodeType": "Test Case",
+         "nodeIdentifier": "PlanUITests/testSkipsInFrench()",
+         "nodeIdentifierURL": "test://com.apple.xcode/KrSample/KrSampleUITests/PlanUITests/testSkipsInFrench",
+         "result": "Passed",
+         "durationInSeconds": 0.030810952186584473
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

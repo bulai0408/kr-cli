@@ -50,3 +50,20 @@ schemes:
       targets:
         - KrSampleTests
         - KrSampleUITests
+  # A test plan with two configurations, and one that runs failed tests again.
+  KrSampleLanguages:
+    build:
+      targets:
+        KrSample: all
+    test:
+      testPlans:
+        - path: Languages.xctestplan
+          defaultPlan: true
+  KrSampleRetry:
+    build:
+      targets:
+        KrSample: all
+    test:
+      testPlans:
+        - path: Retry.xctestplan
+          defaultPlan: true

@@ -1612,6 +1612,33 @@ fn a_decision_gives_the_verdict_without_running_again_and_a_later_run_reconciles
 }
 
 #[test]
+fn a_run_of_named_tests_does_not_settle_a_decision_about_a_scenario() {
+    let s = Sample::new();
+    let id = s.stopped_at_a_decision()["decisions"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    s.kr(&[], &["decide", &id, "flaky", "--reason", "timing"]);
+    // The same test on the same build passes, in a class with the scenario's name.
+    let mut end = s
+        .events()
+        .into_iter()
+        .find(|e| e["type"] == "item_end")
+        .unwrap();
+    end["run_id"] = "ffffffff-0000-7000-8000-000000000001".into();
+    end["fields"]["kind"] = "tests".into();
+    end["fields"]["cases"][0]["outcome"] = "passed".into();
+    let day = s.state().join("events/9999-01-01.ndjson");
+    std::fs::write(&day, format!("{end}\n")).unwrap();
+    let point = |s: &Sample| s.json(&[], &["rejudge"])["decision_points"][0].clone();
+    assert_eq!(point(&s)["reconciliation"], serde_json::Value::Null);
+    // As a scenario it would have.
+    end["fields"]["kind"] = "scenario".into();
+    std::fs::write(&day, format!("{end}\n")).unwrap();
+    assert_eq!(point(&s)["reconciliation"]["supported"], true);
+}
+
+#[test]
 fn a_decision_handed_back_on_the_next_run_command_is_recorded_like_kr_decide() {
     let s = Sample::new();
     let id = s.stopped_at_a_decision()["decisions"][0]["id"]
@@ -1917,6 +1944,21 @@ fn ten_complete_clean_runs_suggest_removal_with_the_exact_entry() {
         "#35"
     );
     assert_eq!(before, std::fs::read(file).unwrap());
+}
+
+#[test]
+fn runs_of_named_tests_are_no_clean_runs_of_a_scenario_of_that_name() {
+    let s = Sample::new();
+    s.healthy_history(9, None);
+    let file = s.state().join("events/2026-10-16.ndjson");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let named = text.replace(r#""item":"launch""#, r#""kind":"tests","item":"launch""#);
+    assert_ne!(named, text);
+    std::fs::write(&file, named).unwrap();
+    let (code, out) = s.kr(&recordings("gate-default"), &["run", "launch", "--json"]);
+    assert_eq!(code, Some(0), "{out}");
+    let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(out["decisions"], serde_json::json!([]));
 }
 
 #[test]

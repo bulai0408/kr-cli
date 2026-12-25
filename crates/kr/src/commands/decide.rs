@@ -322,7 +322,7 @@ pub(crate) fn seen_before(events: &[Event], run_id: RunId) -> Seen {
     let mut seen = Seen::default();
     for e in events
         .iter()
-        .filter(|e| e.kind == EventKind::ItemEnd && e.run_id < run_id && !e.of_named_tests())
+        .filter(|e| e.is_item_sample() && e.run_id < run_id)
     {
         seen.learn(&item_cases(e));
     }
@@ -334,7 +334,7 @@ fn test_history(events: &[Event], run_id: RunId, test: &str) -> serde_json::Valu
     let (mut runs, mut failed, mut flaky) = (0, 0, 0);
     for e in events
         .iter()
-        .filter(|e| e.kind == EventKind::ItemEnd && e.run_id < run_id && !e.of_named_tests())
+        .filter(|e| e.is_item_sample() && e.run_id < run_id)
     {
         if let Some(c) = item_cases(e).into_iter().find(|c| c.id == test) {
             runs += 1;
@@ -357,7 +357,8 @@ pub(crate) fn raise(
     let mut decisions = Vec::new();
     for r in results
         .iter_mut()
-        .filter(|r| r.only_test_failures && r.blocking())
+        // A named test that did not pass has failed; there is nothing to decide (ADR 0035).
+        .filter(|r| r.only_test_failures && r.blocking() && !r.is_named())
     {
         let cases: Vec<Case> = r
             .cases
@@ -502,7 +503,7 @@ pub(crate) fn reconciliation(events: &[Event], decision: &Event) -> Option<serde
     let ends = || {
         events
             .iter()
-            .filter(move |e| e.kind == EventKind::ItemEnd && e.fields["item"] == item)
+            .filter(move |e| e.is_item_sample() && e.fields["item"] == item)
     };
     let hash = ends()
         .find(|e| e.run_id == decision.run_id)

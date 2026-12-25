@@ -2,7 +2,7 @@
 //! what the filters select; kr splits that into parts and reports one item per class.
 //! Every test named must run and pass: nothing is run again, nothing is left to decide.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -12,11 +12,14 @@ use kr_config::{DEFAULT_DEVICE, DEFAULT_TIMEOUT, ProjectConfig};
 use kr_events::{Event, EventKind};
 use kr_run::Final;
 use kr_run::parts::{PartEnd, PartOf, split, unaccounted};
+use kr_sim::{Simctl, existing_and_planned};
 use kr_xcode::{Enumeration, selects};
 use serde_json::json;
 
 use super::{ItemResult, Part, Shared, WorkItem, XctestRun, end_part, ensure_products};
+use crate::commands::pool;
 use crate::output::BadArguments;
+use crate::{Ctx, Loaded};
 
 /// The `kind` of an item of named tests, next to "scenario" and "suite".
 pub(crate) const KIND: &str = "tests";
@@ -92,31 +95,18 @@ impl NamedArgs {
             return Ok(None);
         };
         let kinds = &project.simulators.devices;
-        let known = || kinds.keys().map(String::as_str).collect::<Vec<_>>();
         let kind = match (&self.name, &self.kind, device) {
             (Some(name), ..) => {
                 let of_kind = |kind: &&String| project.device_number(kind, name).is_some();
                 let Some(kind) = kinds.keys().find(of_kind) else {
-                    let names: Vec<String> = kinds
-                        .keys()
-                        .flat_map(|kind| project.device_names(kind))
-                        .collect();
-                    return Err(BadArguments(format!(
-                        "`{name}` is no pool device of this project; its devices: {}",
-                        names.join(", ")
-                    ))
-                    .into());
+                    return Err(pool::no_such_device("name", name).into());
                 };
                 kind.clone()
             }
             (None, kind, device) => {
                 let kind = kind.as_deref().unwrap_or(DEFAULT_DEVICE);
                 if device.is_none() && !kinds.contains_key(kind) {
-                    return Err(BadArguments(format!(
-                        "no simulator kind `{kind}` in .kr.toml; known kinds: {}",
-                        known().join(", ")
-                    ))
-                    .into());
+                    return Err(pool::unknown_kind(project, kind).into());
                 }
                 kind.to_owned()
             }
@@ -176,6 +166,29 @@ pub(crate) struct Named {
 }
 
 impl Named {
+    /// Before anything is built: the one pool device asked for exists and works, as for
+    /// `kr pool lease --name`.
+    pub(super) fn check_device(
+        &self,
+        ctx: &Ctx,
+        loaded: &Loaded,
+        project: &ProjectConfig,
+    ) -> Result<()> {
+        let Some(name) = &self.device else {
+            return Ok(());
+        };
+        let runner = ctx.runner()?;
+        let simctl = Simctl::new(runner.as_ref(), loaded.developer_dir(ctx)?);
+        let pool = existing_and_planned(project, &simctl.runtimes()?, &simctl.devices()?)?;
+        let Some(device) = pool.iter().find(|d| d.name == *name) else {
+            return Err(pool::no_such_device("name", name).into());
+        };
+        if device.udid.is_none() || device.issue.is_some() {
+            bail!("{name} cannot be used; run `kr pool sync` and `kr doctor`");
+        }
+        Ok(())
+    }
+
     /// One part per filter, for a run that ends before a device could list the tests.
     pub(super) fn unlisted(&self) -> Vec<Part> {
         self.only
@@ -242,29 +255,33 @@ impl Named {
     }
 }
 
+/// The test target of a filter or a test.
+fn target_of(name: &str) -> &str {
+    name.split('/').next().unwrap_or(name)
+}
+
 /// The class of a test: "Target/Class" for "Target/Class/test()".
 fn class_of(test: &str) -> &str {
     test.rsplit_once('/').map_or(test, |(class, _)| class)
 }
 
-/// The classes of the listed tests with their tests, in the order the filters name them;
-/// a filter that selects none stands for itself, with no tests.
+/// The classes that `only` names tests of, in its order, each with all its tests that any
+/// filter selects from the `listed` ones, in their order. A filter that selects none
+/// stands for itself, with no tests.
 fn classes<'a>(only: &'a [String], listed: &'a [String]) -> Vec<(&'a str, Vec<String>)> {
-    let mut names: Vec<&str> = Vec::new();
+    let picked = |id: &&String| only.iter().any(|filter| selects(filter, id));
+    let mut classes: Vec<(&str, Vec<String>)> = Vec::new();
     for filter in only {
         let mut selected = listed.iter().filter(|id| selects(filter, id)).peekable();
         if selected.peek().is_none() {
-            names.push(filter);
+            classes.push((filter, Vec::new()));
         }
-        names.extend(selected.map(|id| class_of(id)));
-    }
-    // Whatever else was listed runs too: nothing listed goes missing.
-    names.extend(listed.iter().map(|id| class_of(id)));
-    let mut classes: Vec<(&str, Vec<String>)> = Vec::new();
-    for name in names {
-        if classes.iter().all(|(class, _)| *class != name) {
-            let tests = listed.iter().filter(|id| class_of(id) == name);
-            classes.push((name, tests.cloned().collect()));
+        for class in selected.map(|id| class_of(id)) {
+            if classes.iter().all(|(other, _)| *other != class) {
+                let tests = listed.iter().filter(picked);
+                let tests = tests.filter(|id| class_of(id) == class);
+                classes.push((class, tests.cloned().collect()));
+            }
         }
     }
     classes
@@ -302,14 +319,13 @@ pub(super) fn plan(s: &Shared<'_>, named: &Named, device: (&str, &str)) -> Resul
     s.listed.set(names).expect("a run lists its tests once");
 
     let history = durations(s, device.0);
-    let target = |test: &str| test.split('/').next().unwrap_or(test).to_owned();
     let estimate = |test: &String| {
         let known = history.get(test).copied();
         // Not of the whole project: unit tests take milliseconds, UI tests many seconds.
         let alike = || {
             history
                 .iter()
-                .filter(|(other, _)| target(other) == target(test))
+                .filter(|(other, _)| target_of(other) == target_of(test))
         };
         known.unwrap_or_else(|| median(alike().map(|(_, d)| *d)).unwrap_or(UNKNOWN))
     };
@@ -326,7 +342,7 @@ pub(super) fn plan(s: &Shared<'_>, named: &Named, device: (&str, &str)) -> Resul
         s.loaded.project(),
         EventKind::PartsPlanned,
         json!({
-            "listed": items.iter().map(|i| i.only.len()).sum::<usize>(),
+            "tests": items.iter().map(|i| i.only.len()).sum::<usize>(),
             "lanes": lanes,
             "parts": planned.iter().filter(|p| !p.tests.is_empty()).map(|p| json!({
                 "item": items[p.of.item].name,
@@ -361,19 +377,33 @@ fn list(
     }
     let log = s.loaded.run_dir(s.run_id).join("enumerate.log");
     let run = XctestRun::new(s, &s.jobs[item.job], Some(device), item.timeout)?;
-    let filters: Vec<String> = named
-        .only
+    // By target, not by the names themselves: listing, Xcode 27.3 does not know the ID of a
+    // test with arguments ("T/Suite/fails(n:)"), which it runs well enough.
+    let targets: BTreeSet<&str> = named.only.iter().map(|f| target_of(f)).collect();
+    let filters: Vec<String> = targets
         .iter()
-        .map(|f| format!("-only-testing:{f}"))
+        .map(|target| format!("-only-testing:{target}"))
         .collect();
-    let (list, timed_out) = run.enumerate(&filters, &log)?;
-    Ok(if timed_out {
+    let (mut list, out) = run.enumerate(&filters, &log)?;
+    // Once each, however many test plans have it.
+    let mut known = BTreeSet::new();
+    list.enabled.retain(|id| known.insert(id.clone()));
+    Ok(if out.timed_out {
         Err(format!(
             "xcodebuild did not list the tests in time (log: {})",
             log.display()
         ))
     } else if let Some(error) = list.errors.first() {
         Err(format!("xcodebuild could not list the tests: {error}"))
+    } else if !out.success() {
+        Err(format!(
+            "xcodebuild could not list the tests: it {} (log: {})",
+            match out.status {
+                Some(code) => format!("exited {code}"),
+                None => "was killed".to_owned(),
+            },
+            log.display()
+        ))
     } else if list.enabled.is_empty() && list.disabled.is_empty() {
         Err(format!(
             "xcodebuild listed no tests at all (log: {})",
@@ -385,10 +415,8 @@ fn list(
 }
 
 fn why_missing(filter: &str, list: &Enumeration) -> String {
-    if list.disabled.iter().any(|id| selects(filter, id)) && filter.matches('/').count() > 1 {
-        format!(
-            "`{filter}` selects no test on the device: it is disabled there, or it is a Swift Testing function, which is named with its parentheses (`{filter}()`)"
-        )
+    if list.disabled.iter().any(|id| selects(filter, id)) {
+        format!("`{filter}` is disabled on the device: the test plan or the test itself says so")
     } else {
         format!("`{filter}` selects no test on the device")
     }
@@ -483,25 +511,40 @@ mod tests {
     }
 
     #[test]
-    fn classes_come_in_the_order_of_the_filters_with_every_listed_test() {
+    fn classes_come_in_the_order_of_the_filters_with_just_the_tests_they_select() {
         let listed = strings(&[
             "T/A/one()",
             "T/A/two()",
+            "T/A/three()",
             "T/B/one()",
             "T/C/one()",
+            "T/Outer/Inner/works()",
+            "T/Param/fails(n:)",
             "T/free()",
         ]);
-        let only = strings(&["T/B", "T/Nope", "T/A/two", "T/A/one"]);
-        let classes = classes(&only, &listed);
-        let expected = [
-            ("T/B", strings(&["T/B/one()"])),
-            ("T/Nope", vec![]),
-            ("T/A", strings(&["T/A/one()", "T/A/two()"])),
-            ("T/C", strings(&["T/C/one()"])),
-            ("T", strings(&["T/free()"])),
+        let only = [
+            "T/B",
+            "T/Nope",
+            "T/A/two",
+            "T/A/one()",
+            "T/Param/fails",
+            "T/Outer",
+            "T/free",
         ];
-        assert_eq!(classes, expected);
-        let all: usize = classes.iter().map(|c| c.1.len()).sum();
-        assert_eq!(all, listed.len(), "{classes:?}");
+        assert_eq!(
+            classes(&strings(&only), &listed),
+            [
+                ("T/B", strings(&["T/B/one()"])),
+                ("T/Nope", vec![]),
+                ("T/A", strings(&["T/A/one()", "T/A/two()"])),
+                ("T/Param", strings(&["T/Param/fails(n:)"])),
+                ("T/Outer/Inner", strings(&["T/Outer/Inner/works()"])),
+                ("T", strings(&["T/free()"])),
+            ]
+        );
+        let target = strings(&["T"]);
+        let of_target = classes(&target, &listed);
+        let count: usize = of_target.iter().map(|c| c.1.len()).sum();
+        assert_eq!(count, listed.len());
     }
 }

@@ -61,9 +61,9 @@ fn runs(r: &Recording) -> bool {
 fn named(case: &str) -> Vec<Recording> {
     let mut recs: Vec<Recording> = recordings("gate-default")
         .into_iter()
-        .filter(|r| !is_test(r) && !r.args.iter().any(|a| a.contains("KrSampleUITests.xctest")))
+        .filter(|r| !is_test(r) && !r.args.iter().any(|a| a.starts_with("nm -U")))
         .collect();
-    recs.push(read_recording(&root().join("tests/fixtures/run/named/symbols.json")).unwrap());
+    recs.extend(recordings("named/symbols"));
     recs.extend(recordings(&format!("named/{case}")));
     recs
 }
@@ -226,7 +226,7 @@ const PASS: [&str; 7] = [
     "--only",
     "KrSampleUITests/SettingsUITests/testFailsOnRequest",
     "--only",
-    "KrSampleTests",
+    GREETING,
 ];
 
 #[test]
@@ -253,7 +253,7 @@ fn named_tests_are_listed_once_and_reported_by_class_in_the_order_given() {
 
     let planned = s.of("parts_planned");
     assert_eq!(planned.len(), 1);
-    assert_eq!(planned[0]["listed"], 5);
+    assert_eq!(planned[0]["tests"], 5);
     assert_eq!(planned[0]["lanes"], 1);
     assert_eq!(planned[0]["missing"], json!([]));
     let mut tests: Vec<&str> = Vec::new();
@@ -438,92 +438,254 @@ fn a_run_without_results_or_with_too_few_fails() {
 }
 
 #[test]
-fn a_misspelt_name_is_reported_before_queueing_for_a_simulator() {
+fn a_name_the_bundle_cannot_have_is_reported_before_queueing_for_a_simulator() {
     let s = Sample::new();
+    let misspelt = "KrSampleUITests/LaunchUITestz";
     let ran = s.kr(
         &named("pass"),
         &[
-            "run",
-            "--only",
-            LAUNCH,
-            "--only",
-            "KrSampleUITests/LaunchUITests/testNope",
-            "--only",
-            "Nope/A",
+            "run", "--only", LAUNCH, "--only", misspelt, "--only", "Nope/A",
         ],
     );
     assert_eq!(ran.code, Some(1), "{}{}", ran.out, ran.err);
-    assert!(
-        ran.out
-            .starts_with("FAIL: run · filters failed; nothing ran"),
-        "{}",
-        ran.out
-    );
-    assert!(
-        ran.out
-            .contains("`KrSampleUITests/LaunchUITests/testNope` matches no test (from --only)"),
-        "{}",
-        ran.out
-    );
-    assert!(
-        ran.out.contains("`Nope/A` names test target `Nope`"),
-        "{}",
-        ran.out
-    );
+    for line in [
+        "FAIL: run · filters failed; nothing ran",
+        "  `KrSampleUITests/LaunchUITestz` matches no test: no class, suite or function of that name is in the test bundle (from --only)",
+        "  `Nope/A` names test target `Nope`, which scheme KrSample does not build",
+    ] {
+        assert!(ran.out.contains(line), "{line}: {}", ran.out);
+    }
     assert!(s.of("queue_start").iter().all(|f| f["resource"] != "sim"));
 }
 
 #[test]
-fn a_name_the_device_does_not_list_fails_and_the_others_run() {
-    // Real: a Swift Testing function named without its parentheses.
+fn whatever_the_device_has_can_be_named() {
+    // Real, each hard to see in the symbols or refused by xcodebuild while listing: a class
+    // with only inherited methods, a nested suite, a test with arguments, a free function,
+    // a Swift Testing function without its parentheses.
     let s = Sample::new();
-    let missing = "KrSampleTests/GreetingTests/greetsByName";
+    let names = [
+        "KrSampleUITests/ChildUITests",
+        "KrSampleTests/Outer/Inner",
+        "KrSampleTests/FailParam/fails",
+        "KrSampleTests/freeFunction",
+        "KrSampleTests/GreetingTests/greetsByName",
+    ];
+    let mut args = vec!["run"];
+    args.extend(names.iter().flat_map(|n| ["--only", n]));
+    let ran = s.kr(&named("odd"), &args);
+    assert_eq!(ran.code, Some(0), "{}{}", ran.out, ran.err);
+    let classes = [
+        "KrSampleUITests/ChildUITests",
+        "KrSampleTests/Outer/Inner",
+        "KrSampleTests/FailParam",
+        "KrSampleTests",
+        GREETING,
+    ];
+    for class in classes {
+        assert!(ran.item(class).contains("(1 tests"), "{}", ran.out);
+    }
+}
+
+/// The arguments of the `kr run …` commands printed as "run it again", as a shell reads
+/// them, joined into one command.
+fn run_again(ran: &Ran) -> Vec<String> {
+    let commands = ran.out.lines();
+    let commands = commands.filter_map(|l| l.split_once("run it again: kr run "));
+    let all: Vec<&str> = commands.map(|(_, args)| args).collect();
+    assert!(!all.is_empty(), "{}", ran.out);
+    let out = std::process::Command::new("sh")
+        .args(["-c", &format!("printf '%s\\n' run {}", all.join(" "))])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    text.lines().map(str::to_owned).collect()
+}
+
+#[test]
+fn the_command_to_run_failures_again_is_one_kr_takes() {
+    let s = Sample::new();
     let ran = s.kr(
-        &named("swift"),
+        &named("fail-odd"),
         &[
             "run",
             "--only",
-            missing,
+            "KrSampleUITests/ChildUITests",
             "--only",
-            "KrSampleTests/GreetingTests/greetsEmptyName()",
+            "KrSampleTests/FailParam",
         ],
+    );
+    assert_eq!(ran.code, Some(1), "{}{}", ran.out, ran.err);
+    let args = run_again(&ran);
+    assert_eq!(
+        args,
+        [
+            "run",
+            "--only",
+            "KrSampleUITests/ChildUITests/testFailsWhenAsked()",
+            "--only",
+            "KrSampleTests/FailParam/fails(n:)",
+        ]
+    );
+    // Recorded with just these arguments: both tests ran again, and failed again.
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let again = s.kr(&named("fail-again"), &args);
+    assert_eq!(again.code, Some(1), "{}{}", again.out, again.err);
+    assert!(again.out.contains("run: 0/2 PASS"), "{}", again.out);
+    assert!(
+        again
+            .item("KrSampleTests/FailParam")
+            .contains("fails(n:): failed in 2: Expectation failed: n != 2 || !failAlways"),
+        "{}",
+        again.out
+    );
+    assert_eq!(run_again(&again), args);
+}
+
+#[test]
+fn a_pass_with_anything_else_below_it_is_no_pass() {
+    // Real test plans: two languages; failed tests run again. And known issues.
+    let plan = "KrSampleUITests/PlanUITests";
+    for (case, names, says) in [
+        (
+            "languages",
+            vec![plan],
+            vec![
+                "testSkipsInFrench() was skipped in French: Test skipped - not translated yet",
+                "testFailsInFrench(): failed in French: failed - mauvais",
+            ],
+        ),
+        (
+            "retry",
+            vec![plan],
+            vec!["testFailsTheFirstTime(): failed in First Run: failed - first run"],
+        ),
+        (
+            "expected",
+            vec![
+                "KrSampleUITests/ExpectedUITests",
+                "KrSampleTests/KnownIssueTests",
+            ],
+            vec![
+                "testFailsAsExpected(): failed as expected, which is no pass: a known bug",
+                "hasAKnownIssue(): failed as expected, which is no pass: a known bug",
+            ],
+        ),
+    ] {
+        let s = Sample::new();
+        let mut args = vec!["run"];
+        args.extend(names.iter().flat_map(|n| ["--only", n]));
+        let ran = s.kr(&named(case), &args);
+        // Not 4 either: there is nothing to decide.
+        assert_eq!(ran.code, Some(1), "{case}: {}{}", ran.out, ran.err);
+        for line in says {
+            assert!(ran.out.contains(line), "{case}: {line}: {}", ran.out);
+        }
+        assert!(
+            ran.out.contains(&format!("run: 0/{} PASS", names.len())),
+            "{}",
+            ran.out
+        );
+        assert_eq!(s.of("decision_point").len(), 0, "{case}");
+        let again = s.kr(&[], &["--json", "rejudge"]).json();
+        assert_eq!(again["changed"], 0, "{case}: {again:#}");
+        assert_eq!(again["decision_points"], json!([]), "{case}");
+    }
+}
+
+#[test]
+fn a_name_the_device_does_not_list_fails_and_the_others_run() {
+    // The class is there, so only the device can tell that the method is not.
+    let s = Sample::new();
+    let missing = "KrSampleUITests/LaunchUITests/testNope";
+    let flaky = "KrSampleUITests/LaunchUITests/testFlakyOnce";
+    let ran = s.kr(
+        &named("skip"),
+        &["run", "--only", missing, "--only", flaky, "--only", SKIPPED],
     );
     assert_eq!(ran.code, Some(1), "{}{}", ran.out, ran.err);
     let item = ran.item(missing);
     assert!(item.starts_with("FAIL: "), "{item}");
-    assert!(item.contains("selects no test on the device"), "{item}");
     assert!(
-        item.contains("(`KrSampleTests/GreetingTests/greetsByName()`)"),
+        item.contains(&format!("`{missing}` selects no test on the device")),
         "{item}"
     );
-    assert!(ran.item(GREETING).starts_with("PASS: "));
+    assert!(ran.item(LAUNCH).starts_with("PASS: "));
     assert_eq!(s.of("parts_planned")[0]["missing"], json!([missing]));
     assert!(s.ended().contains(&(missing.to_owned(), false)));
 }
 
 #[test]
+fn a_test_that_two_test_plans_list_runs_once() {
+    let s = Sample::new();
+    let recs = edited(named("pass"), lists, |r| {
+        let start = r.stdout.find("\n{").unwrap_or(0);
+        let mut list: Value = serde_json::from_str(&r.stdout[start..]).unwrap();
+        let plans = list["values"].as_array_mut().unwrap();
+        plans.push(plans[0].clone());
+        r.stdout = list.to_string();
+    });
+    let ran = s.kr(&recs, &PASS);
+    assert_eq!(ran.code, Some(0), "{}{}", ran.out, ran.err);
+    assert_eq!(s.of("parts_planned")[0]["tests"], 5);
+}
+
+#[test]
+fn a_disabled_test_fails_and_says_so() {
+    let s = Sample::new();
+    let off = "KrSampleUITests/LaunchUITests/testFlakyOnce()";
+    let recs = edited(named("skip"), lists, |r| {
+        let start = r.stdout.find("\n{").unwrap_or(0);
+        let mut list: Value = serde_json::from_str(&r.stdout[start..]).unwrap();
+        let plan = &mut list["values"][0];
+        let enabled = plan["enabledTests"].as_array_mut().unwrap();
+        enabled.retain(|t| t["identifier"] != off);
+        plan["disabledTests"] = json!([{ "identifier": off }]);
+        r.stdout = list.to_string();
+    });
+    let ran = s.kr(&recs, &["run", "--only", SKIPPED, "--only", off]);
+    assert_eq!(ran.code, Some(1), "{}{}", ran.out, ran.err);
+    assert!(
+        ran.item(off)
+            .contains(&format!("`{off}` is disabled on the device")),
+        "{}",
+        ran.out
+    );
+}
+
+#[test]
 fn a_device_that_cannot_list_the_tests_fails_every_name() {
-    let broken = |stdout: &'static str| {
-        let mut recs = edited(named("skip"), lists, |r| r.stdout = stdout.to_owned());
-        recs.retain(|r| !runs(r));
-        recs
-    };
-    for (stdout, why) in [
+    type Break = fn(&mut Recording);
+    let ways: [(Break, &str); 4] = [
         (
-            r#"{"errors":["the runner was not installed"],"values":[]}"#,
-            "xcodebuild could not list the tests: the runner was not installed",
+            |r| r.stdout = r#"{"errors":["no runner"],"values":[]}"#.to_owned(),
+            "xcodebuild could not list the tests: no runner",
         ),
-        ("garbage", "xcodebuild listed no tests at all (log: "),
-    ] {
+        (
+            |r| r.stdout = "garbage".to_owned(),
+            "xcodebuild listed no tests at all (log: ",
+        ),
+        // The list is whole, but xcodebuild did not end well.
+        (
+            |r| r.status = Some(70),
+            "xcodebuild could not list the tests: it exited 70 (log: ",
+        ),
+        (
+            |r| {
+                r.status = None;
+                r.timed_out = true;
+            },
+            "xcodebuild did not list the tests in time (log: ",
+        ),
+    ];
+    let flaky = "KrSampleUITests/LaunchUITests/testFlakyOnce";
+    for (broken, why) in ways {
         let s = Sample::new();
-        let flaky = "KrSampleUITests/LaunchUITests/testFlakyOnce";
-        let ran = s.kr(
-            &broken(stdout),
-            &["run", "--only", SKIPPED, "--only", flaky],
-        );
-        assert_eq!(ran.code, Some(1), "{}{}", ran.out, ran.err);
+        let recs = edited(named("skip"), lists, broken);
+        let ran = s.kr(&recs, &["run", "--only", SKIPPED, "--only", flaky]);
+        assert_eq!(ran.code, Some(1), "{why}: {}{}", ran.out, ran.err);
         for name in [SKIPPED, flaky] {
-            assert!(ran.item(name).contains(why), "{}", ran.out);
+            assert!(ran.item(name).contains(why), "{why}: {}", ran.out);
         }
         assert!(ran.out.contains("run: 0/2 PASS"), "{}", ran.out);
     }
@@ -566,11 +728,7 @@ fn a_stop_while_listing_leaves_every_name_interrupted() {
     let ran = s.stopped(&slow, &PASS, |e| e["type"] == "sim_leased");
     assert_eq!(ran.code, Some(143), "{}{}", ran.out, ran.err);
     let aborted = &s.of("run_aborted")[0];
-    let names = json!([
-        LAUNCH,
-        format!("{SETTINGS}/testFailsOnRequest"),
-        "KrSampleTests"
-    ]);
+    let names = json!([LAUNCH, format!("{SETTINGS}/testFailsOnRequest"), GREETING]);
     assert_eq!(aborted["interrupted"], names);
     assert_eq!(aborted["not_started"], json!([]));
     assert!(s.ended().is_empty());
@@ -755,7 +913,7 @@ fn arguments_that_make_no_sense_together_are_refused() {
         ),
         (
             vec!["--only", LAUNCH, "--name", "Other-Verify-1"],
-            "its devices: KrSample-Verify-1, KrSample-Verify-2",
+            "no pool device with name `Other-Verify-1` in this project",
         ),
     ] {
         let all: Vec<&str> = std::iter::once("run").chain(args).collect();
@@ -763,5 +921,70 @@ fn arguments_that_make_no_sense_together_are_refused() {
         assert_eq!(ran.code, Some(2), "{all:?}: {}{}", ran.out, ran.err);
         assert!(ran.err.contains(says), "{all:?}: {}", ran.err);
     }
+    // Like `kr pool lease --name`, and before anything is built.
+    for args in [
+        vec!["run", "--only", LAUNCH, "--name", "KrSample-Verify-9"],
+        vec!["pool", "lease", "--name", "KrSample-Verify-9", "--", "true"],
+    ] {
+        let ran = s.kr(&recordings("gate-default"), &args);
+        assert_eq!(ran.code, Some(2), "{args:?}: {}{}", ran.out, ran.err);
+        let says = "no pool device with name `KrSample-Verify-9` in this project";
+        assert!(ran.err.contains(says), "{args:?}: {}", ran.err);
+    }
     assert!(s.events().is_empty(), "nothing ran");
+}
+
+#[test]
+fn a_device_that_is_planned_but_not_there_is_refused_before_building() {
+    let s = Sample::new();
+    let mut recs = recordings("gate-default");
+    for r in recs
+        .iter_mut()
+        .filter(|r| r.args.contains(&"devices".to_owned()))
+    {
+        r.stdout = r#"{"devices":{}}"#.to_owned();
+    }
+    let ran = s.kr(
+        &recs,
+        &["run", "--only", LAUNCH, "--name", "KrSample-Verify-2"],
+    );
+    assert_eq!(ran.code, Some(1), "{}{}", ran.out, ran.err);
+    assert!(
+        ran.err.contains("KrSample-Verify-2 cannot be used"),
+        "{}",
+        ran.err
+    );
+    assert!(s.events().is_empty(), "nothing ran");
+}
+
+#[test]
+fn a_scenario_named_like_a_class_keeps_its_own_history() {
+    // The item of a free function is its target, here also the name of a scenario.
+    let s = Sample::new();
+    let file = s.home.path().join("repo/.kr.toml");
+    let config = std::fs::read_to_string(&file).unwrap();
+    let scenario = format!("\n[scenarios.KrSampleTests]\nonly = [\"{GREETING}\"]\n");
+    std::fs::write(&file, config + &scenario).unwrap();
+    s.kr(
+        &named("odd"),
+        &[
+            "run",
+            "--only",
+            "KrSampleUITests/ChildUITests",
+            "--only",
+            "KrSampleTests/Outer/Inner",
+            "--only",
+            "KrSampleTests/FailParam/fails",
+            "--only",
+            "KrSampleTests/freeFunction",
+        ],
+    );
+    assert!(s.ended().contains(&("KrSampleTests".to_owned(), true)));
+    let plan = s.kr(
+        &recordings("gate-default"),
+        &["--json", "plan", "KrSampleTests"],
+    );
+    let plan = plan.json();
+    assert_eq!(plan["items"][0]["name"], "KrSampleTests");
+    assert_eq!(plan["items"][0]["estimate_ms"], json!(null), "{plan:#}");
 }

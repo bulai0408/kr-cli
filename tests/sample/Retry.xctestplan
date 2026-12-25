@@ -1,0 +1,35 @@
+{
+  "configurations": [
+    {
+      "id": "6A1D6C52-0000-4000-8000-000000000003",
+      "name": "Default",
+      "options": {}
+    }
+  ],
+  "defaultOptions": {
+    "environmentVariableEntries": [
+      {
+        "key": "KR_RETRY",
+        "value": "1"
+      }
+    ],
+    "testRepetitionMode": "retryOnFailure"
+  },
+  "testTargets": [
+    {
+      "target": {
+        "containerPath": "container:KrSample.xcodeproj",
+        "identifier": "43AACF0B5A3A2C0EB2DDD0E5",
+        "name": "KrSampleTests"
+      }
+    },
+    {
+      "target": {
+        "containerPath": "container:KrSample.xcodeproj",
+        "identifier": "F5BD552EBB8939392701F791",
+        "name": "KrSampleUITests"
+      }
+    }
+  ],
+  "version": 1
+}

@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use kr_config::{DEFAULT_DEVICE, ProjectConfig};
 use kr_events::{Event, EventKind, RunId};
@@ -11,6 +11,7 @@ use serde_json::json;
 
 use super::lock::{Finished, parse_held, run_command};
 use crate::lease::Request;
+use crate::output::BadArguments;
 use crate::{Ctx, Loaded, slots};
 use kr_resource::hold::Limits;
 
@@ -151,17 +152,32 @@ fn status(
     Ok(ExitCode::SUCCESS)
 }
 
+pub(crate) fn unknown_kind(project: &ProjectConfig, kind: &str) -> BadArguments {
+    let known: Vec<&str> = project
+        .simulators
+        .devices
+        .keys()
+        .map(String::as_str)
+        .collect();
+    BadArguments(format!(
+        "no simulator kind `{kind}` in .kr.toml; known kinds: {}",
+        known.join(", ")
+    ))
+}
+
+/// No pool device has this `by` ("name" or "udid").
+pub(crate) fn no_such_device(by: &str, value: &str) -> BadArguments {
+    BadArguments(format!(
+        "no pool device with {by} `{value}` in this project; run `kr pool status` to see pool devices"
+    ))
+}
+
 /// `project` with only the device `kinds` (every kind when empty). An unknown kind is a
 /// bad argument that names the known ones.
 pub(crate) fn only_kinds(project: &ProjectConfig, kinds: &[String]) -> Result<ProjectConfig> {
     let devices = &project.simulators.devices;
     if let Some(unknown) = kinds.iter().find(|k| !devices.contains_key(*k)) {
-        let known: Vec<&str> = devices.keys().map(String::as_str).collect();
-        return Err(crate::output::BadArguments(format!(
-            "no simulator kind `{unknown}` in .kr.toml; known kinds: {}",
-            known.join(", ")
-        ))
-        .into());
+        return Err(unknown_kind(project, unknown).into());
     }
     let mut only = project.clone();
     if !kinds.is_empty() {
@@ -228,17 +244,7 @@ fn lease_and_run(
     let kind = args.kind.as_deref().unwrap_or(DEFAULT_DEVICE);
     if args.name.is_none() && args.udid.is_none() && !project.simulators.devices.contains_key(kind)
     {
-        let kinds: Vec<&str> = project
-            .simulators
-            .devices
-            .keys()
-            .map(String::as_str)
-            .collect();
-        bail!(
-            "no simulator kind `{}` in .kr.toml; known kinds: {}",
-            kind,
-            kinds.join(", ")
-        );
+        return Err(unknown_kind(project, kind).into());
     }
     let mut task = args.task.clone().unwrap_or_else(|| args.command.join(" "));
     let run_id = RunId::new();
@@ -261,9 +267,7 @@ fn lease_and_run(
             }
         });
         if devices.is_empty() {
-            return Err(crate::output::BadArguments(format!(
-                "no pool device with {by} `{value}` in this project; run `kr pool status` to see pool devices"
-            )).into());
+            return Err(no_such_device(by, value).into());
         }
         let device = &devices[0];
         task.push_str(&format!(
