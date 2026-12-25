@@ -2308,6 +2308,10 @@ fn preparation_failure_is_unverified_and_still_runs_cleanup() {
     assert_eq!(out["items"][0]["tests"]["failed"], 0);
     assert_eq!(out["items"][0]["preparation"][0]["cleanup"], "passed");
     assert!(out["decisions"].as_array().unwrap().is_empty());
+    assert_eq!(
+        out["items"][0]["not_run"], out["items"][0]["unverified_reason"],
+        "{out:#}"
+    );
 }
 
 #[test]
@@ -3511,4 +3515,58 @@ fn an_item_kr_failed_on_is_no_sample_of_its_duration() {
     assert!(before.is_u64());
     s.kr(&recordings("gate-default"), &["run", "settings"]);
     assert_eq!(estimate(&s), before);
+}
+
+#[test]
+fn an_item_without_a_device_in_the_pool_says_that_it_did_not_run() {
+    let mut recs = recordings("gate-default");
+    for r in &mut recs {
+        if r.args.iter().any(|a| a == "list") && r.args.iter().any(|a| a == "devices") {
+            r.stdout = r#"{"devices":{}}"#.into();
+        }
+    }
+    let s = Sample::new();
+    let (code, out) = s.kr(&recs, &["--json", "run", "settings"]);
+    assert_eq!(code, Some(1), "{out}");
+    let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let why = out["items"][0]["not_run"].as_str().unwrap_or_default();
+    assert!(why.contains("in the pool; run `kr pool sync`"), "{out:#}");
+}
+
+#[test]
+fn an_item_that_never_started_is_no_sample_of_its_duration() {
+    // #128: the only lane cannot boot its device.
+    let mut no_boot = recordings("gate-default");
+    for r in &mut no_boot {
+        if r.args.iter().any(|a| a == "bootstatus") {
+            r.status = Some(1);
+        }
+    }
+    let s = Sample::new();
+    s.kr(&recordings("gate-default"), &["run", "settings"]);
+    // A replay takes no time; as if it had taken a minute.
+    for file in std::fs::read_dir(s.home.path().join(".local/state/kr/events")).unwrap() {
+        let file = file.unwrap().path();
+        let mut lines = String::new();
+        for line in std::fs::read_to_string(&file).unwrap().lines() {
+            let mut e: serde_json::Value = serde_json::from_str(line).unwrap();
+            if e["type"] == "item_end" {
+                e["fields"]["duration_ms"] = 60_000.into();
+            }
+            lines += &format!("{e}\n");
+        }
+        std::fs::write(&file, lines).unwrap();
+    }
+
+    let (code, out) = s.kr(&no_boot, &["run", "settings"]);
+    assert_eq!(code, Some(1), "{out}");
+    let last = |kind: &str| {
+        let mut events = s.events();
+        events.retain(|e| e["type"] == kind);
+        events.pop().unwrap()["fields"].clone()
+    };
+    let why = last("item_end")["not_run"].clone();
+    assert!(why.as_str().unwrap().contains("lane failed"), "{why}");
+    s.kr(&recordings("gate-default"), &["run", "settings"]);
+    assert_eq!(last("schedule_decision")["estimate_ms"], 60_000);
 }

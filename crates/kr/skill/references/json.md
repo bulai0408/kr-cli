@@ -10,6 +10,7 @@
   per outcome, `flaky`, `summary`, `xcresult`, `cases`, and `decisions`: the IDs of its
   decision points), `build`, `duration_ms`, `aborted`. An item with `kr_error` failed
   because kr itself did while running it: run it again, and report the error as a kr bug.
+  One with `not_run` (why) failed before any of its tests started.
   With `kr run --only` (`--kind iPad` picks the simulator), an item is a test class (`kind`
   "tests") and `parts` says where it ran. A skip, a known issue or a pass on a retry fails
   it, no failure is run again (`notes` has the command that does), and it never exits 4.

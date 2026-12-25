@@ -244,6 +244,10 @@ pub(crate) struct ItemResult {
     /// item fails, whatever its tests did: kr cannot say which products they ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     products_changed: Option<String>,
+    /// Why none of its tests were started: no lane could run it, its products were gone, its
+    /// preparation failed. It has no result to count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    not_run: Option<String>,
     /// Only failed tests fail the item: nothing else (a timeout, missing tests, an
     /// invalid rerun filter, a lost device) does. Then classifying the failures can
     /// change the verdict.
@@ -302,6 +306,7 @@ impl ItemResult {
             proof: Vec::new(),
             kr_error: None,
             products_changed: None,
+            not_run: None,
             only_test_failures: false,
             decisions: Vec::new(),
         }
@@ -334,6 +339,15 @@ impl ItemResult {
         self
     }
 
+    /// The failed result of an item that never started, for `why`.
+    fn never_ran(name: &str, kind: &str, why: String) -> Self {
+        Self {
+            summary: vec![why.clone()],
+            not_run: Some(why),
+            ..Self::new(name, kind)
+        }
+    }
+
     /// The item failed because kr itself did, with `error`, while it ran or recorded it.
     fn kr_failed(mut self, error: &str) -> Self {
         self.summary = vec![format!(
@@ -356,7 +370,9 @@ impl ItemResult {
         }
         let telling = parts.iter().position(|p| !p.passed).unwrap_or(0);
         let only_test_failures = parts.iter().all(|p| p.passed || p.only_test_failures);
+        let some_ran = parts.iter().any(|p| p.not_run.is_none());
         let mut whole = parts[telling].clone();
+        whole.not_run.take_if(|_| some_ran);
         whole.only_test_failures = !whole.passed && only_test_failures;
         whole.duration_ms = took.as_millis() as u64;
         whole.tests = None;
@@ -1354,11 +1370,9 @@ fn run_work(s: &Shared<'_>, work: Vec<Work>) -> Result<Vec<ItemResult>> {
         if count == 0 {
             let what = one.map_or_else(|| format!("`{kind}` simulator"), |n| format!("`{n}`"));
             for part in queue.drain(..).flat_map(Work::parts) {
-                let mut r = ItemResult::new(&part.item.name, part.item.kind);
-                r.summary = vec![format!(
-                    "no usable {what} in the pool; run `kr pool sync` and `kr doctor`"
-                )];
-                collected.push(r);
+                let why =
+                    format!("no usable {what} in the pool; run `kr pool sync` and `kr doctor`");
+                collected.push(ItemResult::never_ran(&part.item.name, part.item.kind, why));
             }
         }
         devices.insert(kind.clone(), count);
@@ -1402,8 +1416,8 @@ fn run_work(s: &Shared<'_>, work: Vec<Work>) -> Result<Vec<ItemResult>> {
             .find(|(k, _)| *k == kind)
             .map_or_else(|| "no lane ran it".to_owned(), |(_, e)| format!("{e:#}"));
         for part in &left {
-            let mut r = ItemResult::new(&part.item.name, part.item.kind);
-            r.summary = vec![format!("not run: the `{kind}` lane failed: {why}")];
+            let why = format!("not run: the `{kind}` lane failed: {why}");
+            let r = ItemResult::never_ran(&part.item.name, part.item.kind, why);
             collected.extend(end_part(s, part, PartEnd::Done(r))?);
         }
     }
@@ -1841,6 +1855,9 @@ fn item_end(s: &Shared<'_>, r: &ItemResult) -> Result<()> {
             if let Some(what) = &r.products_changed {
                 fields["products_changed"] = json!(what);
             }
+            if let Some(why) = &r.not_run {
+                fields["not_run"] = json!(why);
+            }
             if !r.parts.is_empty() {
                 fields["parts"] = json!(r.parts);
             }
@@ -2112,9 +2129,8 @@ fn run_part(s: &Shared<'_>, part: &Part, device: Option<(&str, &str)>) -> Result
         ))?;
     }
     if let Some(why) = &item.missing {
-        let mut r = ItemResult::new(&item.name, item.kind);
+        let mut r = ItemResult::never_ran(&item.name, item.kind, why.clone());
         r.device = device.map(|d| d.0.to_owned());
-        r.summary = vec![why.clone()];
         r.log = Some(
             s.root
                 .join(evidence::run_dir(s.run_id))
@@ -2192,7 +2208,7 @@ fn run_part(s: &Shared<'_>, part: &Part, device: Option<(&str, &str)>) -> Result
     }
     let failed = reports.iter().find_map(|i| i.reason.clone());
     let result = match failed {
-        Some(why) => Ok(ItemResult::new(&item.name, item.kind).unverified(why)),
+        Some(why) => Ok(ItemResult::never_ran(&item.name, item.kind, why.clone()).unverified(why)),
         None => run_part_tests(s, part, device),
     };
     for (index, step) in steps.iter().enumerate().rev() {
@@ -2262,10 +2278,9 @@ fn run_part_tests(s: &Shared<'_>, part: &Part, device: Option<(&str, &str)>) -> 
     let rebuilt = match ensure_products(s, item) {
         Ok(note) => note,
         Err(why) => {
-            let mut r = ItemResult::new(&item.name, item.kind);
+            let mut r = ItemResult::never_ran(&item.name, item.kind, why);
             r.device = device.map(|d| d.0.to_owned());
             r.job = Some(item.job);
-            r.summary = vec![why];
             r.duration_ms = started.elapsed().as_millis() as u64;
             return Ok(r);
         }
@@ -3123,6 +3138,16 @@ mod tests {
         changed.products_changed = Some("App was written again".to_owned());
         let whole = ItemResult::merged(vec![part("A", &["a"], &["a"]), changed], TOOK);
         assert!(whole.products_changed.is_some());
+    }
+
+    #[test]
+    fn an_item_did_not_run_only_if_none_of_its_parts_did() {
+        let never = ItemResult::never_ran("A", "tests", "no lane".to_owned());
+        let whole = ItemResult::merged(vec![never.clone(), never.clone()], TOOK);
+        assert_eq!(whole.not_run.as_deref(), Some("no lane"));
+        let whole = ItemResult::merged(vec![never, part("A", &["a"], &[])], TOOK);
+        assert!(!whole.passed);
+        assert_eq!(whole.not_run, None);
     }
 
     #[test]

@@ -296,7 +296,7 @@ fn an_item_the_hosts_kr_failed_on_keeps_that_error_here() {
     let mut run = fixture("run-localhost").remove(0);
     run.stdout = run.stdout.replacen(
         "\"xcresult\": null",
-        "\"kr_error\": \"panicked\", \"xcresult\": null",
+        "\"kr_error\": \"panicked\", \"not_run\": \"no lane\", \"xcresult\": null",
         1,
     );
     assert!(run.stdout.contains("panicked"));
@@ -315,6 +315,7 @@ fn an_item_the_hosts_kr_failed_on_keeps_that_error_here() {
         errors,
         [serde_json::json!("panicked"), serde_json::json!(null)]
     );
+    assert_eq!(r.events_of("item_end")[0]["fields"]["not_run"], "no lane");
 }
 
 #[test]

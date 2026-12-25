@@ -401,6 +401,7 @@ impl RemoteRun<'_> {
                 "high_load",
                 "unverified_reason",
                 "kr_error",
+                "not_run",
                 "xcresult",
                 "decisions",
                 "parts",

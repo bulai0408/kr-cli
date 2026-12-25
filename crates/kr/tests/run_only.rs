@@ -648,6 +648,11 @@ fn a_name_the_device_does_not_list_fails_and_the_others_run() {
     assert!(ran.item(LAUNCH).starts_with("PASS: "));
     assert_eq!(s.of("parts_planned")[0]["missing"], json!([missing]));
     assert!(s.ended().contains(&(missing.to_owned(), false)));
+    for end in s.of("item_end") {
+        let why = end["not_run"].as_str().unwrap_or_default();
+        let selects_none = why.contains("selects no test on the device");
+        assert_eq!(selects_none, end["item"] == missing, "{end:#}");
+    }
 }
 
 #[test]
@@ -1099,6 +1104,9 @@ fn products_that_change_while_a_part_runs_fail_it_and_the_ones_after_it() {
             ends.iter().map(marked).collect::<Vec<_>>(),
             [None, Some(true), None]
         );
+        // Only the last one never started.
+        let not_run = ends.iter().map(|f| f["not_run"].is_string());
+        assert_eq!(not_run.collect::<Vec<_>>(), [false, false, true]);
         assert_eq!(ends[1]["tests"]["failed"], 0);
         let result = read_json(&evidence(&s).join("result.json"));
         let items = result["items"].as_array().unwrap();

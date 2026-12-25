@@ -225,6 +225,20 @@ fn additional_scenarios_include_project_scoped_cofailure_and_flaky_sample_counts
         log.append(&Event::now(run, Some("Krill"), EventKind::ItemEnd, fields))
             .unwrap();
     }
+    // They never ran: as kr says it now, and as kr 0.1.9 did.
+    for more in [
+        json!({"not_run":"no lane"}),
+        json!({"duration_ms":0,"cases":[]}),
+    ] {
+        let run = RunId::new();
+        for name in ["detail", "favorites"] {
+            let mut fields = json!({"item":name,"passed":false,"flaky":[],"tests":null});
+            let more = more.as_object().unwrap().clone();
+            fields.as_object_mut().unwrap().extend(more);
+            log.append(&Event::now(run, Some("Krill"), EventKind::ItemEnd, fields))
+                .unwrap();
+        }
+    }
     // Nor are tests of `kr run --only` in a class of the same name.
     let run = RunId::new();
     for name in ["detail", "favorites"] {
