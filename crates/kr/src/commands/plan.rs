@@ -256,15 +256,18 @@ pub fn run(ctx: &Ctx, args: PlanArgs) -> Result<ExitCode> {
     })
 }
 
-/// Mean lease boot time and mean duration of each build step, from events of the past
+/// The usual lease boot time and mean duration of each build step, from events of the past
 /// 14 days (like the item durations of `kr run`).
 fn boot_and_builds(loaded: &Loaded) -> (Duration, BTreeMap<String, Duration>) {
     let since = Timestamp::now() - jiff::SignedDuration::from_hours(24 * 14);
-    let mut boots = Vec::new();
+    let (mut boots, mut mixed) = (Vec::new(), Vec::new());
     let mut builds: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     for e in loaded.events().read_since(since).unwrap_or_default() {
         match e.kind {
-            EventKind::SimLeased => boots.extend(e.fields["boot_ms"].as_u64()),
+            EventKind::SimLeased => {
+                boots.extend(e.boot_ms().map(Duration::from_millis));
+                mixed.extend(e.fields["boot_ms"].as_u64().map(Duration::from_millis));
+            }
             EventKind::StepEnd if e.fields["ok"] == true => {
                 if let (Some(step), Some(ms)) =
                     (e.fields["step"].as_str(), e.fields["duration_ms"].as_u64())
@@ -277,13 +280,8 @@ fn boot_and_builds(loaded: &Loaded) -> (Duration, BTreeMap<String, Duration>) {
         }
     }
     let mean = |v: &[u64]| Duration::from_millis(v.iter().sum::<u64>() / v.len() as u64);
-    let boot = if boots.is_empty() {
-        DEFAULT_BOOT
-    } else {
-        mean(&boots)
-    };
     (
-        boot,
+        super::typical_boot(&boots, &mixed).unwrap_or(DEFAULT_BOOT),
         builds.into_iter().map(|(k, v)| (k, mean(&v))).collect(),
     )
 }

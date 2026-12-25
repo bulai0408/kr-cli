@@ -310,3 +310,55 @@ fn simctl_runs_with_the_projects_developer_dir() {
         )]
     );
 }
+
+#[test]
+fn a_lease_times_the_wait_for_a_device_apart_from_its_boot() {
+    let dir = tempfile::tempdir().unwrap();
+    let locks = DeviceLocks::new(dir.path());
+    let pool = plan(&krill(1), &runtimes(), &devices()).unwrap();
+    let timed = |ms| {
+        let mut boot = rec_for("simctl/bootstatus.json", RECORDED_UDID, KRILL_1);
+        boot.duration_ms = Some(ms);
+        boot
+    };
+    let shutdown = || rec_for("simctl/shutdown.json", RECORDED_UDID, KRILL_1);
+    let first = ReplayRunner::new(vec![shutdown(), timed(0), shutdown()]);
+    let second = ReplayRunner::new(vec![shutdown(), timed(100), shutdown()]);
+    let (first, second) = (Simctl::new(&first, None), Simctl::new(&second, None));
+    let poll = Duration::from_millis(10);
+
+    let a = kr_sim::lease(&first, &locks, &pool, "default", &holder("a"), poll, None).unwrap();
+    assert_eq!(a.waited(), Duration::ZERO, "the device was free");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let b = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            rx.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(400));
+            a.release().unwrap();
+        });
+        let mut rounds = 0;
+        kr_sim::lease_with_wait_notice(
+            &second,
+            &locks,
+            &pool,
+            "default",
+            &holder("b"),
+            poll,
+            None,
+            |busy| {
+                assert_eq!(busy.len(), 1);
+                assert_eq!(busy[0].0.name, "Krill-Verify-1");
+                if rounds == 0 {
+                    assert_eq!(busy[0].1.as_ref().unwrap().task, "a");
+                    tx.send(()).unwrap();
+                }
+                rounds += 1;
+            },
+        )
+        .unwrap()
+    });
+    assert!(b.waited() >= Duration::from_millis(400), "{:?}", b.waited());
+    assert!(b.boot() >= Duration::from_millis(100), "{:?}", b.boot());
+    assert!(b.boot() < Duration::from_millis(400), "{:?}", b.boot());
+    b.release().unwrap();
+}

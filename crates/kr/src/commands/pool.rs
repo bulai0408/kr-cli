@@ -1,16 +1,16 @@
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
-use jiff::Timestamp;
 use kr_config::{DEFAULT_DEVICE, ProjectConfig};
 use kr_events::{Event, EventKind, RunId};
 use kr_resource::Resource;
-use kr_sim::{DeviceLocks, LeaseHolder, Simctl};
+use kr_sim::{DeviceLocks, Simctl};
 use serde_json::json;
 
 use super::lock::{Finished, parse_held, run_command};
+use crate::lease::Request;
 use crate::{Ctx, Loaded, slots};
 use kr_resource::hold::Limits;
 
@@ -67,8 +67,6 @@ struct LeaseArgs {
     #[arg(last = true, required = true)]
     command: Vec<String>,
 }
-
-const LEASE_POLL: Duration = Duration::from_secs(2);
 
 pub fn run(ctx: &Ctx, args: PoolArgs) -> Result<ExitCode> {
     let loaded = ctx.load()?;
@@ -275,40 +273,12 @@ fn lease_and_run(
         .first()
         .filter(|_| by != "kind")
         .map_or(kind, |d| d.kind.as_str());
-    let holder = LeaseHolder {
-        project: Some(project.project.name.clone()),
-        task: task.clone(),
-        pid: std::process::id(),
-        started: Timestamp::now(),
-    };
     let locks = DeviceLocks::new(kr_sim::locks_dir(&loaded.state_dir));
-    let mut announced = false;
-    let mut notice = |device: &kr_sim::PoolDevice, current: Option<LeaseHolder>| {
-        if by == "kind" || announced {
-            return;
-        }
-        announced = true;
-        let udid = device.udid.as_deref().unwrap_or("missing");
-        if ctx.json {
-            eprintln!(
-                "{}",
-                json!({
-                    "waiting": "pool_device", "device": device.name, "udid": udid,
-                    "holder": current, "selection": selection,
-                })
-            );
-        } else {
-            let task = current.as_ref().map_or("unknown", |h| h.task.as_str());
-            eprintln!(
-                "waiting for pool device {} ({udid}): held by {task}; only this device was requested (see `kr queue sim`)",
-                device.name
-            );
-        }
-    };
+    let mut request = Request::new(kind, Some(selection.clone()));
     if by != "kind" {
         let device = &devices[0];
         if let Some(current) = device.udid.as_deref().and_then(|u| locks.holder(u)) {
-            notice(device, Some(current));
+            request.announce(ctx, &[(device, Some(current))]);
         }
     }
     let limits = Limits {
@@ -323,9 +293,8 @@ fn lease_and_run(
         )?
     };
     let taken = slots::take(ctx, loaded, runner, run_id, Resource::Sim, &task)?;
-    let booting = Instant::now();
-    let lease = match kr_sim::lease_with_wait_notice(
-        simctl, &locks, &devices, kind, &holder, LEASE_POLL, None, notice,
+    let lease = match crate::lease::lease(
+        ctx, loaded, run_id, simctl, &locks, &devices, request, &taken,
     ) {
         Ok(lease) => lease,
         Err(e) => {
@@ -344,12 +313,6 @@ fn lease_and_run(
             })
         );
     }
-    log.append(&Event::now(
-        run_id,
-        loaded.project(),
-        EventKind::SimLeased,
-        json!({ "device": lease.name(), "udid": lease.udid(), "task": task, "selection": selection, "boot_ms": booting.elapsed().as_millis() as u64 }),
-    ))?;
     let held_since = Instant::now();
     let mut held = parse_held(ctx.env_var("KR_HELD").unwrap_or(""));
     held.retain(|(r, _)| *r != Resource::Sim);
