@@ -121,10 +121,13 @@ Krill 该用 `--xctestrun`。让 kr 编出它的签名产物，要补下面这�
 - **项目负责产物对不对**：怎么签名、是否过期、缺不缺权限。`verify.sh` 仍在调用 kr 之前拒绝过期的构建，这段判断留着。
 - **kr 负责跑的是同一份产物**：
   - **指纹盖住这份 `.xctestrun` 运行时可能用到的全部文件**：
-    - `.xctestrun` 本身和它列出的产物（`DependentProductPaths`、测试包、被测 App）；
+    - `.xctestrun` 本身和它列出的产物（`DependentProductPaths`、测试包、被测 App、测试跑在里面的那个 App）；
     - 它各组环境变量里 `DYLD_FRAMEWORK_PATH`、`DYLD_LIBRARY_PATH` 等 dyld 变量指到的、落在产物目录下的框架与动态库。Xcode 把整个产物目录设成搜索路径，测试和 App 先从那里加载，没嵌进 App 的框架也不会列在产物里。协调者真跑出过一次：中途换掉这样一个框架，两份都通过，指纹没变。
     - 符号链接按指向的内容算。
     - 只有编译才用的（`.swiftmodule`、`.o`、`.a`、dSYM）不算，系统和 Xcode 自带的路径也不算。
+    - 不在范围内，变了 kr 看不出来：
+      - 测试按绝对路径，或按 `TEST_RUNNER_<VAR>` 传进去的路径自己读的文件。kr 不知道测试会读什么；
+      - 产物目录里 App 旁边的资源包（`X_X.bundle`）。Xcode 生成的 `resource_bundle_accessor.swift` 只在 App 和框架自己里面找，运行时用不到旁边那份；用得到的那份在 App 里，已经算了。
   - 按相对路径和内容算，产物搬到别处指纹不变。写进 `identity.products_hash`；`input_hash` 为 null，因为 kr 不知道它是从什么编出来的。开始时缺文件，或正在被写，直接报错，不跑。
   - 每份开始前核对每个文件的大小、修改时间和 `ctime`。对不上的才重算内容：内容相同就不算变（什么都没改的增量构建也会重写文件）。内容变了、被删掉或多出一个，这一份不跑，判 FAIL，写明「the test products changed during the run」和内容真变了的那个文件。kr 不替项目重编。这条是切份后才需要的：各份开始的时间不同，不核对就可能一半跑旧的、一半跑新的。
   - 每份的 `xcodebuild` 一退出就再核对一次，在写结论之前。跑的过程中内容变了或被删掉，这一份判 FAIL，它里面的测试都通过也一样：kr 分不清它跑的是不是开始时那份，就不能算证明过。写明「the test products changed while this part ran」和是哪个文件。

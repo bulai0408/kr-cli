@@ -60,6 +60,10 @@ struct Item {
     device: Option<String>,
     tests: Option<BTreeMap<String, u64>>,
     flaky: Vec<String>,
+    /// Why no test of it started, if none did.
+    not_run: Option<String>,
+    /// The error of kr itself that ended it, if one did.
+    kr_error: Option<String>,
     /// Tests that failed their rerun.
     failed_tests: Vec<String>,
     high_load: Option<String>,
@@ -246,6 +250,8 @@ fn draft(run_id: RunId, events: &[Event], run_dir: &Path) -> Draft {
                     device: f["device"].as_str().map(str::to_owned),
                     tests,
                     flaky: serde_json::from_value(f["flaky"].clone()).unwrap_or_default(),
+                    kr_error: f["kr_error"].as_str().map(str::to_owned),
+                    not_run: f["not_run"].as_str().map(str::to_owned),
                     failed_tests: Vec::new(),
                     high_load: f["high_load"].as_str().map(str::to_owned),
                     run_again: None,
@@ -414,6 +420,8 @@ fn markdown(d: &Draft) -> String {
     for i in &d.machine.items {
         let mut detail: Vec<String> = Vec::new();
         match &i.tests {
+            _ if i.kr_error.is_some() => detail.push(format!("{}, kr itself failed", i.kind)),
+            _ if i.not_run.is_some() => detail.push(format!("{}, did not run", i.kind)),
             Some(t) => {
                 let total: u64 = t.values().sum();
                 let mut parts = vec![format!("{total} tests")];
@@ -435,6 +443,10 @@ fn markdown(d: &Draft) -> String {
             i.name,
             detail.join(", ")
         ));
+        let error = i.kr_error.as_deref().and_then(|e| e.lines().next());
+        if let Some(why) = error.or(i.not_run.as_deref()) {
+            line(format!("  {why}"));
+        }
         for t in i.failed_tests.iter().take(3) {
             line(format!("  failed: {t}"));
         }

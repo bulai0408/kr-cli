@@ -220,6 +220,46 @@ fn an_item_that_started_but_never_ended_is_not_verified() {
 }
 
 #[test]
+fn an_item_without_the_result_of_a_test_says_why() {
+    let home = Home::empty();
+    let run = "01a14000-0000-7000-8000-000000000003";
+    let why = "no usable `iPad` simulator in the pool; run `kr pool sync` and `kr doctor`";
+    let end = |item: &str, more: serde_json::Value| {
+        let mut fields = serde_json::json!({
+            "item": item, "kind": "scenario", "passed": false, "duration_ms": 0,
+            "device": null, "tests": null, "flaky": [],
+        });
+        let more = more.as_object().unwrap().clone();
+        fields.as_object_mut().unwrap().extend(more);
+        event("2026-12-25T01:00:00Z", run, "item_end", fields)
+    };
+    // One without a device; one xcodebuild ended without the result of any test.
+    let nothing = serde_json::json!({ "passed": 0, "failed": 0, "flaky": 0, "skipped": 0 });
+    let events = [
+        end("ipad-layout", serde_json::json!({ "not_run": why })),
+        end(
+            "launch",
+            serde_json::json!({ "not_run": "timed out", "tests": nothing }),
+        ),
+        end(
+            "search",
+            serde_json::json!({ "kr_error": "the lane panicked\nat run.rs" }),
+        ),
+    ];
+    home.add_events("2026-12-25", &events);
+    let (code, out) = home.kr(&[], &["deliver"]);
+    assert_eq!(code, Some(0), "{out}");
+    for (item, why) in [("ipad-layout", why), ("launch", "timed out")] {
+        let says = format!("- FAIL {item} (scenario, did not run)\n  {why}\n");
+        assert!(out.contains(&says), "{out}");
+    }
+    // And one that kr itself lost.
+    let says = "- FAIL search (scenario, kr itself failed)\n  the lane panicked\n";
+    assert!(out.contains(says), "{out}");
+    assert!(!out.contains("exit code only"), "{out}");
+}
+
+#[test]
 fn an_unverified_result_is_listed_with_its_reason() {
     let home = Home::empty();
     let run = "01a14000-0000-7000-8000-000000000002";
