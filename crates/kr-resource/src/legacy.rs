@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, TryLockError};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
@@ -159,27 +159,29 @@ impl LegacyLock {
     /// Waits for the lock. `on_wait` is called once, with the current owner, if kr has
     /// to wait.
     pub fn acquire(&self, task: &str, on_wait: impl FnMut(Option<&Owner>)) -> Result<LegacyGuard> {
-        self.acquire_interruptible(task, on_wait, || None)
+        self.acquire_while(task, on_wait, || Ok(()))
     }
 
-    /// Like [`Self::acquire`], but removes the ticket promptly on a stop signal.
-    pub fn acquire_interruptible(
+    /// Like [`Self::acquire`], but calls `keep_waiting` as soon as it cannot take the
+    /// lock at once and then several times a second. An error from it ends the wait and
+    /// removes the ticket. Also called while another thread of this process waits for
+    /// the lock, when `on_wait` is not: nothing here blocks without it.
+    pub fn acquire_while(
         &self,
         task: &str,
         mut on_wait: impl FnMut(Option<&Owner>),
-        stop_signal: impl Fn() -> Option<i32>,
+        mut keep_waiting: impl FnMut() -> Result<()>,
     ) -> Result<LegacyGuard> {
-        let _one_at_a_time = ACQUIRING.lock().unwrap_or_else(|e| e.into_inner());
-        let check_stop = || -> Result<()> {
-            if let Some(signal) = stop_signal() {
-                bail!(
-                    "stopped by signal {signal} while waiting for the machine lock {}",
-                    self.lock_dir.display()
-                );
+        let _one_at_a_time = loop {
+            match ACQUIRING.try_lock() {
+                Ok(guard) => break guard,
+                Err(TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(TryLockError::WouldBlock) => {
+                    keep_waiting()?;
+                    std::thread::sleep(Duration::from_millis(50));
+                }
             }
-            Ok(())
         };
-        check_stop()?;
         if let Some(count) = held_map().get_mut(&self.lock_dir) {
             *count += 1;
             return Ok(self.guard(Kind::Shared));
@@ -212,7 +214,6 @@ impl LegacyLock {
         let start = Instant::now();
         let mut announced = false;
         loop {
-            check_stop()?;
             self.remove_dead_tickets();
             self.remove_stale_lock();
             let owner = self.owner();
@@ -248,7 +249,7 @@ impl LegacyLock {
             }
             let pause = Instant::now();
             while pause.elapsed() < self.poll {
-                check_stop()?;
+                keep_waiting()?;
                 std::thread::sleep(
                     self.poll
                         .saturating_sub(pause.elapsed())

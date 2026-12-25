@@ -250,7 +250,8 @@ pub struct LoadWait {
 }
 
 /// Reads the machine state until work may start (see [`Hardware::must_wait`]), sleeping
-/// `poll` between reads, at most `limit`. `on_busy` is called with each blocking reading.
+/// `poll` between reads, at most `limit`. `on_busy` is called with each blocking reading,
+/// `keep_waiting` several times a second between them; an error from it ends the wait.
 pub fn wait_for_load(
     runner: &dyn Runner,
     block_on_load: bool,
@@ -258,6 +259,7 @@ pub fn wait_for_load(
     poll: Duration,
     limit: Duration,
     mut on_busy: impl FnMut(&Hardware),
+    mut keep_waiting: impl FnMut() -> Result<()>,
 ) -> Result<LoadWait> {
     let start = Instant::now();
     let mut checks = 0;
@@ -279,6 +281,14 @@ pub fn wait_for_load(
                 timed_out: true,
             });
         }
-        std::thread::sleep(poll);
+        let pause = Instant::now();
+        loop {
+            keep_waiting()?;
+            let left = poll.saturating_sub(pause.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(100)));
+        }
     }
 }

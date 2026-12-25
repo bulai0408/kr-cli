@@ -195,7 +195,8 @@ struct DeviceWaitsOfKind {
     /// Per lease, so lanes that waited at the same time add up.
     waited_ms: u64,
     max_waited_ms: u64,
-    /// Waits with no lease after them: stopped, failed, or still going on.
+    /// Waits with no lease after them: stopped, failed, or still going on. Not those of
+    /// lanes that left because the run's other lanes had done the work.
     unfinished: usize,
     /// The fewest devices a lease that waited could choose from.
     candidates: Option<u64>,
@@ -740,6 +741,7 @@ struct WaitsOfKind {
     waited: Vec<u64>,
     started: usize,
     leased_after_wait: usize,
+    unneeded: usize,
     candidates: Option<u64>,
     capacity: u64,
 }
@@ -756,7 +758,7 @@ fn device_waits(runs: &[RunEvents]) -> DeviceWaits {
         for e in &r.events {
             let f = &e.fields;
             let (device, waited) = match e.kind {
-                EventKind::DeviceWait => (f["device"].as_str(), None),
+                EventKind::DeviceWait | EventKind::DeviceUnneeded => (f["device"].as_str(), None),
                 EventKind::SimLeased => {
                     let Some(ms) = device_wait_ms(e) else {
                         leases_without_wait_time += 1;
@@ -773,7 +775,10 @@ fn device_waits(runs: &[RunEvents]) -> DeviceWaits {
                 .or_default();
             k.capacity = k.capacity.max(capacity);
             let Some(ms) = waited else {
-                k.started += 1;
+                match e.kind {
+                    EventKind::DeviceUnneeded => k.unneeded += 1,
+                    _ => k.started += 1,
+                }
                 continue;
             };
             k.leases += 1;
@@ -811,7 +816,9 @@ fn device_waits(runs: &[RunEvents]) -> DeviceWaits {
                 waits,
                 waited_ms: k.waited.iter().sum(),
                 max_waited_ms: k.waited.iter().copied().max().unwrap_or(0),
-                unfinished: k.started.saturating_sub(k.leased_after_wait),
+                unfinished: k
+                    .started
+                    .saturating_sub(k.leased_after_wait + k.unneeded),
                 candidates: k.candidates,
                 suggestion,
             }

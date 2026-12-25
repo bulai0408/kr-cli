@@ -193,6 +193,7 @@ fn waiting_for_load_rechecks_until_it_drops() {
         Duration::ZERO,
         Duration::from_secs(60),
         |hw| seen.push(hw.load.one),
+        || Ok(()),
     )
     .unwrap();
     assert_eq!(seen, [30.0, 12.0]);
@@ -213,9 +214,32 @@ fn waiting_for_load_gives_up_after_the_limit() {
         Duration::from_millis(5),
         Duration::from_millis(1),
         |_| {},
+        || Ok(()),
     )
     .unwrap();
     assert!(wait.timed_out);
+}
+
+#[test]
+fn waiting_for_load_ends_between_readings_when_told_to() {
+    let runner = ReplayRunner::new(vec![sysctl(8, Some(4), 24, 30.0, 1, "Apple M3")]);
+    let mut calls = 0;
+    let start = std::time::Instant::now();
+    let ended = wait_for_load(
+        &runner,
+        true,
+        1.25,
+        Duration::from_secs(60),
+        Duration::from_secs(600),
+        |_| {},
+        || {
+            calls += 1;
+            anyhow::ensure!(calls < 3, "not needed any more");
+            Ok(())
+        },
+    );
+    assert_eq!(ended.unwrap_err().to_string(), "not needed any more");
+    assert!(start.elapsed() < Duration::from_secs(10));
 }
 
 fn full_runner() -> ReplayRunner {
@@ -323,6 +347,7 @@ fn by_default_only_critical_memory_pressure_blocks() {
         Duration::ZERO,
         Duration::from_secs(60),
         |_| {},
+        || Ok(()),
     )
     .unwrap();
     assert_eq!(wait.checks, 2, "waited for the pressure only");

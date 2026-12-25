@@ -218,6 +218,9 @@ pub fn existing_and_planned(
             })
             .collect();
         more.sort_by_key(|(n, _)| *n);
+        // Of two devices with one name, the first listed counts, as in `plan`: a name
+        // must always mean the same device.
+        more.dedup_by_key(|(n, _)| *n);
         let after = out
             .iter()
             .rposition(|d| d.kind == *kind_name)

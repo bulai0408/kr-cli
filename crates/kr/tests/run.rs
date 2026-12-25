@@ -574,6 +574,26 @@ fn a_long_enumeration_output_is_read_whole_not_just_its_tail() {
 impl Sample {
     /// Starts kr in the background, for tests that act while it runs.
     fn spawn(&self, recordings: &[Recording], args: &[&str]) -> std::process::Child {
+        self.spawn_env(recordings, args, &[])
+    }
+
+    fn spawn_env(
+        &self,
+        recordings: &[Recording],
+        args: &[&str],
+        env: &[(&str, String)],
+    ) -> std::process::Child {
+        self.command(recordings)
+            .args(args)
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    /// kr in the repo with `recordings`, one `build` and one `sim` slot.
+    fn command(&self, recordings: &[Recording]) -> std::process::Command {
         let dir = self.home.path().join(format!("replay-{}", rand_suffix()));
         std::fs::create_dir_all(&dir).unwrap();
         let files: Vec<String> = recordings
@@ -585,20 +605,16 @@ impl Sample {
                 p.display().to_string()
             })
             .collect();
-        std::process::Command::new(assert_cmd::cargo::cargo_bin("kr"))
-            .env_clear()
+        let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("kr"));
+        cmd.env_clear()
             .env("HOME", self.home.path())
             .env("NO_COLOR", "1")
             .env("KR_REPLAY", files.join(":"))
             .env("KR_APPLICATIONS", root().join("tests/fixtures/xcode/apps"))
             .env("KR_RESOURCES__BUILD", "1")
             .env("KR_RESOURCES__SIM", "1")
-            .current_dir(self.home.path().join("repo"))
-            .args(args)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap()
+            .current_dir(self.home.path().join("repo"));
+        cmd
     }
 
     fn event_count(&self) -> usize {
@@ -2956,6 +2972,22 @@ fn a_run_ends_without_waiting_for_a_device_it_no_longer_needs() {
     let events = s.events();
     let leases = events.iter().filter(|e| e["type"] == "sim_leased").count();
     assert_eq!(leases, 1);
+    // The second lane left while it waited, instead of taking the first one's device
+    // and slot afterwards only to give them back.
+    let slots = events
+        .iter()
+        .filter(|e| e["type"] == "slot_acquired" && e["fields"]["resource"] == "sim")
+        .count();
+    assert_eq!(slots, 1);
+    let (code, report) = s.kr(&[], &["report", "--json"]);
+    assert_eq!(code, Some(0), "{report}");
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    let kind = &report["device_waits"]["kinds"][0];
+    assert_eq!(
+        (&kind["leases"], &kind["unfinished"]),
+        (&1.into(), &0.into()),
+        "a wait that ended because the work was done is not unfinished: {kind}"
+    );
     for list in [
         s.pool().aside(kr_resource::Resource::Sim).unwrap(),
         s.pool()
@@ -2987,4 +3019,194 @@ fn a_run_uses_pool_devices_beyond_the_count_of_its_worktree() {
         end["fields"]["identity"]["device_type"], "iPhone 16 Pro",
         "{end}"
     );
+}
+
+/// Kills a process group when dropped, so that a deadlock fails the test instead of
+/// hanging it.
+struct Group(std::process::Child);
+
+impl Group {
+    fn spawn(cmd: &mut std::process::Command) -> Self {
+        use std::os::unix::process::CommandExt;
+        Self(cmd.process_group(0).spawn().unwrap())
+    }
+
+    /// The exit code, or `None` if it still runs after `limit`.
+    fn wait(&mut self, limit: std::time::Duration) -> Option<i32> {
+        let start = std::time::Instant::now();
+        while start.elapsed() < limit {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                return Some(status.code().unwrap_or(-1));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        None
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        // Reaped children are gone; their group ID may belong to someone else.
+        if matches!(self.0.try_wait(), Ok(None)) {
+            unsafe { libc::kill(-(self.0.id() as i32), libc::SIGKILL) };
+            let _ = self.0.wait();
+        }
+    }
+}
+
+const LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+impl Sample {
+    fn legacy_lock(&self) -> PathBuf {
+        self.home.path().join("native-build.lock")
+    }
+
+    /// The old machine-lock bridge, pointed at this test's directory.
+    fn bridge(&self) -> [(&'static str, String); 3] {
+        let queue = self.home.path().join("native-build.queue");
+        [
+            (
+                "KR_LEGACY__MACHINE_LOCK",
+                self.legacy_lock().display().to_string(),
+            ),
+            ("KR_LEGACY__QUEUE", queue.display().to_string()),
+            ("KR_LEGACY__POLL", "1s".to_owned()),
+        ]
+    }
+
+    /// An old script that holds the machine lock, runs `body` once `<home>/go` exists,
+    /// and gives the lock back.
+    fn old_script(&self, recordings: &[Recording], body: &str) -> Group {
+        let script = format!(
+            r#"mkdir "$LOCK" && echo "krill-e2e outer $$ 2026-10-16T00:00:00Z" > "$LOCK/owner"
+while [ ! -f "$HOME/go" ]; do sleep 0.05; done
+{body}
+status=$?
+rm "$LOCK/owner"; rmdir "$LOCK"
+exit $status"#
+        );
+        // `command` has the environment a nested kr needs.
+        let kr = self.command(recordings);
+        let mut sh = std::process::Command::new("sh");
+        sh.args(["-c", &script])
+            .env_clear()
+            .envs(kr.get_envs().filter_map(|(k, v)| Some((k, v?))))
+            .envs(self.bridge())
+            .env("PATH", "/bin:/usr/bin")
+            .env("LOCK", self.legacy_lock())
+            .env("KR", kr.get_program())
+            .current_dir(self.home.path().join("repo"));
+        let script = Group::spawn(&mut sh);
+        wait_until(|| self.legacy_lock().join("owner").exists());
+        script
+    }
+
+    fn go(&self) {
+        std::fs::write(self.home.path().join("go"), "").unwrap();
+    }
+
+    /// Tickets of waiters that stepped aside: the files' names and paths.
+    fn aside_files(&self) -> Vec<PathBuf> {
+        std::fs::read_dir(self.state().join("resources/sim/aside"))
+            .into_iter()
+            .flatten()
+            .map(|e| e.unwrap().path())
+            .collect()
+    }
+
+    fn device_waits(&self) -> usize {
+        if self.event_count() == 0 {
+            return 0;
+        }
+        let events = self.events();
+        events.iter().filter(|e| e["type"] == "device_wait").count()
+    }
+}
+
+fn wait_until(mut ready: impl FnMut() -> bool) {
+    let start = std::time::Instant::now();
+    while !ready() {
+        assert!(start.elapsed() < LIMIT, "timed out");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn lanes_that_wait_for_the_old_machine_lock_claim_no_device_its_holder_needs() {
+    let s = Sample::new();
+    let recs = with_an_ipad(&s);
+    let devices = [hold_device(&s, UDID_1), hold_device(&s, UDID_2)];
+    let mut run = Group::spawn(
+        s.command(&recs)
+            .args(["run", "launch", "settings"])
+            .envs(s.bridge())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()),
+    );
+    wait_until(|| s.device_waits() == 2);
+    // Which lane asks for the lock first is up to timing, so the script needs the
+    // devices of both. It holds the lock until it has had them.
+    let lease = |kind| format!(r#""$KR" pool lease --kind {kind} -- true"#);
+    let mut script = s.old_script(&recs, &format!("{} && {}", lease("iPad"), lease("default")));
+    drop(devices);
+    // Both lanes see their device and go for the lock.
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    s.go();
+    assert_eq!(
+        script.wait(LIMIT),
+        Some(0),
+        "deadlock: the script waits for a device a lane claims, the lanes for the script"
+    );
+    assert_eq!(run.wait(LIMIT), Some(0));
+    let ended = s
+        .events()
+        .iter()
+        .filter(|e| e["type"] == "item_end")
+        .count();
+    assert_eq!(ended, 2);
+}
+
+#[test]
+fn a_lane_stopped_while_it_waits_for_the_old_machine_lock_gets_its_place_back() {
+    let s = Sample::new();
+    let recs = on_both_devices();
+    let devices = [hold_device(&s, UDID_1), hold_device(&s, UDID_2)];
+    let mut run = Group::spawn(
+        s.command(&recs)
+            .args(["run", "settings"])
+            .envs(s.bridge())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()),
+    );
+    wait_until(|| s.device_waits() == 1);
+    let mut script = s.old_script(&[], "true");
+    drop(devices);
+    let idle = || {
+        let files = s.aside_files();
+        files.into_iter().find(|p| p.extension().unwrap() == "idle")
+    };
+    wait_until(|| idle().is_some());
+    // The wait counts as alive, however long it takes: the reservation starts when kr
+    // is gone, not when the ticket was last in the queue.
+    let ticket = idle().unwrap();
+    let long_ago = std::time::SystemTime::now() - 2 * kr_resource::RESERVATION;
+    let file = std::fs::File::options().write(true).open(&ticket).unwrap();
+    file.set_modified(long_ago).unwrap();
+    wait_until(|| std::fs::metadata(&ticket).unwrap().modified().unwrap() > long_ago);
+    unsafe { libc::kill(run.0.id() as i32, libc::SIGTERM) };
+    assert!(run.wait(LIMIT).is_some());
+    assert_eq!(s.aside_files(), [ticket], "the place stays reserved");
+    s.go();
+    assert_eq!(script.wait(LIMIT), Some(0));
+
+    let seen = s.event_count();
+    let (code, out) = s.kr(&recs, &["run", "settings"]);
+    assert_eq!(code, Some(0), "{out}");
+    let events = s.events();
+    let acquired = events[seen..]
+        .iter()
+        .find(|e| e["type"] == "slot_acquired" && e["fields"]["resource"] == "sim")
+        .unwrap();
+    assert_eq!(acquired["fields"]["resumed_place"], true, "{acquired}");
+    assert!(s.aside_files().is_empty());
 }

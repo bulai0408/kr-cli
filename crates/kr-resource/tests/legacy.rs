@@ -290,3 +290,49 @@ fn rewriting_the_owner_pid_never_leaves_a_partial_file() {
     });
     drop(guard);
 }
+
+#[test]
+fn a_thread_waiting_behind_another_one_of_its_process_is_asked_whether_to_go_on() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    // Held by a process that is alive and no ancestor.
+    let mut script = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let path = dir.path().join("native-build.lock");
+    std::fs::create_dir_all(&path).unwrap();
+    std::fs::write(path.join("owner"), format!("e2e s {} now\n", script.id())).unwrap();
+    let lock = bridge(dir.path());
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let first_waits = std::sync::atomic::AtomicBool::new(false);
+    use std::sync::atomic::Ordering::SeqCst;
+    std::thread::scope(|s| {
+        let first = s.spawn(|| {
+            let check = || {
+                first_waits.store(true, SeqCst);
+                anyhow::ensure!(!done.load(SeqCst), "stopped");
+                Ok(())
+            };
+            lock.acquire_while("lane-a", |_| {}, check).map(drop)
+        });
+        while !first_waits.load(SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut asked = 0;
+        let second = lock.acquire_while(
+            "lane-b",
+            |_| {},
+            || {
+                asked += 1;
+                anyhow::ensure!(asked < 3, "not needed any more");
+                Ok(())
+            },
+        );
+        assert_eq!(second.unwrap_err().to_string(), "not needed any more");
+        done.store(true, SeqCst);
+        assert!(first.join().unwrap().is_err());
+    });
+    script.kill().unwrap();
+    script.wait().unwrap();
+}

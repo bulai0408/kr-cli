@@ -69,7 +69,7 @@ pub fn take_with_device(
     request: &mut Request<'_>,
 ) -> Result<(Taken, Granted)> {
     let capacity = loaded.capacity(Resource::Sim, runner)?;
-    let (taken, device) = take_in(
+    let taken = take_in(
         ctx,
         loaded,
         runner,
@@ -78,8 +78,12 @@ pub fn take_with_device(
         Resource::Sim,
         capacity,
         task,
-        Some(request),
-    )?;
+        Some(&mut *request),
+    );
+    if taken.as_ref().is_err_and(|e| e.is::<Unneeded>()) {
+        request.gave_up(loaded, run_id, task)?;
+    }
+    let (taken, device) = taken?;
     Ok((taken, device.expect("a request gets its device")))
 }
 
@@ -143,18 +147,25 @@ fn try_take(
     })
 }
 
-/// Why a waiter should leave the queue: a stop signal, or its work is done. Only commands
-/// that catch stop signals (see kr_exec) see one here. The usual sender is an agent's tool
-/// timeout, and the agent asks again soon, so the place stays reserved.
-fn check_still_waiting(
-    ticket: &mut Option<Ticket>,
-    res: Resource,
-    request: Option<&Request<'_>>,
-) -> Result<()> {
-    if let Some(signal) = kr_exec::stop_signal() {
-        if let Some(ticket) = ticket.take() {
+/// The ticket of a task, from its first look at the queue until it has its slot. After a
+/// stop signal the place stays reserved, however the wait ends: the usual sender is an
+/// agent's tool timeout, and the agent asks again soon (ADR 0027).
+struct Place(Option<Ticket>);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        if kr_exec::stop_signal().is_some()
+            && let Some(ticket) = self.0.take()
+        {
             ticket.leave_reservation();
         }
+    }
+}
+
+/// Fails if a waiter should leave the queue: a stop signal, or its work is done. Only
+/// commands that catch stop signals (see kr_exec) see one here.
+fn check_still_waiting(res: Resource, request: Option<&Request<'_>>) -> Result<()> {
+    if let Some(signal) = kr_exec::stop_signal() {
         anyhow::bail!("stopped by signal {signal} while waiting for {res}");
     }
     if request.is_some_and(Request::is_unneeded) {
@@ -209,33 +220,33 @@ fn take_in(
     let mut announced = false;
     let mut orphans_checked: Option<Instant> = None;
     let mut device_wait = Duration::ZERO;
-    // Kept, with its place, while the task waits for a device.
-    let mut ticket: Option<Ticket> = None;
+    // Kept while the task waits for a device.
+    let mut place = Place(None);
     let (slot, device, legacy, sample) = loop {
         // Old scripts enter kr while holding the machine lock. Never occupy a slot
         // while waiting for that lock, or their nested kr can wait for our slot. Nor
         // claim a device then: the nested kr can need that too.
         let legacy = if heavy {
             let mut held_up = || {
-                if let Some(Err(e)) = ticket.as_mut().map(Ticket::stop_claiming) {
-                    tracing::warn!("cannot give up the claim to a device: {e:#}");
+                if let Some(ticket) = &mut place.0 {
+                    ticket.stop_claiming()?;
                 }
+                check_still_waiting(res, request.as_deref())
             };
             wait_for_load(ctx, loaded, runner, run_id, res, task, &mut held_up)?;
             machine_lock(ctx, loaded, run_id, res, task, &mut held_up)?
         } else {
             None
         };
-        let place = match &mut ticket {
-            Some(place) => place,
+        let ticket = match &mut place.0 {
+            Some(ticket) => ticket,
             none => none.insert(pool.enqueue(res, &holder)?),
         };
-        place.rejoin()?;
-        resumed |= place.resumed();
+        ticket.rejoin()?;
+        resumed |= ticket.resumed();
         let got = loop {
-            check_still_waiting(&mut ticket, res, request.as_deref())?;
-            let place = ticket.as_ref().expect("still waiting");
-            match try_take(pool, place, capacity, &holder, request.as_deref())? {
+            check_still_waiting(res, request.as_deref())?;
+            match try_take(pool, ticket, capacity, &holder, request.as_deref())? {
                 Got::NotYet => {}
                 got => break got,
             }
@@ -258,20 +269,20 @@ fn take_in(
             let request = request
                 .as_deref_mut()
                 .expect("only a request needs a device");
-            ticket.as_mut().expect("still waiting").step_aside()?;
+            ticket.step_aside()?;
             request.waits(ctx, loaded, run_id, task)?;
             loop {
-                check_still_waiting(&mut ticket, res, Some(request))?;
-                let place = ticket.as_ref().expect("still waiting");
-                if place.pick(|udid| request.is_free(udid))?.is_some() {
+                check_still_waiting(res, Some(request))?;
+                if ticket.pick(|udid| request.is_free(udid))?.is_some() {
                     break;
                 }
                 std::thread::sleep(POLL);
             }
-            device_wait += since.elapsed();
+            // At least what the events can show, so the lease is known to have waited.
+            device_wait += since.elapsed().max(Duration::from_millis(1));
             continue;
         };
-        ticket = None;
+        place.0 = None;
         let (slot, device) = *taken;
         if !heavy {
             break (slot, device, legacy, None);
@@ -426,14 +437,15 @@ pub fn concurrency(loaded: &Loaded) -> serde_json::Value {
 }
 
 /// Takes the old machine-wide lock too, if the bridge is configured (ADR 0009). Calls
-/// `held_up` if it has to wait for it.
+/// `held_up` over and over while it has to wait for it, also behind another lane of this
+/// run; an error from it ends the wait.
 fn machine_lock(
     ctx: &Ctx,
     loaded: &Loaded,
     run_id: RunId,
     res: Resource,
     task: &str,
-    held_up: &mut dyn FnMut(),
+    held_up: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Option<LegacyGuard>> {
     let legacy = &loaded.config.machine.legacy;
     let (Some(lock), Some(queue)) = (&legacy.machine_lock, &legacy.queue) else {
@@ -449,10 +461,9 @@ fn machine_lock(
         .with_history(loaded.state_dir.join("legacy-observations.json"));
     let start = Instant::now();
     let mut waited_for = None;
-    let guard = bridge.acquire_interruptible(
+    let guard = bridge.acquire_while(
         &format!("kr-{task}"),
         |owner| {
-            held_up();
             let who = owner.map_or_else(
                 || "unknown".to_owned(),
                 |o| format!("{} (pid {}, since {})", o.task, o.pid, o.started),
@@ -470,7 +481,7 @@ fn machine_lock(
                 );
             }
         },
-        kr_exec::stop_signal,
+        held_up,
     )?;
     loaded.events().append(&Event::now(
         run_id,
@@ -490,7 +501,7 @@ fn machine_lock(
 }
 
 /// Waits before taking locks while the machine is overloaded, and records it. Calls
-/// `held_up` if it has to wait.
+/// `held_up` over and over while it has to wait; an error from it ends the wait.
 #[allow(clippy::too_many_arguments)]
 fn wait_for_load(
     ctx: &Ctx,
@@ -499,13 +510,13 @@ fn wait_for_load(
     run_id: RunId,
     res: Resource,
     task: &str,
-    held_up: &mut dyn FnMut(),
+    held_up: &mut dyn FnMut() -> Result<()>,
 ) -> Result<()> {
     let log = loaded.events();
     let project = loaded.project();
     let max_wait = kr_config::parse_timeout(&loaded.config.machine.load.max_wait)
         .unwrap_or(kr_config::DEFAULT_TIMEOUT);
-    let mut first = true;
+    let (mut first, mut gave_up) = (true, false);
     let policy = &loaded.config.machine.load;
     let per_core = policy.per_core;
     let wait = kr_machine::wait_for_load(
@@ -519,7 +530,6 @@ fn wait_for_load(
                 return;
             }
             first = false;
-            held_up();
             let reason = hw.must_wait(policy.block, per_core).unwrap_or_default();
             let _ = log.append(&Event::now(
                 run_id,
@@ -538,10 +548,16 @@ fn wait_for_load(
             }
             suggest_remote(ctx, loaded);
         },
+        || {
+            let go_on = held_up();
+            gave_up = go_on.is_err();
+            go_on
+        },
     );
-    // Not knowing the load is no reason to hold work back.
     let wait = match wait {
         Ok(wait) => wait,
+        Err(e) if gave_up => return Err(e),
+        // Not knowing the load is no reason to hold work back.
         Err(e) => {
             tracing::warn!("cannot read the machine load ({e:#}); going ahead");
             return Ok(());

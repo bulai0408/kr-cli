@@ -115,6 +115,9 @@ pub enum EventKind {
     /// kind), device (the one device asked for by name or UDID, else null), candidates
     /// (how many devices would do).
     DeviceWait,
+    /// The wait a [`EventKind::DeviceWait`] began ended without a lease, because other
+    /// lanes of the run had done the work. Fields: resource, task, pid, kind, device.
+    DeviceUnneeded,
     /// A pool simulator was leased and booted. Fields: device, udid, kind, task, slot,
     /// candidates and `device_wait_ms` (0 if a device was free at once), `boot_ms` (the
     /// shutdown and boot alone); `kr pool lease` adds selection {by, value}.

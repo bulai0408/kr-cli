@@ -1222,3 +1222,101 @@ fn a_high_load_after_the_slot_gives_the_device_back_with_it() {
     assert_eq!(waits[0]["after_slot"], true);
     assert_eq!(repo.fields("sim_leased", "ui").len(), 1);
 }
+
+/// Recordings for one lease of the iPad, with a 1-minute load per reading.
+fn with_loads(repo: &Repo, loads: &[&str]) -> String {
+    let mut replay = repo.lease_replay(IPAD_1);
+    for (i, load) in loads.iter().enumerate() {
+        let mut r = kr_exec::read_recording(&fixture("sysctl/m3-imac.json")).unwrap();
+        let start = r.stdout.find("vm.loadavg:").unwrap();
+        let end = start + r.stdout[start..].find('\n').unwrap();
+        let line = format!("vm.loadavg: {{ {load} {load} {load} }}");
+        r.stdout.replace_range(start..end, &line);
+        let path = repo.home.path().join(format!("load-{i}.json"));
+        std::fs::write(&path, serde_json::to_string(&r).unwrap()).unwrap();
+        replay += &format!(":{}", path.display());
+    }
+    replay
+}
+
+/// Leases the iPad for this test, as another task would.
+fn hold_ipad(repo: &Repo) -> std::fs::File {
+    let sims = kr_sim::locks_dir(&repo.state());
+    std::fs::create_dir_all(&sims).unwrap();
+    let file = std::fs::File::create(sims.join(format!("{IPAD_1}.lock"))).unwrap();
+    file.lock().unwrap();
+    file
+}
+
+#[test]
+fn a_waiter_held_up_by_the_old_lock_lets_others_have_its_device() {
+    let repo = Repo::new();
+    let ipad = hold_ipad(&repo);
+    let lock = repo.home.path().join("native-build.lock");
+    let mut waiter = Child(
+        repo.process(repo.lease_replay(IPAD_1))
+            .env("KR_LEGACY__MACHINE_LOCK", &lock)
+            .env(
+                "KR_LEGACY__QUEUE",
+                repo.home.path().join("native-build.queue"),
+            )
+            .env("KR_LEGACY__POLL", "1s")
+            .args(["pool", "lease", "--task", "waiter", "--kind", "iPad"])
+            .args(["--", "touch", "waiter.ready"])
+            .spawn()
+            .unwrap(),
+    );
+    wait_until(|| repo.tasks("1", "device_waiters") == ["waiter"] && !lock.exists());
+    let mut old_script = Child(
+        std::process::Command::new("sleep")
+            .arg("120")
+            .spawn()
+            .unwrap(),
+    );
+    std::fs::create_dir(&lock).unwrap();
+    let owner = format!("krill-e2e s {} 2026-10-14T00:00:00Z\n", old_script.0.id());
+    std::fs::write(lock.join("owner"), owner).unwrap();
+    drop(ipad);
+    // It came later, but the waiter cannot use the device while the script runs.
+    let mut other = repo.spawn_lease(IPAD_1, "1", "other", &["--kind", "iPad"]);
+    wait_until(|| repo.ready("other"));
+    assert!(!repo.ready("waiter"));
+    repo.release("other");
+    ends(&mut other);
+    old_script.0.kill().unwrap();
+    old_script.0.wait().unwrap();
+    ends(&mut waiter); // takes over the dead script's lock
+    assert!(repo.ready("waiter"));
+}
+
+#[test]
+fn a_waiter_held_up_by_the_load_stays_alive_for_its_reservation() {
+    let repo = Repo::new();
+    let ipad = hold_ipad(&repo);
+    // Fine when it queues, too high when the device is free.
+    let _waiter = Child(
+        repo.process(with_loads(&repo, &["1.00", "99.00"]))
+            .env("KR_LOAD__BLOCK", "true")
+            .args(["pool", "lease", "--task", "waiter", "--kind", "iPad"])
+            .args(["--", "true"])
+            .spawn()
+            .unwrap(),
+    );
+    wait_until(|| repo.tasks("1", "device_waiters") == ["waiter"]);
+    drop(ipad);
+    let idle = || {
+        std::fs::read_dir(repo.state().join("resources/sim/aside"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().unwrap() == "idle")
+    };
+    wait_until(|| idle().is_some());
+    let ticket = idle().unwrap();
+    let long_ago = std::time::SystemTime::now() - 2 * kr_resource::RESERVATION;
+    let file = std::fs::File::options().write(true).open(&ticket).unwrap();
+    file.set_modified(long_ago).unwrap();
+    // Well before the next load reading.
+    let start = std::time::Instant::now();
+    wait_until(|| std::fs::metadata(&ticket).unwrap().modified().unwrap() > long_ago);
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+}

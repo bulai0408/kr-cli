@@ -1324,12 +1324,13 @@ impl<'scope, 'env, 'data> Executor for RealLanes<'scope, 'env, 'data> {
                 self.spawn(lane, move || Report::done(release(s, lane, held, ok)));
             }
             Action::GiveBack(lane) => {
-                self.held[lane].device = None;
-                let taken = self.held[lane]
-                    .taken
-                    .take()
-                    .expect("a lane gives back a slot");
-                let done = match slots::give_back(s.loaded, s.run_id, taken, Some(0)) {
+                let held = std::mem::take(&mut self.held[lane]);
+                let taken = held.taken.expect("a lane gives back a slot");
+                let device = held.device.map_or(Ok(()), |device| {
+                    device.give_back(s.loaded, s.run_id, &taken.task)
+                });
+                let back = slots::give_back(s.loaded, s.run_id, taken, Some(0));
+                let done = match device.and(back) {
                     Ok(()) => Done::Released(lane),
                     Err(e) => Done::Failed(lane, e),
                 };

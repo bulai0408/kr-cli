@@ -150,6 +150,16 @@ impl<'a> Request<'a> {
         ))
     }
 
+    /// Records that the task left while it waited for a device, because it no longer
+    /// needed one, if it had begun to wait.
+    pub fn gave_up(&self, loaded: &Loaded, run_id: RunId, task: &str) -> Result<()> {
+        if !self.recorded {
+            return Ok(());
+        }
+        let device = self.exact().map(|d| d.name.as_str());
+        record_unneeded(loaded, run_id, task, self.kind, device)
+    }
+
     /// Says at once that the one device asked for is taken, before the task queues.
     pub fn announce_if_exact_is_taken(&mut self, ctx: &Ctx) {
         let taken = |d: &PoolDevice| d.udid.as_deref().is_some_and(|u| !self.locks.is_free(u));
@@ -212,6 +222,24 @@ impl<'a> Request<'a> {
     }
 }
 
+fn record_unneeded(
+    loaded: &Loaded,
+    run_id: RunId,
+    task: &str,
+    kind: &str,
+    device: Option<&str>,
+) -> Result<()> {
+    loaded.events().append(&Event::now(
+        run_id,
+        loaded.project(),
+        EventKind::DeviceUnneeded,
+        json!({
+            "resource": "sim", "task": task, "pid": std::process::id(),
+            "kind": kind, "device": device,
+        }),
+    ))
+}
+
 /// A device reserved together with a `sim` slot, not booted yet. Dropping it frees the
 /// device untouched.
 #[derive(Debug)]
@@ -224,6 +252,15 @@ pub struct Granted {
 }
 
 impl Granted {
+    /// Frees the device untouched: the work of `task`, a lane of `kr run`, was done
+    /// before it could start.
+    pub fn give_back(self, loaded: &Loaded, run_id: RunId, task: &str) -> Result<()> {
+        if self.waited.is_zero() {
+            return Ok(());
+        }
+        record_unneeded(loaded, run_id, task, &self.kind, None)
+    }
+
     /// Boots the device for `task` in `slot` and records the lease.
     pub fn boot<'s>(
         self,

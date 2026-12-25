@@ -27,5 +27,6 @@
   sits in their running time.
 - Events: `sim_leased` has `device_wait_ms` and `boot_ms` (the boot alone). Without
   `device_wait_ms` the event is from kr 0.1.8 or older and `boot_ms` contains the wait.
-  `device_wait` is written when a wait starts. `slot_acquired` of a lease has
+  `device_wait` is written when a wait starts, `device_unneeded` when a lane of a run
+  left it because the other lanes had done the work. `slot_acquired` of a lease has
   `device_wait_ms` too, the part of its `waited_ms` spent waiting for a device.

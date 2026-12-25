@@ -740,9 +740,11 @@ impl Ticket {
     }
 
     /// Like [`Ticket::step_aside`], and gives up the claim too: the waiter is held up by
-    /// something else and could not use what it wants now.
+    /// something else and could not use what it wants now. Call it again and again while
+    /// that lasts, so that the waiter counts as alive.
     pub fn stop_claiming(&mut self) -> Result<()> {
-        self.move_to(self.pool.aside_dir(self.resource), "idle")
+        self.move_to(self.pool.aside_dir(self.resource), "idle")?;
+        self.touch()
     }
 
     /// Takes the place in the queue again.

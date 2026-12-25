@@ -320,6 +320,9 @@ fn a_lease_may_use_matching_devices_beyond_the_count_but_sync_does_not_change() 
     };
     add("Krill-Verify-10", &|_| {});
     add("Krill-Verify-4", &|_| {});
+    add("Krill-Verify-4", &|d| {
+        d.udid = "same name, listed later".into()
+    });
     // Not usable, or not of this kind.
     add("Krill-Verify-5", &|d| d.is_available = false);
     add("Krill-Verify-6", &|d| {
@@ -347,6 +350,8 @@ fn a_lease_may_use_matching_devices_beyond_the_count_but_sync_does_not_change() 
             "Krill-Verify-10"
         ]
     );
+    let fourth = found.iter().find(|d| d.name == "Krill-Verify-4").unwrap();
+    assert_eq!(fourth.udid.as_deref(), Some("UDID-Krill-Verify-4"));
     assert_eq!(names("iPad"), ["Krill-Verify-iPad-1"]);
     let planned = plan(&project, &runtimes(), &devices).unwrap();
     let planned: Vec<&str> = planned.iter().map(|d| d.name.as_str()).collect();
