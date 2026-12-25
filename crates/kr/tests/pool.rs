@@ -415,6 +415,26 @@ fn pool_lease_selects_a_free_device_by_name_or_udid() {
     }
 }
 
+/// A child that fails shows only as a timeout here, so say what the children said.
+impl Drop for Repo {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        for entry in std::fs::read_dir(self.home.path().join("repo"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let path = entry.path();
+            if path.extension().is_some_and(|x| x == "log") {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                eprintln!("--- {}\n{text}", path.display());
+            }
+        }
+    }
+}
+
 fn wait_until(mut ready: impl FnMut() -> bool) {
     let start = std::time::Instant::now();
     while !ready() {

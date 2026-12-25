@@ -222,7 +222,7 @@ fn take_in(
                 }
             };
             wait_for_load(ctx, loaded, runner, run_id, res, task, &mut held_up)?;
-            machine_lock(ctx, loaded, run_id, task, &mut held_up)?
+            machine_lock(ctx, loaded, run_id, res, task, &mut held_up)?
         } else {
             None
         };
@@ -431,6 +431,7 @@ fn machine_lock(
     ctx: &Ctx,
     loaded: &Loaded,
     run_id: RunId,
+    res: Resource,
     task: &str,
     held_up: &mut dyn FnMut(),
 ) -> Result<Option<LegacyGuard>> {
@@ -476,6 +477,8 @@ fn machine_lock(
         loaded.project(),
         EventKind::MachineLock,
         json!({
+            "resource": res,
+            "task": task,
             "lock": lock,
             "waited_ms": start.elapsed().as_millis() as u64,
             "waited_for": waited_for,

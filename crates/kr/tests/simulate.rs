@@ -501,3 +501,43 @@ fn a_wait_for_a_device_is_replayed_but_not_simulated_as_boot_time() {
     assert_ne!(fast.0, waited.0, "the replay has the wait");
     assert_eq!(fast.1, waited.1, "the simulated setting does not");
 }
+
+#[test]
+fn the_old_lock_given_back_while_waiting_for_a_device_is_not_replayed_as_held() {
+    // A lease takes the old lock at minute 0, gives it back to wait for a device, and
+    // takes it again with its slot at minute 20 for 5 minutes. A build at minute 1 can
+    // only have waited for those 5 minutes in the replay: 4 of them, not 24.
+    let run = "01a1d000-0000-7000-8000-0000000000aa";
+    let event = |minute: u64, kind: &str, fields: serde_json::Value| {
+        serde_json::json!({
+            "ts": format!("2026-11-01T00:{minute:02}:00Z"), "run_id": run,
+            "project": "Conflux", "type": kind, "fields": fields,
+        })
+        .to_string()
+            + "\n"
+    };
+    let lock = serde_json::json!({
+        "resource": "sim", "task": "ui", "waited_ms": 0,
+        "held_by_ancestor": false, "shared_in_process": false,
+    });
+    let text = event(
+        0,
+        "queue_start",
+        serde_json::json!({ "resource": "sim", "task": "ui", "capacity": 1 }),
+    ) + &event(0, "machine_lock", lock.clone())
+        + &request("build", "b", 1, 0, 5, true)
+        + &event(20, "machine_lock", lock)
+        + &event(
+            20,
+            "slot_acquired",
+            serde_json::json!({ "resource": "sim", "task": "ui", "waited_ms": 1_200_000, "device_wait_ms": 1_200_000 }),
+        )
+        + &event(
+            25,
+            "slot_released",
+            serde_json::json!({ "resource": "sim", "task": "ui", "held_ms": 300_000 }),
+        );
+    let v =
+        Home::with_events("2026-11-01", &text).json(&["simulate", "--build", "1", "--since", NOV1]);
+    assert_ms(&v["calibration"]["replayed"]["queued_ms"], 4.0 * 60.0);
+}

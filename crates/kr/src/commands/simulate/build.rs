@@ -179,8 +179,18 @@ fn requests(events: &[kr_events::Event]) -> (Vec<Request>, usize) {
                 if e.fields["held_by_ancestor"] != true
                     && e.fields["shared_in_process"] != true =>
             {
-                if let Some((_, o)) = open.iter_mut().find(|((run, _, _), o)| {
-                    *run == e.run_id && o.lock.is_none() && o.acquired.is_none()
+                // A task can give the lock back and take it again before it gets its slot
+                // (ADR 0025, 0034): the last time counts. Events of kr 0.1.8 or older do
+                // not name the task; there the first time counts.
+                let k = key(e);
+                let named = e.fields["task"].is_string();
+                if let Some((_, o)) = open.iter_mut().find(|(ok, o)| {
+                    let same = if named {
+                        *ok == k
+                    } else {
+                        ok.0 == e.run_id && o.lock.is_none()
+                    };
+                    same && o.acquired.is_none()
                 }) {
                     o.lock = Some(e.ts);
                 }

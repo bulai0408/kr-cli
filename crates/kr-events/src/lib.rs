@@ -69,8 +69,9 @@ pub enum EventKind {
     LoadWait,
     /// The load check passed. Fields: resource, task, `waited_ms`, `checks`, `timed_out`.
     LoadOk,
-    /// The old machine-wide lock was taken (ADR 0009). Fields: `waited_ms`, owner it
-    /// waited for.
+    /// The old machine-wide lock was taken (ADR 0009). Fields: resource and task it was
+    /// taken for (not from kr 0.1.8 or older), `waited_ms`, owner it waited for. A task
+    /// that gives it back before it got a slot (ADR 0025, 0034) writes it again.
     MachineLock,
     /// A build was skipped: its inputs match its last successful build. Fields: job, hash.
     BuildCacheHit,
