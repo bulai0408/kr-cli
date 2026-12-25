@@ -106,7 +106,17 @@ pub enum EventKind {
     Rerun,
     /// A filter passed the static check but selected nothing on the device.
     FilterMismatch,
-    /// A pool simulator was leased and booted. Fields: device, udid, `boot_ms`.
+    /// A task holds a `sim` slot and every pool device that would do is taken; written
+    /// once, when the wait starts, so a waiter that is killed leaves a trace too. Fields:
+    /// resource (`sim`), task, pid, slot, kind (device kind), device (the one device
+    /// asked for by name or UDID, else null), candidates (how many devices would do).
+    DeviceWait,
+    /// A pool simulator was leased and booted. Fields: device, udid, kind, task, slot,
+    /// candidates and `device_wait_ms` (0 if a device was free at once), `boot_ms` (the
+    /// shutdown and boot alone); `kr pool lease` adds selection {by, value}.
+    ///
+    /// Events without `device_wait_ms` are from kr 0.1.8 or older: their `boot_ms` also
+    /// contains the wait for a device ([`Event::boot_ms`]).
     SimLeased,
     /// A leased simulator was shut down and freed. Fields: device, udid, `held_ms`.
     SimReleased,
@@ -210,6 +220,13 @@ impl Event {
             kind,
             fields,
         }
+    }
+
+    /// The boot time of a [`EventKind::SimLeased`], or `None` when an older kr mixed the
+    /// wait for the device into it.
+    pub fn boot_ms(&self) -> Option<u64> {
+        self.fields["device_wait_ms"].as_u64()?;
+        self.fields["boot_ms"].as_u64()
     }
 }
 

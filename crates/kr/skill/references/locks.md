@@ -20,6 +20,11 @@ Unknown targets exit 2: use `kr pool status`. Waiting for a device still holds a
 slot, keeping load -> legacy lock -> sim slot -> device lock order (ADR 0023).
 With --json, lease notices go to stderr with selection {by: name|udid|kind, value};
 sim_leased/sim_released events carry fields.selection. Child stdout stays unchanged.
+A task that waits for a device says so on stderr (`{"waiting": "pool_device", ...}`),
+for a kind as well as for one device. `kr queue sim` marks it `WAITING FOR ...`
+(`--json`: `waiting_for_device`). `kr report` counts the wait as queued, lists it
+under "Device waits", and says what to change when a kind or a named device is often
+waited for: raise `count`, or lease with --kind instead of naming the device.
 
 `kr lock build --compilation-cache --task <t> -- <xcodebuild …>` compiles through the
 project's shared compilation cache (ADR 0013, 0028): kr writes an xcconfig with the

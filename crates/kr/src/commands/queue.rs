@@ -37,6 +37,7 @@ pub fn run(ctx: &Ctx, args: QueueArgs) -> Result<ExitCode> {
     let runner = ctx.runner()?;
     let events = log.read_since(Timestamp::UNIX_EPOCH)?;
     let load_waits = load_waits(&events);
+    let device_waits = device_waits(&events);
     let hardware = if load_waits.iter().any(|e| {
         resources
             .iter()
@@ -50,6 +51,9 @@ pub fn run(ctx: &Ctx, args: QueueArgs) -> Result<ExitCode> {
     for res in resources {
         let status = pool.status(res, loaded.capacity(res, runner.as_ref())?)?;
         let mut v = view(&status, avg_hold(&log, res), now);
+        if res == Resource::Sim {
+            mark_device_waits(&mut v, &device_waits, now);
+        }
         v["load_waiters"] = json!(
             load_waits
                 .iter()
@@ -126,6 +130,45 @@ fn load_waits(events: &[Event]) -> Vec<&Event> {
         .collect();
     waits.sort_by_key(|e| e.ts);
     waits
+}
+
+/// The `device_wait` events of holders that have no device yet, by run and slot.
+fn device_waits(events: &[Event]) -> Vec<&Event> {
+    let mut pending = BTreeMap::new();
+    for event in events {
+        let key = (event.run_id, event.fields["slot"].as_u64());
+        match event.kind {
+            EventKind::DeviceWait => {
+                pending.insert(key, event);
+            }
+            EventKind::SimLeased => {
+                pending.remove(&key);
+            }
+            EventKind::SlotReleased if event.fields["resource"] == "sim" => {
+                pending.remove(&key);
+            }
+            _ => {}
+        }
+    }
+    pending.into_values().collect()
+}
+
+/// Adds `waiting_for_device` to the holders: null, or what the holder waits for while it
+/// holds the slot. A wait left by a kr that was killed matches no holder, since the slot
+/// has another pid by then or is free.
+fn mark_device_waits(view: &mut Value, waits: &[&Event], now: Timestamp) {
+    for holder in view["holders"].as_array_mut().into_iter().flatten() {
+        let wait = waits
+            .iter()
+            .find(|e| e.fields["pid"] == holder["pid"] && e.fields["slot"] == holder["slot"]);
+        holder["waiting_for_device"] = json!(wait.map(|e| {
+            json!({
+                "kind": e.fields["kind"],
+                "device": e.fields["device"],
+                "waited_seconds": since(now, e.ts).as_secs(),
+            })
+        }));
+    }
 }
 
 /// Mean hold time of the last releases of `res` in the past 7 days.
@@ -245,6 +288,13 @@ fn print_human(v: &Value) {
     if !waiters.is_empty() {
         line += &format!(", {} waiting", waiters.len());
     }
+    let deviceless = holders
+        .iter()
+        .filter(|h| h["waiting_for_device"].is_object())
+        .count();
+    if deviceless > 0 {
+        line += &format!(", {deviceless} of the holders waiting for a device");
+    }
     if !v["avg_hold_seconds"].is_null() {
         line += &format!(", avg hold {}", secs(&v["avg_hold_seconds"]));
     }
@@ -269,8 +319,21 @@ fn print_human(v: &Value) {
         } else {
             String::new()
         };
+        let wait = &h["waiting_for_device"];
+        let device = if wait.is_null() {
+            String::new()
+        } else {
+            let what = wait["device"].as_str().map_or_else(
+                || format!("a `{}` device", wait["kind"].as_str().unwrap_or("?")),
+                |name| format!("device {name}"),
+            );
+            format!(
+                " · WAITING FOR {what} for {}",
+                secs(&wait["waited_seconds"])
+            )
+        };
         println!(
-            "  slot {}  {who} · {}{stall}{orphan}",
+            "  slot {}  {who} · {}{device}{stall}{orphan}",
             h["slot"],
             secs(&h["held_seconds"])
         );

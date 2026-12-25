@@ -15,6 +15,8 @@ Same commit again: 0 runs of a task on a clean commit it had passed on · 0s run
 
 Reclaimed slots: none (no holder went over its stall or hold limit)
 
+Device waits: none recorded
+
 Rework: 1 round (runs of an item after it failed or was unverified)
   modules: 2 runs, 2 failed, last fail
 

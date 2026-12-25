@@ -15,4 +15,14 @@
 - `kr queue`: each holder has `held_seconds`, `stall_after_seconds`,
   `max_hold_seconds` (null when off), `no_progress_seconds` (null before kr sampled
   it) and `suspected_stall` (no CPU progress for 2 minutes, or half its stall limit).
-- `kr report`: `reclaimed_slots` {count, stall, max_hold, by_waiter, held_ms, slots}.
+  A `sim` holder also has `waiting_for_device`: null, or {kind, device, waited_seconds}
+  while it has no device yet; `device` is null when any device of the kind will do.
+- `kr report`: `reclaimed_slots` {count, stall, max_hold, by_waiter, held_ms, slots};
+  `device_waits` {min_wait_ms, leases_without_wait_time, kinds: [{project, kind, device,
+  leases, waits, waited_ms, max_waited_ms, unfinished, candidates, suggestion}]}. The
+  waits are part of `queued_ms`; `time` and each run also have `device_wait_ms`.
+  `leases_without_wait_time` are leases by kr 0.1.8 or older, whose wait is unknown and
+  sits in their running time.
+- Events: `sim_leased` has `device_wait_ms` and `boot_ms` (the boot alone). Without
+  `device_wait_ms` the event is from kr 0.1.8 or older and `boot_ms` contains the wait.
+  `device_wait` is written when a wait starts.

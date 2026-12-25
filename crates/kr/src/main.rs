@@ -8,6 +8,7 @@ mod ctx;
 mod git_head;
 mod hold;
 mod invocations;
+mod lease;
 mod output;
 mod selection;
 mod selection_history;

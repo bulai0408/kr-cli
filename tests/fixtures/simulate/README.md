@@ -13,6 +13,10 @@ kr 在 Krill 上跑的 default 门禁，运行 ID `01a13972-e967-759e-b387-d49fb
 | `sim_leased`、`sim_released` | `device`、`task`、`boot_ms` / `held_ms` |
 | `item_start`、`item_end`（只留有 `device` 的项） | `item`、`kind`、`device`、`passed`、`duration_ms` |
 
+这份数据是旧版 kr 写的，`sim_leased` 没有 `device_wait_ms`，`boot_ms` 里混着等池设备的时间（#108）。
+回放这次运行时照用：通道从拿到名额到开始跑，确实花了这么久。模拟别的设置时只在没有新事件时才用，
+取中位数。
+
 实测：第一个模拟器项开始（08:35:54）到最后一个结束（09:21:52）共 46.0 分钟。通道按
 default、iPad、default 拿到槽位（当时由线程竞争决定）。
 

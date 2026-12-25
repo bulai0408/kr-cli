@@ -263,9 +263,22 @@ pub struct Lease<'a> {
     device: PoolDevice,
     udid: String,
     lock: Option<File>,
+    waited: Duration,
+    boot: Duration,
 }
 
 impl Lease<'_> {
+    /// How long every candidate was taken before this one was free; zero if one was
+    /// free at once.
+    pub fn waited(&self) -> Duration {
+        self.waited
+    }
+
+    /// How long the shutdown and the boot took, without the wait for the device.
+    pub fn boot(&self) -> Duration {
+        self.boot
+    }
+
     pub fn udid(&self) -> &str {
         &self.udid
     }
@@ -309,10 +322,20 @@ pub fn lease<'a>(
     poll: Duration,
     wait: Option<Duration>,
 ) -> Result<Lease<'a>> {
-    lease_with_wait_notice(simctl, locks, pool, kind, holder, poll, wait, |_, _| {})
+    lease_with_wait_notice(simctl, locks, pool, kind, holder, poll, wait, |_| {})
 }
 
-/// Like [`lease`], with a notice for each busy candidate while waiting.
+/// A candidate someone else leases, and who (if its lock file says).
+pub type Busy<'p> = (&'p PoolDevice, Option<LeaseHolder>);
+
+/// The devices of `pool` a lease of `kind` can take.
+pub fn candidates<'p>(pool: &'p [PoolDevice], kind: &str) -> Vec<&'p PoolDevice> {
+    pool.iter()
+        .filter(|d| d.kind == kind && d.udid.is_some() && d.issue.is_none())
+        .collect()
+}
+
+/// Like [`lease`]. Calls `notice` with all candidates each time it finds them all taken.
 #[allow(clippy::too_many_arguments)]
 pub fn lease_with_wait_notice<'a>(
     simctl: &'a Simctl<'a>,
@@ -322,32 +345,38 @@ pub fn lease_with_wait_notice<'a>(
     holder: &LeaseHolder,
     poll: Duration,
     wait: Option<Duration>,
-    mut notice: impl FnMut(&PoolDevice, Option<LeaseHolder>),
+    mut notice: impl FnMut(&[Busy<'_>]),
 ) -> Result<Lease<'a>> {
-    let candidates: Vec<&PoolDevice> = pool
-        .iter()
-        .filter(|d| d.kind == kind && d.udid.is_some() && d.issue.is_none())
-        .collect();
+    let candidates = candidates(pool, kind);
     if candidates.is_empty() {
         bail!("the pool has no usable {kind} simulator; run `kr pool sync` and `kr doctor`");
     }
     let start = Instant::now();
+    let mut waited = Duration::ZERO;
     loop {
         for device in &candidates {
             let udid = device.udid.as_deref().expect("filtered above");
             if let Some(lock) = locks.try_lock(udid, holder)? {
-                let lease = Lease {
+                let booting = Instant::now();
+                let mut lease = Lease {
                     simctl,
                     device: (*device).clone(),
                     udid: udid.to_owned(),
                     lock: Some(lock),
+                    waited,
+                    boot: Duration::ZERO,
                 };
                 simctl.shutdown(udid)?;
                 simctl.boot(udid)?;
+                lease.boot = booting.elapsed();
                 return Ok(lease);
             }
-            notice(device, locks.holder(udid));
         }
+        let busy: Vec<Busy> = candidates
+            .iter()
+            .map(|d| (*d, d.udid.as_deref().and_then(|u| locks.holder(u))))
+            .collect();
+        notice(&busy);
         if wait.is_some_and(|w| start.elapsed() >= w) {
             bail!(
                 "no free {kind} simulator after {:?}; all {} are leased",
@@ -356,6 +385,7 @@ pub fn lease_with_wait_notice<'a>(
             );
         }
         std::thread::sleep(poll);
+        waited = start.elapsed();
     }
 }
 
