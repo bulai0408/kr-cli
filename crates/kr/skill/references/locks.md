@@ -16,8 +16,13 @@ Use `kr pool lease --name Krill-Verify-1 -- <command>` or `--udid <UDID>` to wai
 for exactly one project pool device. --name, --udid and explicit --kind conflict;
 without them, kind defaults to `default`. A busy target never falls back to another
 device. Notices name the device, UDID and holder task; `kr queue` tasks show the target.
-Unknown targets exit 2: use `kr pool status`. Waiting for a device still holds a sim
-slot, keeping load -> legacy lock -> sim slot -> device lock order (ADR 0023).
+Unknown targets exit 2: use `kr pool status`.
+A lease by kind uses every healthy pool device of that kind on this Mac, also those
+beyond this worktree's `count`; `count` only says how many `kr pool sync` creates.
+Prefer it: name a device only when the task needs that very one.
+kr takes the slot and the device together. While no device that would do is to be had,
+the task holds nothing, others use the slot, and it keeps its place; devices go to
+waiting tasks in the order they came (ADR 0034). The same goes for `kr run`/`kr gate`.
 With --json, lease notices go to stderr with selection {by: name|udid|kind, value};
 sim_leased/sim_released events carry fields.selection. Child stdout stays unchanged.
 A task that waits for a device says so on stderr (`{"waiting": "pool_device", ...}`),

@@ -26,7 +26,8 @@ enum PoolCommand {
     Status,
     /// Create the pool devices that do not exist yet. Never deletes or changes others.
     Sync(SyncArgs),
-    /// Take a `sim` slot, lease and boot a pool device, run a command, then shut it down.
+    /// Take a `sim` slot with a pool device, boot it, run a command, then shut it down.
+    /// Waiting for a device holds no slot.
     /// The command gets KR_SIM_UDID and KR_SIM_NAME.
     /// With --json, lease notices go to stderr; command stdout and exit code pass through.
     Lease(LeaseArgs),
@@ -42,7 +43,8 @@ struct SyncArgs {
 
 #[derive(Debug, Args)]
 struct LeaseArgs {
-    /// Device kind from [simulators.devices]. Default: `default`. Conflicts with --name/--udid.
+    /// Device kind from [simulators.devices]: any healthy pool device of it, also beyond
+    /// `count`. Default: `default`. Conflicts with --name/--udid.
     #[arg(long, conflicts_with_all = ["name", "udid"])]
     kind: Option<String>,
 
