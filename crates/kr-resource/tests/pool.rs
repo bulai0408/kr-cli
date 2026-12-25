@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use jiff::Timestamp;
+use kr_resource::hold::{Progress, Sample};
 use kr_resource::{Holder, Pool, RESERVATION, Resource, Turn, Wants, estimate_waits};
 
 fn holder(task: &str) -> Holder {
@@ -71,6 +73,96 @@ fn an_acquired_slot_shows_its_holder_until_dropped() {
     drop(slot);
     assert!(pool.status(Resource::Build, 1).unwrap().holders.is_empty());
     assert!(!pool.is_held(Resource::Build, 1));
+}
+
+/// Runs `write` over and over while `read` looks from other threads. Returns how often
+/// `read` said no. `write` must not panic: the readers would go on for good.
+fn misreads(mut write: impl FnMut(usize), read: impl Fn() -> bool + Sync) -> usize {
+    let done = AtomicBool::new(false);
+    let missed = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    if !read() {
+                        missed.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+        (0..3000).for_each(&mut write);
+        done.store(true, Ordering::Relaxed);
+    });
+    missed.into_inner()
+}
+
+#[test]
+fn the_record_of_a_held_slot_is_whole_whenever_it_is_read() {
+    // #150: a nested kr that found no holder queued behind its own ancestor for good.
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::new(dir.path());
+    let mut slot = pool
+        .try_acquire(Resource::Build, 1, &holder("outer"))
+        .unwrap()
+        .unwrap();
+    // The command can run before anything about it is recorded: its kr is known already.
+    let pid = |h: Option<Holder>| h.map(|h| h.pid);
+    assert_eq!(
+        pid(pool.holder(Resource::Build, 1)),
+        Some(std::process::id())
+    );
+    let now = Timestamp::now();
+    let missed = misreads(
+        |i| {
+            // Records get longer and shorter as processes come and go.
+            let sample = Sample {
+                pids: Vec::new(),
+                cpu: 0,
+                ids: vec![7; if i % 2 == 0 { 1 } else { 2000 }],
+            };
+            slot.set_progress(Progress { sample, at: now }).unwrap();
+        },
+        || pid(pool.holder(Resource::Build, 1)) == Some(std::process::id()),
+    );
+    assert_eq!(missed, 0, "reads without a whole record");
+}
+
+#[test]
+fn looking_at_a_free_slot_does_not_make_it_look_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::new(dir.path());
+    drop(pool.try_acquire(Resource::Build, 1, &holder("done")));
+    let looks_free = || !pool.is_held(Resource::Build, 1);
+    let missed = misreads(
+        |_| {
+            looks_free();
+        },
+        looks_free,
+    );
+    assert_eq!(missed, 0);
+}
+
+#[test]
+fn the_ticket_of_a_waiter_is_whole_while_it_takes_its_place_back() {
+    // A waiter whose ticket cannot be read is left out, and later ones go first.
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::new(dir.path());
+    let a = from("a", "/wt/1");
+    let mut ticket = Some(pool.enqueue(Resource::Build, &a).unwrap());
+    let queue = dir.path().join("build/queue");
+    let file = std::fs::read_dir(queue).unwrap().next().unwrap();
+    let file = file.unwrap().path();
+    let missed = misreads(
+        |_| {
+            if let Some(ticket) = ticket.take() {
+                ticket.leave_reservation();
+            }
+            ticket = pool.enqueue(Resource::Build, &a).ok();
+        },
+        || std::fs::read(&file).is_ok_and(|b| serde_json::from_slice::<Holder>(&b).is_ok()),
+    );
+    assert!(ticket.unwrap().resumed());
+    assert_eq!(missed, 0, "reads without a whole ticket");
 }
 
 #[test]

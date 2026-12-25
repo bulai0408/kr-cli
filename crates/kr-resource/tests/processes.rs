@@ -30,8 +30,9 @@ fn leave_orphan(dir: &std::path::Path, pgid: u32) {
     h.pid = 999_999;
     h.child_pid = Some(pgid);
     std::fs::create_dir_all(dir.join("build")).unwrap();
+    std::fs::write(dir.join("build/slot-1.lock"), "").unwrap();
     std::fs::write(
-        dir.join("build/slot-1.lock"),
+        dir.join("build/slot-1.json"),
         serde_json::to_vec(&h).unwrap(),
     )
     .unwrap();
@@ -133,8 +134,9 @@ fn leave_stale_record(dir: &std::path::Path, pgid: u32, extra: serde_json::Value
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
     std::fs::create_dir_all(dir.join("light")).unwrap();
+    std::fs::write(dir.join("light/slot-1.lock"), "").unwrap();
     std::fs::write(
-        dir.join("light/slot-1.lock"),
+        dir.join("light/slot-1.json"),
         serde_json::to_vec(&record).unwrap(),
     )
     .unwrap();

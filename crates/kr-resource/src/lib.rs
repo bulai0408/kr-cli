@@ -4,12 +4,19 @@
 //! Layout under the pool root (`<state dir>/resources`):
 //!
 //! ```text
-//! <resource>/slot-<N>.lock       held with File::try_lock; content = holder JSON
+//! <resource>/slot-<N>.lock       held with File::try_lock; always empty
+//! <resource>/slot-<N>.json       the holder record of whoever has that lock
 //! <resource>/queue/<ns>-<pid>-<seq>.json  one ticket per waiter, locked by its owner
 //! <resource>/aside/<same name>.json       a waiter that needs more than a slot, e.g. a
 //!                                         pool device, and cannot get that now
 //! <resource>/aside/<same name>.idle       the same, held up by the load or the old lock
 //! ```
+//!
+//! Records and tickets are replaced as a whole, by a rename, so a reader finds a whole one
+//! or none (#150). A held slot without a record is changing hands right now: its holder
+//! writes the record before it starts anything, and removes it when it is done. (After a
+//! killed kr, the old record is there for that moment instead.) Only whoever has the lock
+//! writes or removes the record.
 //!
 //! A waiter in `aside` holds nothing and nobody waits behind it for a slot (ADR 0034).
 //! Its ticket moves back under the same name, so to the same place, once one of the
@@ -24,10 +31,10 @@
 //! touches its ticket on every poll, so the file's modification time says when it
 //! was last alive.
 //!
-//! The command kr runs under a slot gets its own process group, recorded in the slot
-//! file. If kr is killed, the lock goes away but the record stays; the slot counts as
+//! The command kr runs under a slot gets its own process group, recorded in the holder
+//! record. If kr is killed, the lock goes away but the record stays; the slot counts as
 //! held ("orphan") while any process of that group is alive, so killing kr never lets
-//! two heavy jobs run at once. The slot file also records the limits of the hold and
+//! two heavy jobs run at once. The record also has the limits of the hold and
 //! the command's last CPU progress, so a stuck or overlong hold is taken back, by its kr
 //! or, when that kr is gone, by a waiter ([`hold`], ADR 0030).
 
@@ -37,7 +44,7 @@ pub mod legacy;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{Seek, Write};
+use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -120,7 +127,7 @@ pub struct Holder {
     /// The last CPU progress of the command's process tree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<hold::Progress>,
-    /// What a waiter needs besides the slot. Never in a slot file.
+    /// What a waiter needs besides the slot. Never in a slot record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wants: Option<Wants>,
 }
@@ -177,6 +184,10 @@ impl Pool {
         self.dir(res).join(format!("slot-{index}.lock"))
     }
 
+    fn record_path(&self, res: Resource, index: u32) -> PathBuf {
+        self.dir(res).join(format!("slot-{index}.json"))
+    }
+
     fn queue_dir(&self, res: Resource) -> PathBuf {
         self.dir(res).join("queue")
     }
@@ -202,13 +213,15 @@ impl Pool {
                 .truncate(false)
                 .open(&path)
                 .with_context(|| format!("failed to open {}", path.display()))?;
+            let record = self.record_path(res, index);
             match file.try_lock() {
-                Ok(()) if orphan_alive(&path) => continue,
+                Ok(()) if orphan_alive(&record) => continue,
                 Ok(()) => {
-                    let mut slot = Slot {
+                    let slot = Slot {
                         resource: res,
                         index,
-                        file,
+                        _lock: file,
+                        record,
                         holder: Holder {
                             started: Timestamp::now(),
                             wants: None,
@@ -240,13 +253,8 @@ impl Pool {
         // in the same tick, so a per-process sequence number keeps their names apart.
         let seq = TICKETS.fetch_add(1, Ordering::Relaxed);
         let name = format!("{ns:020}-{}-{seq}.json", std::process::id());
-        // Lock before the ticket becomes visible, so nobody mistakes it for a dead waiter.
-        let tmp = queue.join(format!(".{name}.tmp"));
-        let mut file = File::create(&tmp)?;
-        file.lock()?;
-        file.write_all(&serde_json::to_vec(holder)?)?;
         let path = queue.join(name);
-        std::fs::rename(&tmp, &path)?;
+        let file = write_ticket(&path, holder)?;
         Ok(Ticket {
             pool: self.clone(),
             resource: res,
@@ -259,7 +267,7 @@ impl Pool {
     }
 
     /// The reservation left by the same task from the same worktree, locked and
-    /// rewritten as this waiter's ticket. It keeps its name, so its place. It may be in
+    /// replaced by this waiter's ticket. It keeps its name, so its place. It may be in
     /// `aside` ([`Ticket::rejoin`]).
     fn resume(&self, res: Resource, holder: &Holder) -> Result<Option<Ticket>> {
         if holder.worktree.is_none() {
@@ -267,18 +275,18 @@ impl Pool {
         }
         let aside = ticket_paths(&self.aside_dir(res));
         for path in ticket_paths(&self.queue_dir(res)).into_iter().chain(aside) {
-            let Ok(mut file) = OpenOptions::new().read(true).write(true).open(&path) else {
+            let Ok(old) = File::open(&path) else {
                 continue;
             };
             // A live waiter, or someone checking this ticket right now.
-            if file.try_lock().is_err() {
+            if old.try_lock().is_err() {
                 continue;
             }
-            // Removed as expired between opening and locking.
+            // Removed as expired, or taken over, between opening and locking.
             let Ok(on_disk) = std::fs::metadata(&path) else {
                 continue;
             };
-            let opened = file.metadata()?;
+            let opened = old.metadata()?;
             if (on_disk.dev(), on_disk.ino()) != (opened.dev(), opened.ino()) {
                 continue;
             }
@@ -292,10 +300,8 @@ impl Pool {
                 started: reserved.started,
                 ..holder.clone()
             };
-            file.set_len(0)?;
-            file.rewind()?;
-            file.write_all(&serde_json::to_vec(&holder)?)?;
-            file.set_modified(SystemTime::now())?;
+            // `old` stays locked until the new ticket is in its place.
+            let file = write_ticket(&path, &holder)?;
             return Ok(Some(Ticket {
                 pool: self.clone(),
                 resource: res,
@@ -319,16 +325,17 @@ impl Pool {
         let Ok(file) = File::open(&path) else {
             return SlotState::Free;
         };
-        match file.try_lock() {
+        // Shared, so that those looking at the same time do not take each other for a holder.
+        match file.try_lock_shared() {
             Err(TryLockError::WouldBlock) => SlotState::Held,
-            _ if orphan_alive(&path) => SlotState::Orphan,
+            _ if orphan_alive(&self.record_path(res, index)) => SlotState::Orphan,
             _ => SlotState::Free,
         }
     }
 
-    /// The holder record of slot `index`, if it can be read.
+    /// The holder record of slot `index`. `None` while the slot is free or changes hands.
     pub fn holder(&self, res: Resource, index: u32) -> Option<Holder> {
-        read_holder(&self.slot_path(res, index))
+        read_holder(&self.record_path(res, index))
     }
 
     /// Indexes of the slot files of `res`, in order.
@@ -384,22 +391,25 @@ impl Pool {
     ) -> Result<Vec<Reclaimed>> {
         let mut reclaimed = Vec::new();
         for index in self.slot_indexes(res) {
-            let path = self.slot_path(res, index);
-            let Ok(mut file) = OpenOptions::new().read(true).write(true).open(&path) else {
+            let record = self.record_path(res, index);
+            if !record.exists() {
+                continue; // free; not even locked for a look, or it would seem held
+            }
+            let Ok(file) = File::open(self.slot_path(res, index)) else {
                 continue;
             };
             // A live kr watches its own command.
             if file.try_lock().is_err() {
                 continue;
             }
-            let Some(mut holder) = read_holder(&path) else {
+            let Some(mut holder) = read_holder(&record) else {
                 continue;
             };
             let pgid = match recorded_command(&holder) {
                 Recorded::Same(pgid) => pgid,
                 Recorded::Reused => {
                     // Left by a kr that was killed; clear it, so the slot is free.
-                    file.set_len(0)?;
+                    std::fs::remove_file(&record)?;
                     continue;
                 }
                 // Only a group kr can prove it started is ever ended.
@@ -416,9 +426,7 @@ impl Pool {
             let progress = hold::observe(holder.progress.as_ref(), sample, now, limits.min_cpu());
             if holder.progress.as_ref() != Some(&progress) {
                 holder.progress = Some(progress.clone());
-                file.set_len(0)?;
-                file.rewind()?;
-                file.write_all(&serde_json::to_vec(&holder)?)?;
+                write_record(&record, &holder)?;
             }
             let Some(over) = hold::check(&limits, holder.started, &progress, now) else {
                 continue;
@@ -599,6 +607,26 @@ fn reservation(path: &Path) -> Option<Holder> {
     read_holder(path).filter(|h| h.worktree.is_some())
 }
 
+/// Replaces the holder record at `path`. Only for whoever has the lock of its slot.
+fn write_record(path: &Path, holder: &Holder) -> Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec(holder)?)?;
+    std::fs::rename(&tmp, path).with_context(|| format!("failed to write {}", path.display()))
+}
+
+/// Puts a ticket for `holder` at `path` and returns it locked. It is locked before it
+/// becomes visible, so nobody mistakes it for the ticket of a dead waiter.
+fn write_ticket(path: &Path, holder: &Holder) -> Result<File> {
+    let name = path.file_name().context("a ticket has a name")?;
+    let tmp = path.with_file_name(format!(".{}.tmp", name.display()));
+    let mut file = File::create(&tmp)?;
+    file.lock()?;
+    file.write_all(&serde_json::to_vec(holder)?)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(file)
+}
+
+/// The slot record or ticket at `path`; `None` if there is none.
 fn read_holder(path: &Path) -> Option<Holder> {
     std::fs::read(path)
         .ok()
@@ -700,7 +728,8 @@ fn parent_of(pid: u32) -> Option<u32> {
 pub struct Slot {
     resource: Resource,
     index: u32,
-    file: File,
+    _lock: File,
+    record: PathBuf,
     holder: Holder,
 }
 
@@ -726,7 +755,7 @@ impl Slot {
         self.write_holder()
     }
 
-    /// The holder record as written to the slot file.
+    /// The holder record as last written.
     pub fn holder(&self) -> &Holder {
         &self.holder
     }
@@ -738,18 +767,15 @@ impl Slot {
         self.write_holder()
     }
 
-    fn write_holder(&mut self) -> Result<()> {
-        self.file.set_len(0)?;
-        self.file.rewind()?;
-        self.file.write_all(&serde_json::to_vec(&self.holder)?)?;
-        Ok(())
+    fn write_holder(&self) -> Result<()> {
+        write_record(&self.record, &self.holder)
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let _ = self.file.set_len(0);
-        // Closing the file releases the lock.
+        // Before the lock goes: after that, the record is the next holder's.
+        let _ = std::fs::remove_file(&self.record);
     }
 }
 
@@ -929,7 +955,7 @@ pub struct Reclaimed {
 #[derive(Debug, Clone, Serialize)]
 pub struct HeldSlot {
     pub slot: u32,
-    /// `None` if the holder info could not be read yet.
+    /// `None` if the slot changed hands just now.
     pub holder: Option<Holder>,
     /// kr is gone but the command it started still runs.
     pub orphan: bool,

@@ -73,7 +73,7 @@ impl Sample {
 }
 
 /// The last time the tree was seen making progress, and what it looked like then.
-/// Stored in the slot file so that `kr queue` and waiters can tell how long a holder
+/// Stored in the slot record so that `kr queue` and waiters can tell how long a holder
 /// has been still, even after the kr that started it is gone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Progress {

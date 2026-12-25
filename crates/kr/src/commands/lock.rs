@@ -200,14 +200,14 @@ struct Ending {
 
 /// How often kr samples the command's process tree.
 const SAMPLE_EVERY: Duration = Duration::from_secs(1);
-/// How often the progress of a busy tree is written to the slot file.
+/// How often the progress of a busy tree is written to the slot record.
 const RECORD_EVERY: Duration = Duration::from_secs(5);
 
 /// Runs the command in its own process group and returns how it ended. SIGINT, SIGTERM
 /// and SIGHUP sent to kr are forwarded to the whole group. Every second kr samples the
 /// command's process tree; past a limit it ends the tree, SIGTERM then SIGKILL after
 /// [`hold::GRACE`] (ADR 0030). With a slot, the limits and the last progress go into
-/// the slot file, for `kr queue` and for waiters should kr die.
+/// the slot record, for `kr queue` and for waiters should kr die.
 pub(crate) fn run_command(
     command: &[String],
     mut slot: Option<&mut Slot>,
@@ -230,6 +230,10 @@ pub(crate) fn run_command(
     ] {
         signal_hook::flag::register_usize(signal, Arc::clone(&pending), signal as usize)?;
     }
+    // Before the command runs, so that whoever sees the command knows its limits.
+    if let Some(slot) = slot.as_deref_mut() {
+        slot.set_limits(limits)?;
+    }
     let mut child = std::process::Command::new(program)
         .args(args)
         .env(HELD_VAR, format_held(held))
@@ -245,7 +249,6 @@ pub(crate) fn run_command(
     let started = match slot.as_deref_mut() {
         Some(slot) => {
             slot.set_child_pid(child.id())?;
-            slot.set_limits(limits)?;
             slot.holder().started
         }
         None => Timestamp::now(),
