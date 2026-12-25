@@ -866,7 +866,7 @@ fn extra_lanes_share_the_old_machine_lock_and_it_is_free_afterwards() {
     let mut cmd = mac.command("repo", &tests.recordings(), &tests.args());
     cmd.env("KR_LEGACY__MACHINE_LOCK", &lock)
         .env("KR_LEGACY__QUEUE", &queue)
-        .env("KR_LEGACY__POLL", "100ms");
+        .env("KR_LEGACY__POLL", "1s");
     let ran = finish(cmd.spawn().unwrap());
     assert_eq!(ran.code, Some(0), "{}{}", ran.out, ran.err);
     assert_eq!(mac.of("sim_leased").len(), 3);
