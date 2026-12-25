@@ -1,5 +1,6 @@
 use assert_cmd::Command;
 use serde_json::{Value, json};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 fn root() -> PathBuf {
@@ -47,13 +48,18 @@ impl Repo {
     }
     fn kr(&self) -> Command {
         let mut c = Command::cargo_bin("kr").unwrap();
-        c.current_dir(&self.path)
-            .env("HOME", self.home.path())
-            .env("KR_STATE_DIR", self.home.path().join("state"))
-            .env("NO_COLOR", "1")
-            .env_remove("KR_REPLAY")
-            .env_remove("KR_RECORD");
+        c.current_dir(&self.path).env_clear().envs(self.env());
         c
+    }
+    /// The whole environment of kr, and of a git that starts kr: the tests may run under
+    /// a kr slot or simulator lease, whose `KR_*` must not reach them.
+    fn env(&self) -> [(&'static str, OsString); 4] {
+        [
+            ("HOME", self.home.path().into()),
+            ("PATH", std::env::var_os("PATH").unwrap()),
+            ("KR_STATE_DIR", self.home.path().join("state").into()),
+            ("NO_COLOR", "1".into()),
+        ]
     }
     fn replay(&self, recordings: Vec<Value>) -> String {
         recordings
@@ -844,8 +850,8 @@ fn git_driver_keeps_a_real_same_key_conflict_unmerged() {
     s.git(&["checkout", "left"]);
     let out = std::process::Command::new("git")
         .current_dir(&s.path)
-        .env("HOME", s.home.path())
-        .env("KR_STATE_DIR", s.home.path().join("state"))
+        .env_clear()
+        .envs(s.env())
         .env("KR_REPLAY", "")
         .args(["merge", "right"])
         .output()
