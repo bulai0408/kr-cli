@@ -2,8 +2,8 @@
 //! arrives when it did, and its lanes are driven by the same [`Run`] as a real run's. What
 //! is modelled here is only what the lanes share: the `sim` slots and the pool devices, with
 //! the rule of the real queue (ADR 0034), simpler than the real one: slots and devices are
-//! given back and looked for in no time, nobody asks for one device by its name, and neither
-//! the load nor the old machine lock holds anybody up.
+//! given back and looked for in no time, nobody asks for one device by its name, and the
+//! load holds nobody up.
 
 use std::collections::BTreeMap;
 use std::time::Duration;

@@ -145,7 +145,6 @@ fn main() -> ExitCode {
         }
     };
     init_tracing(cli.verbose);
-    slots::watch_children();
     ctx.json = cli.json;
     if let Some((_, hint)) = guess {
         if ctx.json {

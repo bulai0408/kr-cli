@@ -73,7 +73,7 @@ impl Sample {
 }
 
 /// The last time the tree was seen making progress, and what it looked like then.
-/// Stored in the slot file so that `kr queue` and waiters can tell how long a holder
+/// Stored in the slot record so that `kr queue` and waiters can tell how long a holder
 /// has been still, even after the kr that started it is gone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Progress {
@@ -698,24 +698,5 @@ mod tests {
         // A test run starved by load: 10 s of CPU a minute.
         let samples: Vec<Sample> = (0..60).map(|m| sample(&[100], 10 * SECOND * m)).collect();
         assert_eq!(replay(STALL_10M, &samples), None);
-    }
-
-    #[test]
-    fn the_system_probe_sees_a_sleeping_child_still_and_its_group_gone_after_it_exits() {
-        use std::os::unix::process::CommandExt;
-        let mut child = std::process::Command::new("sleep")
-            .arg("5")
-            .process_group(0)
-            .spawn()
-            .unwrap();
-        let pgid = child.id();
-        std::thread::sleep(Duration::from_millis(300));
-        let first = SystemProbe.sample(pgid, None).unwrap();
-        assert_eq!(first.pids, vec![pgid]);
-        std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(SystemProbe.sample(pgid, Some(&first)).unwrap(), first);
-        child.kill().unwrap();
-        child.wait().unwrap();
-        assert_eq!(SystemProbe.sample(pgid, Some(&first)), None);
     }
 }

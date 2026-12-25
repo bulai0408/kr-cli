@@ -955,7 +955,7 @@ fn a_sigterm_stops_the_run_like_sigint_and_starts_no_new_item() {
             .iter()
             .any(|e| e["type"] == "slot_released" && e["fields"]["resource"] == "sim")
     );
-    assert!(!s.pool().is_held(kr_resource::Resource::Sim, 1));
+    assert!(!s.pool().is_held(kr_resource::Resource::Sim, 1).unwrap());
 }
 
 /// Runs `kr run settings` with a cached build while this test holds the only sim
@@ -1368,7 +1368,7 @@ fn an_item_start_records_what_else_held_the_machine() {
     // The run's own lane holds the only sim slot; its build slot is back.
     assert_eq!(
         event(&events, "item_start", "launch")["concurrency"],
-        serde_json::json!({ "build": 0, "sim": 1, "legacy_holder": null })
+        serde_json::json!({ "build": 0, "sim": 1 })
     );
 }
 
@@ -2576,7 +2576,7 @@ fn preparation_interruption_cleans_up_and_returns_unverified() {
         let out: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(out["items"][0]["tests"]["unverified"], 1);
         assert_eq!(out["items"][0]["preparation"][0]["cleanup"], "passed");
-        assert!(!s.pool().is_held(kr_resource::Resource::Sim, 1));
+        assert!(!s.pool().is_held(kr_resource::Resource::Sim, 1).unwrap());
     }
 }
 
@@ -3135,54 +3135,6 @@ impl Drop for Group {
 const LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl Sample {
-    fn legacy_lock(&self) -> PathBuf {
-        self.home.path().join("native-build.lock")
-    }
-
-    /// The old machine-lock bridge, pointed at this test's directory.
-    fn bridge(&self) -> [(&'static str, String); 3] {
-        let queue = self.home.path().join("native-build.queue");
-        [
-            (
-                "KR_LEGACY__MACHINE_LOCK",
-                self.legacy_lock().display().to_string(),
-            ),
-            ("KR_LEGACY__QUEUE", queue.display().to_string()),
-            ("KR_LEGACY__POLL", "1s".to_owned()),
-        ]
-    }
-
-    /// An old script that holds the machine lock, runs `body` once `<home>/go` exists,
-    /// and gives the lock back.
-    fn old_script(&self, recordings: &[Recording], body: &str) -> Group {
-        let script = format!(
-            r#"mkdir "$LOCK" && echo "krill-e2e outer $$ 2026-10-16T00:00:00Z" > "$LOCK/owner"
-while [ ! -f "$HOME/go" ]; do sleep 0.05; done
-{body}
-status=$?
-rm "$LOCK/owner"; rmdir "$LOCK"
-exit $status"#
-        );
-        // `command` has the environment a nested kr needs.
-        let kr = self.command(recordings);
-        let mut sh = std::process::Command::new("sh");
-        sh.args(["-c", &script])
-            .env_clear()
-            .envs(kr.get_envs().filter_map(|(k, v)| Some((k, v?))))
-            .envs(self.bridge())
-            .env("PATH", "/bin:/usr/bin")
-            .env("LOCK", self.legacy_lock())
-            .env("KR", kr.get_program())
-            .current_dir(self.home.path().join("repo"));
-        let script = Group::spawn(&mut sh);
-        wait_until(|| self.legacy_lock().join("owner").exists());
-        script
-    }
-
-    fn go(&self) {
-        std::fs::write(self.home.path().join("go"), "").unwrap();
-    }
-
     /// Tickets of waiters that stepped aside: the files' names and paths.
     fn aside_files(&self) -> Vec<PathBuf> {
         std::fs::read_dir(self.state().join("resources/sim/aside"))
@@ -3210,54 +3162,24 @@ fn wait_until(mut ready: impl FnMut() -> bool) {
 }
 
 #[test]
-fn lanes_that_wait_for_the_old_machine_lock_claim_no_device_its_holder_needs() {
+fn a_lane_stopped_while_the_load_holds_it_up_gets_its_place_back() {
     let s = Sample::new();
-    let recs = with_an_ipad(&s);
-    let devices = [hold_device(&s, UDID_1), hold_device(&s, UDID_2)];
-    let mut run = Group::spawn(
-        s.command(&recs)
-            .args(["run", "launch", "settings"])
-            .envs(s.bridge())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null()),
-    );
-    wait_until(|| s.device_waits() == 2);
-    // Which lane asks for the lock first is up to timing, so the script needs the
-    // devices of both. It holds the lock until it has had them.
-    let lease = |kind| format!(r#""$KR" pool lease --kind {kind} -- true"#);
-    let mut script = s.old_script(&recs, &format!("{} && {}", lease("iPad"), lease("default")));
-    drop(devices);
-    // Both lanes see their device and go for the lock.
-    std::thread::sleep(std::time::Duration::from_millis(1500));
-    s.go();
-    assert_eq!(
-        script.wait(LIMIT),
-        Some(0),
-        "deadlock: the script waits for a device a lane claims, the lanes for the script"
-    );
-    assert_eq!(run.wait(LIMIT), Some(0));
-    let ended = s
-        .events()
-        .iter()
-        .filter(|e| e["type"] == "item_end")
-        .count();
-    assert_eq!(ended, 2);
-}
-
-#[test]
-fn a_lane_stopped_while_it_waits_for_the_old_machine_lock_gets_its_place_back() {
-    let s = Sample::new();
-    let recs = on_both_devices();
+    // Three readings are fine: the build before and after it queued, and the lane before
+    // it queued. When the lane sees its device, the load is too high.
+    let mut recs: Vec<Recording> = on_both_devices();
+    recs.retain(|r| r.program != "sysctl");
+    recs.extend(vec![sysctl_with_load(1.0); 3]);
+    recs.extend(vec![sysctl_with_load(99.0); 40]);
     let devices = [hold_device(&s, UDID_1), hold_device(&s, UDID_2)];
     let mut run = Group::spawn(
         s.command(&recs)
             .args(["run", "settings"])
-            .envs(s.bridge())
+            .env("KR_RESOURCES__SIM", "1")
+            .env("KR_LOAD__BLOCK", "true")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null()),
     );
     wait_until(|| s.device_waits() == 1);
-    let mut script = s.old_script(&[], "true");
     drop(devices);
     let idle = || {
         let files = s.aside_files();
@@ -3274,11 +3196,9 @@ fn a_lane_stopped_while_it_waits_for_the_old_machine_lock_gets_its_place_back() 
     unsafe { libc::kill(run.0.id() as i32, libc::SIGTERM) };
     assert!(run.wait(LIMIT).is_some());
     assert_eq!(s.aside_files(), [ticket], "the place stays reserved");
-    s.go();
-    assert_eq!(script.wait(LIMIT), Some(0));
 
     let seen = s.event_count();
-    let (code, out) = s.kr(&recs, &["run", "settings"]);
+    let (code, out) = s.kr(&on_both_devices(), &["run", "settings"]);
     assert_eq!(code, Some(0), "{out}");
     let events = s.events();
     let acquired = events[seen..]
@@ -3495,7 +3415,7 @@ fn an_item_whose_lane_panics_fails_the_run_instead_of_vanishing() {
     assert_eq!(end["fields"]["passed"], 1);
     assert_eq!(end["fields"]["total"], 2);
     assert!(!events.iter().any(|e| e["type"] == "decision_point"));
-    assert!(!s.pool().is_held(kr_resource::Resource::Sim, 1));
+    assert!(!s.pool().is_held(kr_resource::Resource::Sim, 1).unwrap());
 }
 
 #[test]
