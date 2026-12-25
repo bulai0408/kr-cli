@@ -350,7 +350,7 @@ fn take_in(
     let queued = Instant::now();
     let heavy = matches!(res, Resource::Build | Resource::Sim | Resource::Device);
     let policy = &loaded.config.machine.load;
-    let max_wait = kr_config::parse_timeout(&policy.max_wait).unwrap_or(kr_config::DEFAULT_TIMEOUT);
+    let max_wait = policy.max_wait.get();
     let mut resumed = false;
     let mut announced = false;
     let mut orphans_checked: Option<Instant> = None;
@@ -582,10 +582,8 @@ pub fn concurrency(loaded: &Loaded) -> serde_json::Value {
 fn legacy_lock(loaded: &Loaded) -> Option<LegacyLock> {
     let legacy = &loaded.config.machine.legacy;
     let (lock, queue) = legacy.machine_lock.as_ref().zip(legacy.queue.as_ref())?;
-    let poll = legacy.poll.as_deref();
-    let poll = poll
-        .and_then(kr_config::parse_timeout)
-        .unwrap_or(kr_resource::legacy::DEFAULT_POLL);
+    let poll = legacy.poll.as_ref().map(kr_config::Interval::get);
+    let poll = poll.unwrap_or(kr_resource::legacy::DEFAULT_POLL);
     let history = loaded.state_dir.join("legacy-observations.json");
     let bridge = LegacyLock::new(lock, queue);
     Some(bridge.with_poll(poll).with_history(history))
@@ -661,8 +659,7 @@ fn wait_for_load(
 ) -> Result<()> {
     let log = loaded.events();
     let project = loaded.project();
-    let max_wait = kr_config::parse_timeout(&loaded.config.machine.load.max_wait)
-        .unwrap_or(kr_config::DEFAULT_TIMEOUT);
+    let max_wait = loaded.config.machine.load.max_wait.get();
     let (mut first, mut gave_up) = (true, false);
     let policy = &loaded.config.machine.load;
     let per_core = policy.per_core;

@@ -117,6 +117,47 @@ pub fn parse_limit(text: &str) -> Option<Option<std::time::Duration>> {
     parse_timeout(text).map(Some)
 }
 
+/// A duration in a configuration file, such as "90s", "15m" or "1h30m". Anything else is an
+/// error where the configuration is read, so whoever uses it needs no fallback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Interval {
+    text: String,
+    value: std::time::Duration,
+}
+
+impl Interval {
+    fn from_minutes(n: u64) -> Self {
+        Self {
+            text: format!("{n}m"),
+            value: std::time::Duration::from_secs(n * 60),
+        }
+    }
+
+    pub fn get(&self) -> std::time::Duration {
+        self.value
+    }
+}
+
+impl TryFrom<String> for Interval {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        match parse_timeout(&text) {
+            Some(value) => Ok(Self { text, value }),
+            None => Err(format!(
+                "`{text}` is not a duration: write it like \"90s\", \"15m\" or \"1h30m\""
+            )),
+        }
+    }
+}
+
+impl From<Interval> for String {
+    fn from(interval: Interval) -> Self {
+        interval.text
+    }
+}
+
 /// `[compilation_cache]`: how large Xcode lets each project's shared cache grow.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -161,7 +202,7 @@ pub struct Legacy {
     /// e.g. "/tmp/native-build.queue"
     pub queue: Option<PathBuf>,
     /// Retry interval while waiting. Default "30s", as in the old protocol.
-    pub poll: Option<String>,
+    pub poll: Option<Interval>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -177,7 +218,7 @@ pub struct LoadCheck {
     /// are marked as high-load failures and the item is run once more.
     pub per_core: f64,
     /// Give up waiting after this long and go ahead, e.g. "20m".
-    pub max_wait: String,
+    pub max_wait: Interval,
 }
 
 impl Default for LoadCheck {
@@ -185,7 +226,7 @@ impl Default for LoadCheck {
         Self {
             block: false,
             per_core: 4.0,
-            max_wait: "20m".to_owned(),
+            max_wait: Interval::from_minutes(20),
         }
     }
 }

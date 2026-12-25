@@ -199,11 +199,11 @@ Do not change an existing legacy bridge until the owner confirms all callers mig
 | `load` | Load/memory waiting policy; defaults below. | `[load]` |
 | `load.block` | Also wait for high 1-minute load; false. Critical memory pressure always waits. Heavy work reads the load again after it gets its slot; if it must wait then, it gives the slot back and queues again. | `false` |
 | `load.per_core` | High-load threshold times logical cores; 4.0. | `4.0` |
-| `load.max_wait` | Maximum wait before continuing; 20m. | `"20m"` |
+| `load.max_wait` | Maximum wait before continuing; 20m. Whole hours, minutes and seconds; anything else is an error. | `"20m"` |
 | `legacy` | Optional old machine lock bridge; off until both paths are set. | `[legacy]` |
 | `legacy.machine_lock` | Existing shared mkdir lock path; unset. | `"/tmp/native-build.lock"` |
 | `legacy.queue` | Existing shared queue path; unset. | `"/tmp/native-build.queue"` |
-| `legacy.poll` | Bridge retry interval; unset means 30s. | `"30s"` |
+| `legacy.poll` | Bridge retry interval; unset means 30s. Whole hours, minutes and seconds, so not `100ms`; anything else is an error. | `"30s"` |
 | `remotes` | Declared SSH hosts only; empty map. SSH owns credentials and host verification. | `[remotes.builder]` |
 | `remotes.<name>.ssh` | Required SSH host or ~/.ssh/config alias. | `"build-mac"` |
 | `remotes.<name>.dir` | Project clone directory on host; unset means ~/kr-remote. | `"~/kr-remote"` |
