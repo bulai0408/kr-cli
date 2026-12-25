@@ -642,7 +642,8 @@ fn reservation(path: &Path) -> Result<Option<Holder>> {
 /// Replaces the holder record at `path`. Only for whoever has the lock of its slot.
 fn write_record(path: &Path, holder: &Holder) -> Result<()> {
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec(holder)?)?;
+    std::fs::write(&tmp, serde_json::to_vec(holder)?)
+        .with_context(|| format!("failed to write {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("failed to write {}", path.display()))
 }
 

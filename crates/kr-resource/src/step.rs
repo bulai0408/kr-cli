@@ -156,6 +156,23 @@ mod tests {
     }
 
     #[test]
+    fn a_place_is_taken_until_the_new_ticket_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Pool::new(dir.path());
+        pool.enqueue(SIM, &waiter("a")).unwrap().leave_reservation();
+        let old = crate::ticket_paths(&dir.path().join("sim/queue")).unwrap();
+        plan(Step::TicketWritten, move || {
+            // Unlocked, somebody else could take the same place now.
+            let locked = File::open(&old[0]).unwrap().try_lock();
+            assert!(matches!(locked, Err(TryLockError::WouldBlock)));
+        });
+        let first = pool.enqueue(SIM, &waiter("a")).unwrap();
+        assert!(PLAN.take().is_empty(), "it was looked at");
+        assert!(first.resumed());
+        assert_eq!(first.position(1).unwrap(), 0);
+    }
+
+    #[test]
     fn a_new_ticket_is_locked_before_anybody_can_see_it() {
         // Unlocked, it would be the ticket of a waiter that is gone.
         let dir = tempfile::tempdir().unwrap();

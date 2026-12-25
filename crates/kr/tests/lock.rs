@@ -494,6 +494,46 @@ fn a_damaged_record_that_nobody_holds_does_not_stop_the_next_command() {
 }
 
 #[test]
+fn a_record_that_cannot_be_written_does_not_make_kr_leave_its_command() {
+    // On a full disk kr failed and gave the slot to the next one while its command ran.
+    let m = Machine::new();
+    // Its processes come and go, so kr writes its progress every 5 s. It ends after 60 s
+    // should this test fail.
+    let mut holder = lock_with(
+        &m,
+        "light",
+        "busy",
+        &[],
+        "n=0; while [ ! -e \"$LOG.go\" ] && [ $n -lt 300 ]; do sleep 0.2; n=$((n+1)); done; exit 7",
+    );
+    let command = m.running(2)["child_pid"].clone();
+    let light = m.dir.path().join("state/resources/light");
+    let record = || std::fs::read_to_string(light.join("slot-1.json")).unwrap();
+    // Where kr writes a new record is something that cannot be written to.
+    let in_the_way = light.join("slot-1.json.tmp");
+    wait_until(Duration::from_secs(5), || {
+        std::fs::create_dir(&in_the_way).is_ok()
+    });
+    let old = record();
+    let mut next = m.lock("light", 1, "echo next >> \"$LOG\"");
+    std::thread::sleep(Duration::from_secs(12));
+    assert!(holder.try_wait().unwrap().is_none(), "kr left its command");
+    assert!(next.try_wait().unwrap().is_none(), "two have the slot");
+    assert_eq!(m.running(2)["child_pid"], command);
+    assert_eq!(record(), old);
+
+    std::fs::remove_dir(&in_the_way).unwrap();
+    wait_until(Duration::from_secs(15), || record() != old);
+    m.release();
+    let (code, stderr) = finish_with_stderr(holder, Duration::from_secs(20));
+    assert_eq!(code, 7, "{stderr}");
+    assert_eq!(stderr.matches("warning: ").count(), 1, "{stderr}");
+    assert!(stderr.contains("slot-1.json.tmp"), "{stderr}");
+    assert_eq!(finish(next, Duration::from_secs(20)), 0);
+    assert_eq!(m.lines(), ["next"]);
+}
+
+#[test]
 fn a_held_variable_from_a_non_ancestor_is_not_trusted() {
     let m = Machine::new();
     let holder = m.lock("build", 1, &step("holder", "1"));
