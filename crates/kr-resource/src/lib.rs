@@ -6,7 +6,14 @@
 //! ```text
 //! <resource>/slot-<N>.lock       held with File::try_lock; content = holder JSON
 //! <resource>/queue/<ns>-<pid>-<seq>.json  one ticket per waiter, locked by its owner
+//! <resource>/aside/<same name>.json       a waiter that needs more than a slot, e.g. a
+//!                                         pool device, and cannot get that now
+//! <resource>/aside/<same name>.idle       the same, held up by the load or the old lock
 //! ```
+//!
+//! A waiter in `aside` holds nothing and nobody waits behind it for a slot (ADR 0034).
+//! Its ticket moves back under the same name, so to the same place, once one of the
+//! things it wants is free and no earlier waiter claims it ([`Ticket::pick`]).
 //!
 //! Locks are released by the OS when a process exits or crashes, so there is no
 //! stale-lock detection by age. A ticket nobody holds a lock on belongs to a waiter
@@ -27,6 +34,7 @@
 pub mod hold;
 pub mod legacy;
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Seek, Write};
@@ -112,6 +120,21 @@ pub struct Holder {
     /// The last CPU progress of the command's process tree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<hold::Progress>,
+    /// What a waiter needs besides the slot. Never in a slot file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wants: Option<Wants>,
+}
+
+/// One of several exclusive things a waiter needs together with its slot (ADR 0034). For
+/// `sim`, the pool devices that would do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Wants {
+    /// IDs, the preferred first.
+    pub any_of: Vec<String>,
+    /// The device kind, for `kr queue`.
+    pub kind: String,
+    /// The name of the device if only that one will do, for `kr queue`.
+    pub only: Option<String>,
 }
 
 /// How long the place of a waiter that went away stays reserved for its return.
@@ -158,6 +181,10 @@ impl Pool {
         self.dir(res).join("queue")
     }
 
+    fn aside_dir(&self, res: Resource) -> PathBuf {
+        self.dir(res).join("aside")
+    }
+
     /// Takes any free slot, ignoring the queue. Callers that wait use [`Ticket`].
     pub fn try_acquire(
         &self,
@@ -184,6 +211,7 @@ impl Pool {
                         file,
                         holder: Holder {
                             started: Timestamp::now(),
+                            wants: None,
                             ..holder.clone()
                         },
                     };
@@ -231,12 +259,14 @@ impl Pool {
     }
 
     /// The reservation left by the same task from the same worktree, locked and
-    /// rewritten as this waiter's ticket. It keeps its name, so its place.
+    /// rewritten as this waiter's ticket. It keeps its name, so its place. It may be in
+    /// `aside` ([`Ticket::rejoin`]).
     fn resume(&self, res: Resource, holder: &Holder) -> Result<Option<Ticket>> {
         if holder.worktree.is_none() {
             return Ok(None);
         }
-        for path in self.ticket_paths(res) {
+        let aside = ticket_paths(&self.aside_dir(res));
+        for path in ticket_paths(&self.queue_dir(res)).into_iter().chain(aside) {
             let Ok(mut file) = OpenOptions::new().read(true).write(true).open(&path) else {
                 continue;
             };
@@ -277,20 +307,6 @@ impl Pool {
             }));
         }
         Ok(None)
-    }
-
-    /// Ticket files of `res`, in queue order.
-    fn ticket_paths(&self, res: Resource) -> Vec<PathBuf> {
-        let Ok(entries) = std::fs::read_dir(self.queue_dir(res)) else {
-            return Vec::new();
-        };
-        let mut paths: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == "json"))
-            .collect();
-        paths.sort();
-        paths
     }
 
     /// True if someone holds slot `index` of `res`, or an orphaned command still runs in it.
@@ -422,32 +438,104 @@ impl Pool {
     /// Live waiters in queue order. Removes tickets of waiters that are gone, unless
     /// they are still reservations.
     fn waiters(&self, res: Resource) -> Result<Vec<Waiter>> {
-        let mut waiters = Vec::new();
-        for path in self.ticket_paths(res) {
-            let Ok(file) = File::open(&path) else {
-                continue; // just left the queue
-            };
-            match file.try_lock() {
-                Ok(()) => {
-                    if reservation(&path).is_none() {
-                        let _ = std::fs::remove_file(&path);
-                    }
-                }
-                Err(TryLockError::WouldBlock) => {
-                    if let Some(holder) = std::fs::read(&path)
-                        .ok()
-                        .and_then(|b| serde_json::from_slice(&b).ok())
-                    {
-                        waiters.push(Waiter { path, holder });
-                    }
-                }
-                Err(TryLockError::Error(e)) => {
-                    return Err(e).with_context(|| format!("failed to check {}", path.display()));
-                }
-            }
-        }
+        live_waiters(ticket_paths(&self.queue_dir(res)))
+    }
+
+    /// The waiters whose turn came while none of the things they want was free, in queue
+    /// order. They are not in [`Status::waiters`]: nobody waits behind them.
+    pub fn aside(&self, res: Resource) -> Result<Vec<Waiter>> {
+        let mut waiters = live_waiters(ticket_paths(&self.aside_dir(res)))?;
+        waiters.retain(|w| w.path.extension().is_some_and(|x| x == "json"));
         Ok(waiters)
     }
+
+    /// Every live waiter that claims something it wants, in queue order.
+    fn claimants(&self, res: Resource) -> Result<Vec<Waiter>> {
+        // A ticket can move between the directories meanwhile. Reading `queue` first
+        // and again last misses neither direction.
+        let mut waiters = self.waiters(res)?;
+        waiters.extend(self.aside(res)?);
+        waiters.extend(self.waiters(res)?);
+        waiters.retain(|w| w.holder.wants.is_some());
+        waiters.sort_by(|a, b| a.path.file_name().cmp(&b.path.file_name()));
+        waiters.dedup_by(|a, b| a.path.file_name() == b.path.file_name());
+        Ok(waiters)
+    }
+}
+
+/// Ticket files in `dir`, in queue order.
+fn ticket_paths(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json" || x == "idle"))
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// The waiters behind `paths` that are alive. Removes the tickets of the others, unless
+/// they are still reservations.
+fn live_waiters(paths: Vec<PathBuf>) -> Result<Vec<Waiter>> {
+    let mut waiters = Vec::new();
+    for path in paths {
+        let Ok(file) = File::open(&path) else {
+            continue; // just left the queue
+        };
+        match file.try_lock() {
+            Ok(()) => {
+                if reservation(&path).is_none() {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+            Err(TryLockError::WouldBlock) => {
+                if let Some(holder) = read_holder(&path) {
+                    waiters.push(Waiter { path, holder });
+                }
+            }
+            Err(TryLockError::Error(e)) => {
+                return Err(e).with_context(|| format!("failed to check {}", path.display()));
+            }
+        }
+    }
+    Ok(waiters)
+}
+
+/// Gives each waiter, first come first served, one of the `free` things it wants. A
+/// waiter with a choice leaves the things alone that a later waiter needs and can get
+/// nowhere else.
+fn assign(wants: &[&[String]], free: &BTreeSet<&str>) -> Vec<Option<String>> {
+    let mut given = BTreeSet::new();
+    let mut out = Vec::new();
+    for (i, any_of) in wants.iter().enumerate() {
+        let only_choice_later = |thing: &str| {
+            wants[i + 1..]
+                .iter()
+                .filter(|w| matches!(w, [only] if only == thing))
+                .count()
+        };
+        let pick = any_of
+            .iter()
+            .map(String::as_str)
+            .filter(|t| free.contains(t) && !given.contains(t))
+            .min_by_key(|t| only_choice_later(t));
+        given.extend(pick);
+        out.push(pick.map(str::to_owned));
+    }
+    out
+}
+
+/// What a waiter that wants something besides a slot finds ([`Ticket::turn`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Turn {
+    /// A slot is free for it, and so is this, one of the things it wants.
+    Take(String),
+    /// A slot is free for it, but nothing it wants is to be had.
+    NothingFree,
+    NotYet,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -645,6 +733,97 @@ impl Ticket {
         self.reserve = true;
     }
 
+    /// Leaves the turn to the others while nothing this waiter wants is free. Its place
+    /// and its claim to what it wants stay.
+    pub fn step_aside(&mut self) -> Result<()> {
+        self.move_to(self.pool.aside_dir(self.resource), "json")
+    }
+
+    /// Like [`Ticket::step_aside`], and gives up the claim too: the waiter is held up by
+    /// something else and could not use what it wants now. Call it again and again while
+    /// that lasts, so that the waiter counts as alive.
+    pub fn stop_claiming(&mut self) -> Result<()> {
+        self.move_to(self.pool.aside_dir(self.resource), "idle")?;
+        self.touch()
+    }
+
+    /// Takes the place in the queue again.
+    pub fn rejoin(&mut self) -> Result<()> {
+        self.move_to(self.pool.queue_dir(self.resource), "json")
+    }
+
+    fn move_to(&mut self, dir: PathBuf, extension: &str) -> Result<()> {
+        let name = self.path.file_name().context("a ticket has a name")?;
+        let to = dir.join(name).with_extension(extension);
+        if to == self.path {
+            return Ok(());
+        }
+        std::fs::create_dir_all(&dir)?;
+        std::fs::rename(&self.path, &to)
+            .with_context(|| format!("failed to move {}", self.path.display()))?;
+        self.path = to;
+        Ok(())
+    }
+
+    /// Which of the things this waiter wants it may take now, if any: a free one that no
+    /// earlier waiter claims.
+    pub fn pick(&self, is_free: impl Fn(&str) -> bool) -> Result<Option<String>> {
+        self.touch()?;
+        Ok(self.claims(is_free)?.0)
+    }
+
+    /// Whether it is this waiter's turn for a slot together with something it wants.
+    pub fn turn(&self, capacity: u32, is_free: impl Fn(&str) -> bool) -> Result<Turn> {
+        self.touch()?;
+        let (position, free) = self.position_and_free(capacity)?;
+        if position >= free {
+            return Ok(Turn::NotYet);
+        }
+        let (mine, returning) = self.claims(is_free)?;
+        Ok(match mine {
+            // Earlier waiters aside that can go on now are about to rejoin the queue.
+            _ if position + returning >= free => Turn::NotYet,
+            Some(thing) => Turn::Take(thing),
+            None => Turn::NothingFree,
+        })
+    }
+
+    /// What this waiter may take, and how many earlier waiters in `aside` may take
+    /// something too.
+    fn claims(&self, is_free: impl Fn(&str) -> bool) -> Result<(Option<String>, usize)> {
+        let mut claimants = self.pool.claimants(self.resource)?;
+        let Some(me) = claimants.iter().position(|w| w.path == self.path) else {
+            return Ok((None, 0));
+        };
+        let wants: Vec<&[String]> = claimants
+            .iter()
+            .filter_map(|w| w.holder.wants.as_ref())
+            .map(|w| w.any_of.as_slice())
+            .collect();
+        let wanted: BTreeSet<&str> = wants
+            .iter()
+            .take(me + 1)
+            .flat_map(|w| w.iter())
+            .map(String::as_str)
+            .collect();
+        let free = wanted.into_iter().filter(|t| is_free(t)).collect();
+        let mut given = assign(&wants, &free);
+        given.truncate(me + 1);
+        claimants.truncate(me);
+        let aside = self.pool.aside_dir(self.resource);
+        let returning = claimants
+            .iter()
+            .zip(&given)
+            .filter(|(w, given)| given.is_some() && w.path.starts_with(&aside))
+            .count();
+        Ok((given.pop().flatten(), returning))
+    }
+
+    /// Marks this waiter alive now, should it go away without leaving the queue.
+    fn touch(&self) -> Result<()> {
+        Ok(self.file.set_modified(SystemTime::now())?)
+    }
+
     /// How many live waiters are ahead of this ticket.
     pub fn position(&self, capacity: u32) -> Result<usize> {
         let status = self.pool.status(self.resource, capacity)?;
@@ -655,15 +834,20 @@ impl Ticket {
             .context("queue ticket disappeared")
     }
 
-    /// Takes a slot if one is free and no earlier waiter is still entitled to it.
-    pub fn try_acquire(&self, capacity: u32) -> Result<Option<Slot>> {
-        // Marks this waiter alive now, should it go away without leaving the queue.
-        self.file.set_modified(SystemTime::now())?;
+    /// How many live waiters are ahead of this ticket, and how many slots are free.
+    fn position_and_free(&self, capacity: u32) -> Result<(usize, usize)> {
         let status = self.pool.status(self.resource, capacity)?;
         let Some(position) = status.waiters.iter().position(|w| w.path == self.path) else {
             bail!("queue ticket {} disappeared", self.path.display());
         };
         let free = (capacity as usize).saturating_sub(status.holders.len());
+        Ok((position, free))
+    }
+
+    /// Takes a slot if one is free and no earlier waiter is still entitled to it.
+    pub fn try_acquire(&self, capacity: u32) -> Result<Option<Slot>> {
+        self.touch()?;
+        let (position, free) = self.position_and_free(capacity)?;
         if position >= free {
             return Ok(None);
         }
@@ -748,4 +932,33 @@ pub fn estimate_waits(
             t
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::assign;
+
+    #[test]
+    fn free_things_go_to_the_earliest_waiter_that_can_use_them() {
+        let list = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        let given = |wants: &[&str], free: &str| {
+            let wants: Vec<Vec<String>> = wants.iter().map(|w| list(w)).collect();
+            let wants: Vec<&[String]> = wants.iter().map(Vec::as_slice).collect();
+            let free = free.split_whitespace().collect();
+            assign(&wants, &free)
+                .into_iter()
+                .map(|given| given.unwrap_or_else(|| "-".to_owned()))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        assert_eq!(given(&["a b", "a b", "a b"], "a b"), "a b -");
+        // The first in line keeps its claim to the one thing it asked for.
+        assert_eq!(given(&["a", "a b", "a"], "a b"), "a b -");
+        // A waiter with a choice does not take the only choice of a later one.
+        assert_eq!(given(&["a b", "a"], "a b"), "b a");
+        // But it does not go without for it.
+        assert_eq!(given(&["a b", "a"], "a"), "a -");
+        // Nobody holds back what the earlier waiter cannot use.
+        assert_eq!(given(&["x", "a b"], "a"), "- a");
+    }
 }

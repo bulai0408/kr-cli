@@ -26,7 +26,8 @@ enum PoolCommand {
     Status,
     /// Create the pool devices that do not exist yet. Never deletes or changes others.
     Sync(SyncArgs),
-    /// Take a `sim` slot, lease and boot a pool device, run a command, then shut it down.
+    /// Take a `sim` slot with a pool device, boot it, run a command, then shut it down.
+    /// Waiting for a device holds no slot.
     /// The command gets KR_SIM_UDID and KR_SIM_NAME.
     /// With --json, lease notices go to stderr; command stdout and exit code pass through.
     Lease(LeaseArgs),
@@ -42,7 +43,8 @@ struct SyncArgs {
 
 #[derive(Debug, Args)]
 struct LeaseArgs {
-    /// Device kind from [simulators.devices]. Default: `default`. Conflicts with --name/--udid.
+    /// Device kind from [simulators.devices]: any healthy pool device of it, also beyond
+    /// `count`. Default: `default`. Conflicts with --name/--udid.
     #[arg(long, conflicts_with_all = ["name", "udid"])]
     kind: Option<String>,
 
@@ -94,7 +96,7 @@ fn status(
     project: &ProjectConfig,
     simctl: &Simctl<'_>,
 ) -> Result<ExitCode> {
-    let devices = kr_sim::plan(project, &simctl.runtimes()?, &simctl.devices()?)?;
+    let devices = kr_sim::existing_and_planned(project, &simctl.runtimes()?, &simctl.devices()?)?;
     let locks = DeviceLocks::new(kr_sim::locks_dir(&loaded.state_dir));
     let rows: Vec<serde_json::Value> = devices
         .iter()
@@ -240,7 +242,8 @@ fn lease_and_run(
     }
     let mut task = args.task.clone().unwrap_or_else(|| args.command.join(" "));
     let run_id = RunId::new();
-    let mut devices = kr_sim::plan(project, &simctl.runtimes()?, &simctl.devices()?)?;
+    let mut devices =
+        kr_sim::existing_and_planned(project, &simctl.runtimes()?, &simctl.devices()?)?;
     let (by, value) = if let Some(name) = args.name.as_deref() {
         ("name", name)
     } else if let Some(udid) = args.udid.as_deref() {
@@ -274,13 +277,8 @@ fn lease_and_run(
         .filter(|_| by != "kind")
         .map_or(kind, |d| d.kind.as_str());
     let locks = DeviceLocks::new(kr_sim::locks_dir(&loaded.state_dir));
-    let mut request = Request::new(kind, Some(selection.clone()));
-    if by != "kind" {
-        let device = &devices[0];
-        if let Some(current) = device.udid.as_deref().and_then(|u| locks.holder(u)) {
-            request.announce(ctx, &[(device, Some(current))]);
-        }
-    }
+    let mut request = Request::new(kind, Some(selection.clone()), &devices, &locks)?;
+    request.announce_if_exact_is_taken(ctx);
     let limits = Limits {
         stall_after_secs: None,
         ..crate::hold::limits(
@@ -292,10 +290,9 @@ fn lease_and_run(
             },
         )?
     };
-    let taken = slots::take(ctx, loaded, runner, run_id, Resource::Sim, &task)?;
-    let lease = match crate::lease::lease(
-        ctx, loaded, run_id, simctl, &locks, &devices, request, &taken,
-    ) {
+    let (taken, device) =
+        slots::take_with_device(ctx, loaded, runner, run_id, &task, &mut request)?;
+    let lease = match device.boot(loaded, run_id, simctl, &task, taken.slot.index()) {
         Ok(lease) => lease,
         Err(e) => {
             slots::give_back(loaded, run_id, taken, None)?;

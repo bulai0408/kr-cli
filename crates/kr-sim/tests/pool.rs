@@ -1,10 +1,12 @@
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use kr_config::ProjectConfig;
 use kr_exec::{Recording, ReplayRunner};
 use kr_machine::{SimDevices, parse_runtimes};
-use kr_sim::{DeviceLocks, LeaseHolder, Simctl, plan, sync};
+use kr_sim::{
+    DeviceLocks, Lease, LeaseHolder, PoolDevice, Simctl, candidates, existing_and_planned, plan,
+    sync,
+};
 
 fn fixture(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -65,6 +67,19 @@ fn holder(task: &str) -> LeaseHolder {
         pid: std::process::id(),
         started: jiff::Timestamp::now(),
     }
+}
+
+/// Leases the first free device, as a task that is next in line does.
+fn lease<'a>(
+    simctl: &'a Simctl<'a>,
+    locks: &DeviceLocks,
+    pool: &[PoolDevice],
+    task: &str,
+) -> Option<Lease<'a>> {
+    let held = candidates(pool, "default")
+        .into_iter()
+        .find_map(|d| locks.try_hold(d, &holder(task)).unwrap())?;
+    Some(held.boot(simctl).unwrap())
 }
 
 #[test]
@@ -182,16 +197,7 @@ fn a_lease_boots_the_first_free_device_and_shuts_it_down_on_release() {
     ]);
     let simctl = Simctl::new(&runner, None);
 
-    let lease = kr_sim::lease(
-        &simctl,
-        &locks,
-        &pool,
-        "default",
-        &holder("ratings"),
-        Duration::ZERO,
-        Some(Duration::ZERO),
-    )
-    .unwrap();
+    let lease = lease(&simctl, &locks, &pool, "ratings").unwrap();
     assert_eq!((lease.name(), lease.udid()), ("Krill-Verify-1", KRILL_1));
     assert_eq!(locks.holder(KRILL_1).unwrap().task, "ratings");
     lease.release().unwrap();
@@ -208,7 +214,7 @@ fn a_lease_boots_the_first_free_device_and_shuts_it_down_on_release() {
 }
 
 #[test]
-fn a_second_lease_gets_the_next_device_and_a_third_waits() {
+fn a_second_lease_gets_the_next_device_and_a_third_gets_none() {
     let dir = tempfile::tempdir().unwrap();
     let locks = DeviceLocks::new(dir.path());
     let pool = plan(&krill(2), &runtimes(), &devices()).unwrap();
@@ -229,39 +235,12 @@ fn a_second_lease_gets_the_next_device_and_a_third_waits() {
         rec_for("simctl/shutdown.json", RECORDED_UDID, KRILL_2),
     ]);
     let simctl = Simctl::new(&runner, None);
-    let wait = Some(Duration::from_millis(50));
-    let a = kr_sim::lease(
-        &simctl,
-        &locks,
-        &pool,
-        "default",
-        &holder("a"),
-        Duration::from_millis(10),
-        wait,
-    )
-    .unwrap();
-    let b = kr_sim::lease(
-        &simctl,
-        &locks,
-        &pool,
-        "default",
-        &holder("b"),
-        Duration::from_millis(10),
-        wait,
-    )
-    .unwrap();
+    let a = lease(&simctl, &locks, &pool, "a").unwrap();
+    let b = lease(&simctl, &locks, &pool, "b").unwrap();
     assert_eq!(b.name(), "Krill-Verify-2");
-    let c = kr_sim::lease(
-        &simctl,
-        &locks,
-        &pool,
-        "default",
-        &holder("c"),
-        Duration::from_millis(10),
-        wait,
-    );
-    let err = c.err().expect("all devices are leased").to_string();
-    assert!(err.contains("no free default simulator"), "{err}");
+    assert!(!locks.is_free(KRILL_1) && !locks.is_free(KRILL_2));
+    let c = lease(&simctl, &locks, &pool, "c");
+    assert!(c.is_none(), "all devices are leased");
     drop(a);
     drop(b);
 }
@@ -278,16 +257,7 @@ fn a_device_left_booted_by_a_crashed_holder_is_shut_down_before_reuse() {
         rec_for("simctl/shutdown.json", RECORDED_UDID, KRILL_1),
     ]);
     let simctl = Simctl::new(&runner, None);
-    let lease = kr_sim::lease(
-        &simctl,
-        &locks,
-        &pool,
-        "default",
-        &holder("x"),
-        Duration::ZERO,
-        Some(Duration::ZERO),
-    )
-    .unwrap();
+    let lease = lease(&simctl, &locks, &pool, "x").unwrap();
     lease.release().unwrap();
     assert_eq!(runner.calls().len(), 3);
 }
@@ -312,53 +282,78 @@ fn simctl_runs_with_the_projects_developer_dir() {
 }
 
 #[test]
-fn a_lease_times_the_wait_for_a_device_apart_from_its_boot() {
+fn a_device_held_but_not_booted_is_freed_without_touching_it() {
     let dir = tempfile::tempdir().unwrap();
     let locks = DeviceLocks::new(dir.path());
     let pool = plan(&krill(1), &runtimes(), &devices()).unwrap();
-    let timed = |ms| {
-        let mut boot = rec_for("simctl/bootstatus.json", RECORDED_UDID, KRILL_1);
-        boot.duration_ms = Some(ms);
-        boot
-    };
-    let shutdown = || rec_for("simctl/shutdown.json", RECORDED_UDID, KRILL_1);
-    let first = ReplayRunner::new(vec![shutdown(), timed(0), shutdown()]);
-    let second = ReplayRunner::new(vec![shutdown(), timed(100), shutdown()]);
-    let (first, second) = (Simctl::new(&first, None), Simctl::new(&second, None));
-    let poll = Duration::from_millis(10);
+    assert!(locks.is_free(KRILL_1), "never leased");
+    let held = locks.try_hold(&pool[0], &holder("a")).unwrap().unwrap();
+    assert!(!locks.is_free(KRILL_1));
+    assert!(locks.try_hold(&pool[0], &holder("b")).unwrap().is_none());
+    assert_eq!(locks.holder(KRILL_1).unwrap().task, "a");
+    drop(held);
+    assert!(locks.is_free(KRILL_1) && locks.holder(KRILL_1).is_none());
+}
 
-    let a = kr_sim::lease(&first, &locks, &pool, "default", &holder("a"), poll, None).unwrap();
-    assert_eq!(a.waited(), Duration::ZERO, "the device was free");
-    let (tx, rx) = std::sync::mpsc::channel();
-    let b = std::thread::scope(|scope| {
-        scope.spawn(move || {
-            rx.recv().unwrap();
-            std::thread::sleep(Duration::from_millis(400));
-            a.release().unwrap();
-        });
-        let mut rounds = 0;
-        kr_sim::lease_with_wait_notice(
-            &second,
-            &locks,
-            &pool,
-            "default",
-            &holder("b"),
-            poll,
-            None,
-            |busy| {
-                assert_eq!(busy.len(), 1);
-                assert_eq!(busy[0].0.name, "Krill-Verify-1");
-                if rounds == 0 {
-                    assert_eq!(busy[0].1.as_ref().unwrap().task, "a");
-                    tx.send(()).unwrap();
-                }
-                rounds += 1;
-            },
-        )
+#[test]
+fn a_lease_may_use_matching_devices_beyond_the_count_but_sync_does_not_change() {
+    const IOS_18_6: &str = "com.apple.CoreSimulator.SimRuntime.iOS-18-6";
+    let mut devices = devices();
+    let of_runtime = devices.devices.get_mut(IOS_18_6).unwrap();
+    let second = of_runtime
+        .iter()
+        .find(|d| d.name == "Krill-Verify-2")
         .unwrap()
+        .clone();
+    let ipad = of_runtime
+        .iter()
+        .find(|d| d.name == "Krill-Verify-iPad-1")
+        .unwrap()
+        .device_type_identifier
+        .clone();
+    let mut add = |name: &str, edit: &dyn Fn(&mut kr_machine::SimDevice)| {
+        let mut d = second.clone();
+        d.name = name.to_owned();
+        d.udid = format!("UDID-{name}");
+        edit(&mut d);
+        of_runtime.push(d);
+    };
+    add("Krill-Verify-10", &|_| {});
+    add("Krill-Verify-4", &|_| {});
+    add("Krill-Verify-4", &|d| {
+        d.udid = "same name, listed later".into()
     });
-    assert!(b.waited() >= Duration::from_millis(400), "{:?}", b.waited());
-    assert!(b.boot() >= Duration::from_millis(100), "{:?}", b.boot());
-    assert!(b.boot() < Duration::from_millis(400), "{:?}", b.boot());
-    b.release().unwrap();
+    // Not usable, or not of this kind.
+    add("Krill-Verify-5", &|d| d.is_available = false);
+    add("Krill-Verify-6", &|d| {
+        d.device_type_identifier = ipad.clone()
+    });
+    add("Krill-Verify-07", &|_| {});
+    add("Krill-Verify-iPhone-8", &|_| {});
+    add("Krill2-Verify-9", &|_| {});
+
+    let project = krill(1);
+    let found = existing_and_planned(&project, &runtimes(), &devices).unwrap();
+    let names = |kind| {
+        candidates(&found, kind)
+            .iter()
+            .map(|d| d.name.clone())
+            .collect::<Vec<_>>()
+    };
+    // Krill-Verify-3 is on another runtime.
+    assert_eq!(
+        names("default"),
+        [
+            "Krill-Verify-1",
+            "Krill-Verify-2",
+            "Krill-Verify-4",
+            "Krill-Verify-10"
+        ]
+    );
+    let fourth = found.iter().find(|d| d.name == "Krill-Verify-4").unwrap();
+    assert_eq!(fourth.udid.as_deref(), Some("UDID-Krill-Verify-4"));
+    assert_eq!(names("iPad"), ["Krill-Verify-iPad-1"]);
+    let planned = plan(&project, &runtimes(), &devices).unwrap();
+    let planned: Vec<&str> = planned.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(planned, ["Krill-Verify-1", "Krill-Verify-iPad-1"]);
 }

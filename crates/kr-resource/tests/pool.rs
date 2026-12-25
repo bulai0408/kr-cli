@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use jiff::Timestamp;
-use kr_resource::{Holder, Pool, RESERVATION, Resource, estimate_waits};
+use kr_resource::{Holder, Pool, RESERVATION, Resource, Turn, Wants, estimate_waits};
 
 fn holder(task: &str) -> Holder {
     Holder {
@@ -15,6 +15,7 @@ fn holder(task: &str) -> Holder {
         worktree: None,
         limits: None,
         progress: None,
+        wants: None,
     }
 }
 
@@ -277,4 +278,93 @@ fn a_reservation_at_the_head_does_not_hold_back_a_freed_slot() {
     drop(held);
 
     assert!(second.try_acquire(1).unwrap().is_some());
+}
+
+fn wanting(task: &str, any_of: &[&str]) -> Holder {
+    Holder {
+        wants: Some(Wants {
+            any_of: any_of.iter().map(|s| s.to_string()).collect(),
+            kind: "default".into(),
+            only: None,
+        }),
+        ..from(task, &format!("/wt/{task}"))
+    }
+}
+
+#[test]
+fn a_waiter_that_steps_aside_frees_the_turn_and_comes_back_to_its_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::new(dir.path());
+    let res = Resource::Sim;
+    let mut first = pool.enqueue(res, &wanting("first", &["a"])).unwrap();
+    let second = pool.enqueue(res, &wanting("second", &["b"])).unwrap();
+    assert_eq!(second.turn(1, |_| true).unwrap(), Turn::NotYet);
+    first.step_aside().unwrap();
+    let turn = second.turn(1, |t| t != "a").unwrap();
+    assert_eq!(turn, Turn::Take("b".into()), "nobody waits behind it");
+    assert_eq!(second.turn(1, |_| false).unwrap(), Turn::NothingFree);
+    // What it waits for is free again: it is about to come back, so the slot is its.
+    assert_eq!(second.turn(1, |_| true).unwrap(), Turn::NotYet);
+    assert_eq!(second.turn(2, |_| true).unwrap(), Turn::Take("b".into()));
+    assert_eq!(pool.aside(res).unwrap()[0].holder.task, "first");
+    first.rejoin().unwrap();
+    assert_eq!(first.turn(1, |_| true).unwrap(), Turn::Take("a".into()));
+    assert_eq!(second.turn(1, |t| t != "a").unwrap(), Turn::NotYet);
+    let slot = first.try_acquire(1).unwrap().unwrap();
+    assert!(slot.holder().wants.is_none());
+    first.step_aside().unwrap();
+    drop(first);
+    assert!(pool.aside(res).unwrap().is_empty());
+}
+
+#[test]
+fn an_earlier_waiter_claims_a_thing_in_the_queue_and_aside_but_not_while_held_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::new(dir.path());
+    let res = Resource::Sim;
+    let mut first = pool.enqueue(res, &wanting("first", &["a"])).unwrap();
+    let mut second = pool.enqueue(res, &wanting("second", &["a"])).unwrap();
+    // Someone who needs only a slot claims nothing.
+    let _lock = pool.enqueue(res, &holder("lock")).unwrap();
+    second.step_aside().unwrap();
+    let free = |_: &str| true;
+    assert_eq!(second.pick(free).unwrap(), None);
+    first.step_aside().unwrap();
+    assert_eq!(second.pick(free).unwrap(), None);
+    assert_eq!(first.pick(free).unwrap().as_deref(), Some("a"));
+    assert_eq!(first.pick(|_| false).unwrap(), None);
+    first.stop_claiming().unwrap();
+    assert_eq!(second.pick(free).unwrap().as_deref(), Some("a"));
+    assert_eq!(pool.aside(res).unwrap().len(), 1);
+}
+
+#[test]
+fn a_waiter_killed_while_aside_claims_nothing_and_gets_its_place_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::new(dir.path());
+    let res = Resource::Sim;
+    let mut first = pool.enqueue(res, &wanting("first", &["a"])).unwrap();
+    first.step_aside().unwrap();
+    let second = pool.enqueue(res, &wanting("second", &["a"])).unwrap();
+    first.leave_reservation();
+    assert_eq!(second.pick(|_| true).unwrap().as_deref(), Some("a"));
+    let mut back = pool.enqueue(res, &wanting("first", &["a"])).unwrap();
+    assert!(back.resumed());
+    back.rejoin().unwrap();
+    assert_eq!(back.turn(1, |_| true).unwrap(), Turn::Take("a".into()));
+    assert_eq!(second.turn(1, |_| true).unwrap(), Turn::NotYet);
+    // Without a return, the ticket goes when its reservation ends.
+    back.step_aside().unwrap();
+    back.leave_reservation();
+    let aside = dir.path().join("sim/aside");
+    for e in std::fs::read_dir(&aside).unwrap() {
+        let file = std::fs::File::options()
+            .write(true)
+            .open(e.unwrap().path())
+            .unwrap();
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(11 * 60))
+            .unwrap();
+    }
+    assert!(pool.aside(res).unwrap().is_empty());
+    assert_eq!(std::fs::read_dir(&aside).unwrap().count(), 0);
 }

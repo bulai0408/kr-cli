@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,7 @@ use super::decide;
 use super::human_duration;
 use super::quarantine::Quarantine;
 use super::remote;
+use crate::lease::{Granted, Request, Unneeded};
 use crate::{Ctx, Loaded, slots};
 
 #[derive(Debug, Args)]
@@ -1054,7 +1056,8 @@ fn run_items(s: &Shared<'_>, items: Vec<WorkItem>) -> Result<(Vec<ItemResult>, V
         return Ok((results, not_started));
     }
     let simctl = Simctl::new(s.runner, s.developer_dir.map(Path::to_path_buf));
-    let pool = kr_sim::plan(s.project, &simctl.runtimes()?, &simctl.devices()?)?;
+    // Also the devices beyond this worktree's `count` that the pool has (ADR 0034).
+    let pool = kr_sim::existing_and_planned(s.project, &simctl.runtimes()?, &simctl.devices()?)?;
     let pool = s.pool.get_or_init(|| pool);
     let capacity = s.loaded.capacity(Resource::Sim, s.runner)? as usize;
     let mut collected = Vec::new();
@@ -1079,6 +1082,7 @@ fn run_items(s: &Shared<'_>, items: Vec<WorkItem>) -> Result<(Vec<ItemResult>, V
         is_ipad(s.project, kind)
     });
     let locks = DeviceLocks::new(kr_sim::locks_dir(&s.loaded.state_dir));
+    let unneeded: Vec<AtomicBool> = lanes.order.iter().map(|_| AtomicBool::default()).collect();
     let outcome = std::thread::scope(|scope| {
         let (tx, rx) = mpsc::channel();
         let mut exec = RealLanes {
@@ -1089,6 +1093,7 @@ fn run_items(s: &Shared<'_>, items: Vec<WorkItem>) -> Result<(Vec<ItemResult>, V
             estimates: &history,
             scope,
             kinds: lanes.order.clone(),
+            unneeded: &unneeded,
             held: lanes.order.iter().map(|_| Held::default()).collect(),
             tx,
             rx,
@@ -1196,7 +1201,7 @@ pub(crate) fn is_ipad(project: &ProjectConfig, kind: &str) -> bool {
         .is_some_and(|k| k.device_type.contains("iPad"))
 }
 
-/// The real lanes: `sim` slots from the resource layer, leased pool simulators and
+/// The real lanes: `sim` slots and pool simulators taken together, and
 /// [`run_item_or_fail`]. Actions that wait run on their own thread and report back.
 struct RealLanes<'scope, 'env, 'data> {
     s: &'env Shared<'data>,
@@ -1207,6 +1212,8 @@ struct RealLanes<'scope, 'env, 'data> {
     estimates: &'env BTreeMap<String, Duration>,
     scope: &'scope std::thread::Scope<'scope, 'env>,
     kinds: Vec<String>,
+    /// Per lane, set when it should stop queueing.
+    unneeded: &'env [AtomicBool],
     held: Vec<Held<'env>>,
     tx: mpsc::Sender<Report<'env>>,
     rx: mpsc::Receiver<Report<'env>>,
@@ -1234,6 +1241,8 @@ impl<'scope, 'env, 'data> RealLanes<'scope, 'env, 'data> {
 #[derive(Default)]
 struct Held<'a> {
     taken: Option<slots::Taken>,
+    /// Taken with the slot, not booted yet.
+    device: Option<Granted>,
     lease: Option<(Lease<'a>, Instant)>,
 }
 
@@ -1241,6 +1250,8 @@ struct Held<'a> {
 struct Report<'a> {
     done: Done<ItemResult>,
     taken: Option<slots::Taken>,
+    /// Taken with the slot, not booted yet.
+    device: Option<Granted>,
     lease: Option<(Lease<'a>, Instant)>,
 }
 
@@ -1249,6 +1260,7 @@ impl<'a> Report<'a> {
         Self {
             done,
             taken: None,
+            device: None,
             lease: None,
         }
     }
@@ -1263,26 +1275,39 @@ impl<'scope, 'env, 'data> Executor for RealLanes<'scope, 'env, 'data> {
         match action {
             Action::Take(lane) => {
                 let task = format!("run {} lane", self.kinds[lane]);
+                let (locks, pool, tx) = (self.locks, self.pool, self.tx.clone());
+                let (kind, unneeded) = (self.kinds[lane].clone(), &self.unneeded[lane]);
                 self.spawn(lane, move || {
-                    match slots::take(s.ctx, s.loaded, s.runner, s.run_id, Resource::Sim, &task) {
-                        Ok(taken) => Report {
+                    let taken = Request::new(&kind, None, pool, locks).and_then(|mut request| {
+                        request.unneeded = Some(unneeded);
+                        request.on_wait = Some(Box::new(move || {
+                            let _ = tx.send(Report::done(Done::SteppedAside(lane)));
+                        }));
+                        slots::take_with_device(
+                            s.ctx,
+                            s.loaded,
+                            s.runner,
+                            s.run_id,
+                            &task,
+                            &mut request,
+                        )
+                    });
+                    match taken {
+                        Ok((taken, device)) => Report {
                             taken: Some(taken),
+                            device: Some(device),
                             ..Report::done(Done::Taken(lane))
                         },
+                        Err(e) if e.is::<Unneeded>() => Report::done(Done::GaveUp(lane)),
                         Err(e) => Report::done(Done::Failed(lane, e)),
                     }
                 });
             }
             Action::Lease(lane) => {
-                let taken = self.held[lane]
-                    .taken
-                    .take()
-                    .expect("a lane leases with a slot");
-                let (simctl, locks, pool) = (self.simctl, self.locks, self.pool);
-                let kind = self.kinds[lane].clone();
-                self.spawn(lane, move || {
-                    lease(s, simctl, locks, pool, &kind, lane, taken)
-                });
+                let held = std::mem::take(&mut self.held[lane]);
+                let (taken, device) = held.taken.zip(held.device).expect("a lane took both");
+                let simctl = self.simctl;
+                self.spawn(lane, move || boot(s, simctl, lane, taken, device));
             }
             Action::Run(lane, item) => {
                 let (lease, _) = self.held[lane].lease.as_ref().expect("a lane runs leased");
@@ -1299,11 +1324,13 @@ impl<'scope, 'env, 'data> Executor for RealLanes<'scope, 'env, 'data> {
                 self.spawn(lane, move || Report::done(release(s, lane, held, ok)));
             }
             Action::GiveBack(lane) => {
-                let taken = self.held[lane]
-                    .taken
-                    .take()
-                    .expect("a lane gives back a slot");
-                let done = match slots::give_back(s.loaded, s.run_id, taken, Some(0)) {
+                let held = std::mem::take(&mut self.held[lane]);
+                let taken = held.taken.expect("a lane gives back a slot");
+                let device = held.device.map_or(Ok(()), |device| {
+                    device.give_back(s.loaded, s.run_id, &taken.task)
+                });
+                let back = slots::give_back(s.loaded, s.run_id, taken, Some(0));
+                let done = match device.and(back) {
                     Ok(()) => Done::Released(lane),
                     Err(e) => Done::Failed(lane, e),
                 };
@@ -1315,11 +1342,15 @@ impl<'scope, 'env, 'data> Executor for RealLanes<'scope, 'env, 'data> {
     fn wait(&mut self) -> Done<ItemResult> {
         let report = self.rx.recv().expect("lane threads report back");
         let lane = match &report.done {
-            Done::Taken(l) | Done::Leased(l) | Done::Ran(l, _) | Done::Released(l) => *l,
+            Done::Taken(l) | Done::SteppedAside(l) | Done::GaveUp(l) => *l,
+            Done::Leased(l) | Done::Ran(l, _) | Done::Released(l) => *l,
             Done::Failed(l, _) => *l,
         };
         if report.taken.is_some() {
             self.held[lane].taken = report.taken;
+        }
+        if report.device.is_some() {
+            self.held[lane].device = report.device;
         }
         if report.lease.is_some() {
             self.held[lane].lease = report.lease;
@@ -1329,6 +1360,10 @@ impl<'scope, 'env, 'data> Executor for RealLanes<'scope, 'env, 'data> {
 
     fn stopped(&self) -> bool {
         kr_exec::stop_signal().is_some()
+    }
+
+    fn unneeded(&mut self, lane: LaneId) {
+        self.unneeded[lane].store(true, Ordering::Relaxed);
     }
 
     fn chose(&mut self, lane: LaneId, queue: &VecDeque<WorkItem>) {
@@ -1353,25 +1388,20 @@ impl<'scope, 'env, 'data> Executor for RealLanes<'scope, 'env, 'data> {
     }
 }
 
-/// Leases and boots a device for a lane that holds `taken`; gives the slot back if
-/// that fails.
-fn lease<'a>(
+/// Boots the device a lane took with its slot; gives both back if that fails.
+fn boot<'a>(
     s: &Shared<'_>,
     simctl: &'a Simctl<'a>,
-    locks: &DeviceLocks,
-    pool: &[PoolDevice],
-    kind: &str,
     lane: LaneId,
     taken: slots::Taken,
+    device: Granted,
 ) -> Report<'a> {
-    let request = crate::lease::Request::new(kind, None);
-    let leased = crate::lease::lease(
-        s.ctx, s.loaded, s.run_id, simctl, locks, pool, request, &taken,
-    );
+    let leased = device.boot(s.loaded, s.run_id, simctl, &taken.task, taken.slot.index());
     match leased {
         Ok(lease) => Report {
             done: Done::Leased(lane),
             taken: Some(taken),
+            device: None,
             lease: Some((lease, Instant::now())),
         },
         Err(e) => {

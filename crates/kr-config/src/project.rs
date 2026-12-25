@@ -307,6 +307,18 @@ impl ProjectConfig {
             .collect()
     }
 
+    /// The `<N>` of a pool device name of `kind`, whether or not `count` covers it.
+    pub fn device_number(&self, kind: &str, name: &str) -> Option<u32> {
+        let mut rest = name
+            .strip_prefix(self.project.name.as_str())?
+            .strip_prefix("-Verify-")?;
+        if kind != DEFAULT_DEVICE {
+            rest = rest.strip_prefix(kind)?.strip_prefix('-')?;
+        }
+        let n: u32 = rest.parse().ok()?;
+        (n > 0 && n.to_string() == rest).then_some(n)
+    }
+
     /// Checks references between sections. Each problem has the key path it is about.
     pub fn problems(&self) -> Vec<Problem> {
         let mut out = Vec::new();

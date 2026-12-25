@@ -173,8 +173,8 @@ struct Recorded {
     lanes: Vec<String>,
     capacity: usize,
     devices: BTreeMap<String, BTreeSet<String>>,
-    /// From getting a slot to a booted device, per lease: the boot and, while kr waited
-    /// for a device holding the slot, that wait. What the replay of this run needs.
+    /// The boot and the wait for a device, per lease: how much later than its turn for a
+    /// slot the lane could start. What the replay of this run needs.
     lane_starts: Vec<Duration>,
     /// The boots alone; what other settings are simulated with. Empty for runs of kr
     /// 0.1.8 or older, whose `boot_ms` has the wait in it.

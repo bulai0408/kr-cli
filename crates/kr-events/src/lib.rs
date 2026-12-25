@@ -47,7 +47,9 @@ pub enum EventKind {
     /// A task joined the queue of a resource. Fields: resource, task, capacity, git
     /// (`{commit, dirty}` of the working directory's repository; null outside one).
     QueueStart,
-    /// A task got a slot. Fields include `waited_ms`.
+    /// A task got a slot. Fields include `waited_ms`, all the time since it asked. If it
+    /// took a pool device with it, `device_wait_ms` is the part it waited for the device
+    /// while a slot was free.
     SlotAcquired,
     /// A task gave a slot back. Fields include `held_ms`. `kr lock --compilation-cache`
     /// adds `compilation_cache` (ADR 0028): enabled, and dir and xcconfig when on, or
@@ -67,8 +69,9 @@ pub enum EventKind {
     LoadWait,
     /// The load check passed. Fields: resource, task, `waited_ms`, `checks`, `timed_out`.
     LoadOk,
-    /// The old machine-wide lock was taken (ADR 0009). Fields: `waited_ms`, owner it
-    /// waited for.
+    /// The old machine-wide lock was taken (ADR 0009). Fields: resource and task it was
+    /// taken for (not from kr 0.1.8 or older), `waited_ms`, owner it waited for. A task
+    /// that gives it back before it got a slot (ADR 0025, 0034) writes it again.
     MachineLock,
     /// A build was skipped: its inputs match its last successful build. Fields: job, hash.
     BuildCacheHit,
@@ -106,11 +109,15 @@ pub enum EventKind {
     Rerun,
     /// A filter passed the static check but selected nothing on the device.
     FilterMismatch,
-    /// A task holds a `sim` slot and every pool device that would do is taken; written
-    /// once, when the wait starts, so a waiter that is killed leaves a trace too. Fields:
-    /// resource (`sim`), task, pid, kind (device kind), device (the one device
-    /// asked for by name or UDID, else null), candidates (how many devices would do).
+    /// A slot was free for a task, but no pool device that would do was: it lets others
+    /// have the slot and waits (ADR 0034). Written once, when the wait starts, so a waiter
+    /// that is killed leaves a trace too. Fields: resource (`sim`), task, pid, kind (device
+    /// kind), device (the one device asked for by name or UDID, else null), candidates
+    /// (how many devices would do).
     DeviceWait,
+    /// The wait a [`EventKind::DeviceWait`] began ended without a lease, because other
+    /// lanes of the run had done the work. Fields: resource, task, pid, kind, device.
+    DeviceUnneeded,
     /// A pool simulator was leased and booted. Fields: device, udid, kind, task, slot,
     /// candidates and `device_wait_ms` (0 if a device was free at once), `boot_ms` (the
     /// shutdown and boot alone); `kr pool lease` adds selection {by, value}.

@@ -20,6 +20,7 @@ fn holder(task: &str) -> Holder {
         worktree: None,
         limits: None,
         progress: None,
+        wants: None,
     }
 }
 

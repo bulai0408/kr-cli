@@ -574,6 +574,26 @@ fn a_long_enumeration_output_is_read_whole_not_just_its_tail() {
 impl Sample {
     /// Starts kr in the background, for tests that act while it runs.
     fn spawn(&self, recordings: &[Recording], args: &[&str]) -> std::process::Child {
+        self.spawn_env(recordings, args, &[])
+    }
+
+    fn spawn_env(
+        &self,
+        recordings: &[Recording],
+        args: &[&str],
+        env: &[(&str, String)],
+    ) -> std::process::Child {
+        self.command(recordings)
+            .args(args)
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    /// kr in the repo with `recordings`, one `build` and one `sim` slot.
+    fn command(&self, recordings: &[Recording]) -> std::process::Command {
         let dir = self.home.path().join(format!("replay-{}", rand_suffix()));
         std::fs::create_dir_all(&dir).unwrap();
         let files: Vec<String> = recordings
@@ -585,20 +605,16 @@ impl Sample {
                 p.display().to_string()
             })
             .collect();
-        std::process::Command::new(assert_cmd::cargo::cargo_bin("kr"))
-            .env_clear()
+        let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("kr"));
+        cmd.env_clear()
             .env("HOME", self.home.path())
             .env("NO_COLOR", "1")
             .env("KR_REPLAY", files.join(":"))
             .env("KR_APPLICATIONS", root().join("tests/fixtures/xcode/apps"))
             .env("KR_RESOURCES__BUILD", "1")
             .env("KR_RESOURCES__SIM", "1")
-            .current_dir(self.home.path().join("repo"))
-            .args(args)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap()
+            .current_dir(self.home.path().join("repo"));
+        cmd
     }
 
     fn event_count(&self) -> usize {
@@ -654,6 +670,7 @@ fn holder() -> kr_resource::Holder {
         worktree: None,
         limits: None,
         progress: None,
+        wants: None,
     }
 }
 
@@ -2888,4 +2905,352 @@ fn changed_runs_keep_selection_and_quarantine_decisions_in_one_namespace() {
             1
         );
     }
+}
+
+// --- Waiting for a pool device (#110, ADR 0034) ---
+
+/// Leases the device `udid` for this test, as another task would.
+fn hold_device(s: &Sample, udid: &str) -> std::fs::File {
+    let sims = kr_sim::locks_dir(&s.state());
+    std::fs::create_dir_all(&sims).unwrap();
+    let file = std::fs::File::create(sims.join(format!("{udid}.lock"))).unwrap();
+    file.lock().unwrap();
+    file
+}
+
+/// The recordings, with everything on the first simulator recorded on the second too.
+fn on_both_devices() -> Vec<Recording> {
+    let gate = recordings("gate-default");
+    let mut recs = gate.clone();
+    recs.extend(
+        gate.iter()
+            .filter(|r| r.args.iter().any(|a| a.contains(UDID_1)))
+            .map(|r| {
+                let mut r = r.clone();
+                r.args = r.args.iter().map(|a| a.replace(UDID_1, UDID_2)).collect();
+                r
+            }),
+    );
+    recs
+}
+
+#[test]
+fn an_ipad_lane_that_waits_for_its_device_leaves_the_only_slot_to_the_iphone_lane() {
+    let s = Sample::new();
+    let recs = with_an_ipad(&s);
+    let ipad = hold_device(&s, UDID_2);
+    let child = s.spawn(&recs, &["run", "launch", "settings"]);
+    // `sim` is 1: this item could not run if the iPad lane kept the slot.
+    s.wait_for_event(0, |e| {
+        e["type"] == "item_end" && e["fields"]["item"] == "launch"
+    });
+    let waits: Vec<serde_json::Value> = s
+        .events()
+        .into_iter()
+        .filter(|e| e["type"] == "device_wait")
+        .collect();
+    assert_eq!(waits.len(), 1);
+    assert_eq!(waits[0]["fields"]["kind"], "iPad");
+    drop(ipad);
+    let (code, out) = wait_with_output(child);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("run: 2/2 PASS"), "{out}");
+}
+
+#[test]
+fn a_run_ends_without_waiting_for_a_device_it_no_longer_needs() {
+    let s = Sample::new();
+    // Never given back while the run goes on.
+    let _second = hold_device(&s, UDID_2);
+    let (code, out) = s.kr_env(
+        &on_both_devices(),
+        &["run", "launch", "settings"],
+        &[("KR_RESOURCES__SIM", "2")],
+    );
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("run: 2/2 PASS"), "{out}");
+    let events = s.events();
+    let leases = events.iter().filter(|e| e["type"] == "sim_leased").count();
+    assert_eq!(leases, 1);
+    // The second lane left while it waited, instead of taking the first one's device
+    // and slot afterwards only to give them back.
+    let slots = events
+        .iter()
+        .filter(|e| e["type"] == "slot_acquired" && e["fields"]["resource"] == "sim")
+        .count();
+    assert_eq!(slots, 1);
+    let (code, report) = s.kr(&[], &["report", "--json"]);
+    assert_eq!(code, Some(0), "{report}");
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    let kind = &report["device_waits"]["kinds"][0];
+    assert_eq!(
+        (&kind["leases"], &kind["unfinished"]),
+        (&1.into(), &0.into()),
+        "a wait that ended because the work was done is not unfinished: {kind}"
+    );
+    for list in [
+        s.pool().aside(kr_resource::Resource::Sim).unwrap(),
+        s.pool()
+            .status(kr_resource::Resource::Sim, 2)
+            .unwrap()
+            .waiters,
+    ] {
+        assert!(list.is_empty(), "{list:?}");
+    }
+}
+
+#[test]
+fn a_run_uses_pool_devices_beyond_the_count_of_its_worktree() {
+    let s = Sample::new();
+    let config = s.home.path().join("repo/.kr.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("count = 2"));
+    std::fs::write(&config, text.replace("count = 2", "count = 1")).unwrap();
+    let _first = hold_device(&s, UDID_1);
+    let (code, out) = s.kr(&on_both_devices(), &["run", "settings"]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(
+        out.contains("PASS: settings (1 tests, KrSample-Verify-2, "),
+        "{out}"
+    );
+    let events = s.events();
+    let end = events.iter().find(|e| e["type"] == "item_end").unwrap();
+    assert_eq!(
+        end["fields"]["identity"]["device_type"], "iPhone 16 Pro",
+        "{end}"
+    );
+}
+
+/// Kills a process group when dropped, so that a deadlock fails the test instead of
+/// hanging it.
+struct Group(std::process::Child);
+
+impl Group {
+    fn spawn(cmd: &mut std::process::Command) -> Self {
+        use std::os::unix::process::CommandExt;
+        Self(cmd.process_group(0).spawn().unwrap())
+    }
+
+    /// The exit code, or `None` if it still runs after `limit`.
+    fn wait(&mut self, limit: std::time::Duration) -> Option<i32> {
+        let start = std::time::Instant::now();
+        while start.elapsed() < limit {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                return Some(status.code().unwrap_or(-1));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        None
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        // Reaped children are gone; their group ID may belong to someone else.
+        if matches!(self.0.try_wait(), Ok(None)) {
+            unsafe { libc::kill(-(self.0.id() as i32), libc::SIGKILL) };
+            let _ = self.0.wait();
+        }
+    }
+}
+
+const LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+impl Sample {
+    fn legacy_lock(&self) -> PathBuf {
+        self.home.path().join("native-build.lock")
+    }
+
+    /// The old machine-lock bridge, pointed at this test's directory.
+    fn bridge(&self) -> [(&'static str, String); 3] {
+        let queue = self.home.path().join("native-build.queue");
+        [
+            (
+                "KR_LEGACY__MACHINE_LOCK",
+                self.legacy_lock().display().to_string(),
+            ),
+            ("KR_LEGACY__QUEUE", queue.display().to_string()),
+            ("KR_LEGACY__POLL", "1s".to_owned()),
+        ]
+    }
+
+    /// An old script that holds the machine lock, runs `body` once `<home>/go` exists,
+    /// and gives the lock back.
+    fn old_script(&self, recordings: &[Recording], body: &str) -> Group {
+        let script = format!(
+            r#"mkdir "$LOCK" && echo "krill-e2e outer $$ 2026-10-16T00:00:00Z" > "$LOCK/owner"
+while [ ! -f "$HOME/go" ]; do sleep 0.05; done
+{body}
+status=$?
+rm "$LOCK/owner"; rmdir "$LOCK"
+exit $status"#
+        );
+        // `command` has the environment a nested kr needs.
+        let kr = self.command(recordings);
+        let mut sh = std::process::Command::new("sh");
+        sh.args(["-c", &script])
+            .env_clear()
+            .envs(kr.get_envs().filter_map(|(k, v)| Some((k, v?))))
+            .envs(self.bridge())
+            .env("PATH", "/bin:/usr/bin")
+            .env("LOCK", self.legacy_lock())
+            .env("KR", kr.get_program())
+            .current_dir(self.home.path().join("repo"));
+        let script = Group::spawn(&mut sh);
+        wait_until(|| self.legacy_lock().join("owner").exists());
+        script
+    }
+
+    fn go(&self) {
+        std::fs::write(self.home.path().join("go"), "").unwrap();
+    }
+
+    /// Tickets of waiters that stepped aside: the files' names and paths.
+    fn aside_files(&self) -> Vec<PathBuf> {
+        std::fs::read_dir(self.state().join("resources/sim/aside"))
+            .into_iter()
+            .flatten()
+            .map(|e| e.unwrap().path())
+            .collect()
+    }
+
+    fn device_waits(&self) -> usize {
+        if self.event_count() == 0 {
+            return 0;
+        }
+        let events = self.events();
+        events.iter().filter(|e| e["type"] == "device_wait").count()
+    }
+}
+
+fn wait_until(mut ready: impl FnMut() -> bool) {
+    let start = std::time::Instant::now();
+    while !ready() {
+        assert!(start.elapsed() < LIMIT, "timed out");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn lanes_that_wait_for_the_old_machine_lock_claim_no_device_its_holder_needs() {
+    let s = Sample::new();
+    let recs = with_an_ipad(&s);
+    let devices = [hold_device(&s, UDID_1), hold_device(&s, UDID_2)];
+    let mut run = Group::spawn(
+        s.command(&recs)
+            .args(["run", "launch", "settings"])
+            .envs(s.bridge())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()),
+    );
+    wait_until(|| s.device_waits() == 2);
+    // Which lane asks for the lock first is up to timing, so the script needs the
+    // devices of both. It holds the lock until it has had them.
+    let lease = |kind| format!(r#""$KR" pool lease --kind {kind} -- true"#);
+    let mut script = s.old_script(&recs, &format!("{} && {}", lease("iPad"), lease("default")));
+    drop(devices);
+    // Both lanes see their device and go for the lock.
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    s.go();
+    assert_eq!(
+        script.wait(LIMIT),
+        Some(0),
+        "deadlock: the script waits for a device a lane claims, the lanes for the script"
+    );
+    assert_eq!(run.wait(LIMIT), Some(0));
+    let ended = s
+        .events()
+        .iter()
+        .filter(|e| e["type"] == "item_end")
+        .count();
+    assert_eq!(ended, 2);
+}
+
+#[test]
+fn a_lane_stopped_while_it_waits_for_the_old_machine_lock_gets_its_place_back() {
+    let s = Sample::new();
+    let recs = on_both_devices();
+    let devices = [hold_device(&s, UDID_1), hold_device(&s, UDID_2)];
+    let mut run = Group::spawn(
+        s.command(&recs)
+            .args(["run", "settings"])
+            .envs(s.bridge())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()),
+    );
+    wait_until(|| s.device_waits() == 1);
+    let mut script = s.old_script(&[], "true");
+    drop(devices);
+    let idle = || {
+        let files = s.aside_files();
+        files.into_iter().find(|p| p.extension().unwrap() == "idle")
+    };
+    wait_until(|| idle().is_some());
+    // The wait counts as alive, however long it takes: the reservation starts when kr
+    // is gone, not when the ticket was last in the queue.
+    let ticket = idle().unwrap();
+    let long_ago = std::time::SystemTime::now() - 2 * kr_resource::RESERVATION;
+    let file = std::fs::File::options().write(true).open(&ticket).unwrap();
+    file.set_modified(long_ago).unwrap();
+    wait_until(|| std::fs::metadata(&ticket).unwrap().modified().unwrap() > long_ago);
+    unsafe { libc::kill(run.0.id() as i32, libc::SIGTERM) };
+    assert!(run.wait(LIMIT).is_some());
+    assert_eq!(s.aside_files(), [ticket], "the place stays reserved");
+    s.go();
+    assert_eq!(script.wait(LIMIT), Some(0));
+
+    let seen = s.event_count();
+    let (code, out) = s.kr(&recs, &["run", "settings"]);
+    assert_eq!(code, Some(0), "{out}");
+    let events = s.events();
+    let acquired = events[seen..]
+        .iter()
+        .find(|e| e["type"] == "slot_acquired" && e["fields"]["resource"] == "sim")
+        .unwrap();
+    assert_eq!(acquired["fields"]["resumed_place"], true, "{acquired}");
+    assert!(s.aside_files().is_empty());
+}
+
+#[test]
+fn a_lane_held_up_by_the_load_leaves_when_the_work_is_done() {
+    let s = Sample::new();
+    let second = hold_device(&s, UDID_2);
+    // Readings are used up in order. Five are fine: the build before and after it queued,
+    // both lanes before they queued, and the first lane once it had its slot. From its
+    // first item on the load is too high, so also when the second lane sees its device.
+    let mut recs: Vec<Recording> = on_both_devices()
+        .into_iter()
+        .filter(|r| r.program != "sysctl")
+        .map(|mut r| {
+            if r.args.first().is_some_and(|a| a == "test-without-building") {
+                r.duration_ms = Some(1500);
+            }
+            r
+        })
+        .collect();
+    recs.extend(vec![sysctl_with_load(1.0); 5]);
+    recs.extend(vec![sysctl_with_load(99.0); 40]);
+    let mut run = Group::spawn(
+        s.command(&recs)
+            .args(["run", "settings", "unit"])
+            .env("KR_RESOURCES__SIM", "2")
+            .env("KR_LOAD__BLOCK", "true")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()),
+    );
+    let seen = |kind: &str| s.event_count() > 0 && s.events().iter().any(|e| e["type"] == kind);
+    wait_until(|| seen("item_start") && seen("device_wait"));
+    drop(second);
+    wait_until(|| seen("load_wait"));
+    assert_eq!(run.wait(LIMIT), Some(0));
+    let events = s.events();
+    let ts = |kind: &str| -> jiff::Timestamp {
+        let last = events.iter().rfind(|e| e["type"] == kind).unwrap();
+        last["ts"].as_str().unwrap().parse().unwrap()
+    };
+    // The next load reading would be 15 s after the first high one.
+    let lingered = ts("run_end").duration_since(ts("item_end"));
+    assert!(lingered.as_secs() < 5, "{lingered}");
+    let unneeded = events.iter().filter(|e| e["type"] == "device_unneeded");
+    assert_eq!(unneeded.count(), 1);
 }

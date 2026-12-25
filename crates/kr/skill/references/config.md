@@ -51,7 +51,7 @@ Optional fields may be omitted. A default of "unset" passes no override to Xcode
 | `simulators.runtime` | Installed runtime name or identifier for all kinds; unset. Required here or per kind. | `"iOS 27.0"` |
 | `simulators.devices` | Named device kinds; empty map. `default` produces Atlas-Verify-1; other kinds produce Atlas-Verify-iPad-1. | `[simulators.devices.default]` |
 | `simulators.devices.<kind>.device_type` | Required installed device type name or identifier compatible with runtime. | `"iPhone 17 Pro"` |
-| `simulators.devices.<kind>.count` | Number of pool devices, at least 1; default 1. Does not override machine sim capacity. | `3` |
+| `simulators.devices.<kind>.count` | Number of pool devices `kr pool sync` creates, at least 1; default 1. Leases by kind also use matching devices beyond it. Does not override machine sim capacity. | `3` |
 | `simulators.devices.<kind>.runtime` | Runtime override for this kind; unset (inherits simulators.runtime). | `"iOS 26.5"` |
 | `suites.<name>.type` | Required: build, test, or command. | `"test"` |
 | `suites.<name>.dir` | Working directory relative to root; unset (root). Build/test with dir use their own project/package instead of project.xcodeproj/workspace. | `"Packages/Core"` |
