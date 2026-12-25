@@ -1160,6 +1160,9 @@ fn a_host_lost_during_the_run_leaves_every_item_unverified() {
                 .starts_with("lost the connection to localhost during the run: "),
             "{e}"
         );
+        // Nobody knows whether it started, so it is no sample.
+        let event: kr_events::Event = serde_json::from_value(e.clone()).unwrap();
+        assert!(!event.is_item_sample(), "{e}");
     }
     let end = &r.events_of("run_end")[0];
     assert_eq!(end["fields"]["ok"], false);

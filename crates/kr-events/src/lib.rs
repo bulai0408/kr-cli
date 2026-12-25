@@ -103,8 +103,9 @@ pub enum EventKind {
     /// `--xctestrun` changed while a part of the item ran (ADR 0035 §4): the item failed, its
     /// tests say only what xcodebuild did, and statistics leave it out.
     ///
-    /// `not_run` (a string, why) is there when none of its tests were started: its device or
-    /// its products were not there, its preparation failed. Statistics leave it out.
+    /// `not_run` (a string, why) is there when no test of it is known to have started: its
+    /// device or its products were not there, its preparation failed, xcodebuild could not list
+    /// its tests or ended without the result of any. Statistics leave it out.
     ///
     /// An item of `kr run --only` (kind "tests") is a test class. It has `parts`: each part's
     /// number, device, started, ended, passed, tests (how many), xcresult and log. What it

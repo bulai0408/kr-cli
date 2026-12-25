@@ -1765,3 +1765,26 @@ fn an_index_that_cannot_be_written_is_not_pointed_to() {
         ran.out
     );
 }
+
+#[test]
+fn a_class_without_a_directory_points_to_no_log() {
+    let s = Sample::new();
+    let slow = edited(named("many"), runs, |r| r.duration_ms = Some(700));
+    let args = ["run", "--only", MANY, "--only", ATTACH];
+    let child = s.command(&slow, &args).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while s.of("item_start").is_empty() {
+        assert!(Instant::now() < deadline, "no item started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // A file is where the directory of the class that runs next should be.
+    std::fs::write(evidence(&s).join("KrSampleUITests.AttachUITests"), "").unwrap();
+    let ran = finish(child);
+    assert_eq!(ran.code, Some(1), "{}{}", ran.out, ran.err);
+    let item = ran.item(ATTACH);
+    assert!(item.starts_with("FAIL: "), "{item}");
+    assert!(!item.contains("log: "), "{item}");
+    let end = s.of("item_end").pop().unwrap();
+    assert_eq!((&end["item"], &end["log"]), (&json!(ATTACH), &Value::Null));
+    assert!(end["not_run"].is_string(), "{end:#}");
+}
