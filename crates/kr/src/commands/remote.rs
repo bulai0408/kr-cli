@@ -79,12 +79,19 @@ fn needs_signing(project: &ProjectConfig, sel: &Selection) -> Result<Vec<String>
         return Ok(Vec::new());
     }
     let one = |suites: &[String], scenarios: &[String]| Selection {
-        selection: None,
         suites: suites.to_vec(),
         scenarios: scenarios.to_vec(),
         on_device: sel.on_device,
         device: sel.device.clone(),
+        ..Selection::default()
     };
+    let named = sel.named.iter().map(|named| {
+        let only = Selection {
+            named: Some(named.clone()),
+            ..one(&[], &[])
+        };
+        (&named.task, only)
+    });
     let items = sel
         .suites
         .iter()
@@ -93,7 +100,8 @@ fn needs_signing(project: &ProjectConfig, sel: &Selection) -> Result<Vec<String>
             sel.scenarios
                 .iter()
                 .map(|s| (s, one(&[], std::slice::from_ref(s)))),
-        );
+        )
+        .chain(named);
     let mut needed = Vec::new();
     for (name, only) in items {
         let signed: Vec<String> = check::build_jobs(project, &only)?
@@ -158,6 +166,10 @@ pub fn execute(
             .iter()
             .map(|s| (s.clone(), "suite"))
             .chain(sel.scenarios.iter().map(|s| (s.clone(), "scenario")))
+            .chain(sel.named.iter().flat_map(|named| {
+                let filter = |f: &String| (f.clone(), super::run::named::KIND);
+                named.only.iter().map(filter).collect::<Vec<_>>()
+            }))
             .collect(),
         started: Instant::now(),
     };
@@ -202,7 +214,8 @@ pub fn execute(
         .into());
     }
 
-    for (item, kind) in &run.items {
+    // The items of named tests are their classes, which only the host's kr finds out.
+    for (item, kind) in run.items.iter().filter(|_| sel.named.is_none()) {
         run.event(
             EventKind::ItemStart,
             json!({ "item": item, "kind": kind, "device": device, "host": name }),
@@ -390,6 +403,7 @@ impl RemoteRun<'_> {
                 "xcresult",
                 "cases",
                 "decisions",
+                "parts",
             ] {
                 if let Some(v) = item.get(key) {
                     fields[key] = v.clone();

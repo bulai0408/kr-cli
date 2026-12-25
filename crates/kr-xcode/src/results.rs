@@ -62,6 +62,21 @@ impl Enumeration {
     }
 }
 
+/// True if `filter` names the test `id`, as the enumeration gives it, or something it is
+/// in: "T", "T/Class", "T/Outer/Inner", "T/Class/test". The test's parentheses and argument
+/// labels may be left out: "T/Suite/fails" names "T/Suite/fails(n:)".
+pub fn selects(filter: &str, id: &str) -> bool {
+    let under = |rest: &str| rest.is_empty() || rest.starts_with('/');
+    let bare = |id: &str| match id.rsplit_once('/') {
+        Some((suite, test)) => {
+            let name = test.split('(').next().unwrap_or(test);
+            format!("{suite}/{name}")
+        }
+        None => id.to_owned(),
+    };
+    id.strip_prefix(filter).is_some_and(under) || filter == bare(id)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TestOutcome {
@@ -80,11 +95,46 @@ pub struct TestCase {
     pub duration_s: f64,
     /// The first failure message, if it failed.
     pub failure: Option<String>,
-    /// Why it was skipped, if it was and says so.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub skipped: Option<String>,
+    /// Every result of it that is not "Passed", at the lowest level that says so. A test
+    /// plan's configurations, repetitions and a test's arguments each have a result of
+    /// their own, and `outcome` can be a pass although one of them is not.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_passed: Vec<NotPassed>,
     /// The identifier that selects just this test with `-only-testing`.
     pub filter: String,
+}
+
+/// A result of a test, or of one run of it, that is not "Passed".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotPassed {
+    /// Which run: the test plan configuration, repetition or arguments, outermost first.
+    /// Empty for the test as a whole.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub run: Vec<String>,
+    /// As xcresulttool names it; `None` if it gives none.
+    pub result: Option<String>,
+    /// The failure, skip or known issue message, if there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+impl std::fmt::Display for NotPassed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.result.as_deref() {
+            Some("Failed") => write!(f, "failed")?,
+            Some("Skipped") => write!(f, "skipped")?,
+            Some("Expected Failure") => write!(f, "failed as expected, which is no pass")?,
+            Some(other) => write!(f, "ended as `{other}`")?,
+            None => write!(f, "has no result")?,
+        }
+        if !self.run.is_empty() {
+            write!(f, " in {}", self.run.join(", "))?;
+        }
+        match &self.why {
+            Some(why) => write!(f, ": {}", why.lines().next().unwrap_or_default()),
+            None => Ok(()),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -132,10 +182,13 @@ fn walk(node: &Node, target: Option<&str>, out: &mut Vec<TestCase>) {
             Some("Skipped") => TestOutcome::Skipped,
             _ => TestOutcome::Other,
         };
-        let message = |of: &str| {
-            let node = node.children.iter().find(|c| c.node_type == of);
-            node.map(|c| c.name.clone())
-        };
+        let failure = node
+            .children
+            .iter()
+            .find(|c| c.node_type == "Failure Message")
+            .map(|c| c.name.clone());
+        let mut not_passed = Vec::new();
+        runs_not_passed(node, &mut Vec::new(), &mut not_passed);
         let id = match target {
             Some(t) => format!("{t}/{local}"),
             None => local.to_owned(),
@@ -145,13 +198,45 @@ fn walk(node: &Node, target: Option<&str>, out: &mut Vec<TestCase>) {
             id,
             outcome,
             duration_s: node.duration_in_seconds.unwrap_or(0.0),
-            failure: message("Failure Message"),
-            skipped: message("Skip Message"),
+            failure,
+            not_passed,
         });
         return;
     }
     for child in &node.children {
         walk(child, target, out);
+    }
+}
+
+/// Collects the results under (and of) `node` that are not "Passed", without those that a
+/// lower level explains.
+fn runs_not_passed(node: &Node, run: &mut Vec<String>, out: &mut Vec<NotPassed>) {
+    let before = out.len();
+    for child in &node.children {
+        let is_run = matches!(
+            child.node_type.as_str(),
+            "Test Plan Configuration" | "Repetition" | "Arguments" | "Test Case Run" | "Device"
+        );
+        // Messages, attachments and the like have no result; a kind kr does not know counts
+        // if it has one.
+        if is_run || child.result.is_some() {
+            run.push(child.name.clone());
+            runs_not_passed(child, run, out);
+            run.pop();
+        }
+    }
+    if out.len() == before && node.result.as_deref() != Some("Passed") {
+        let message = node.children.iter().find(|c| {
+            matches!(
+                c.node_type.as_str(),
+                "Failure Message" | "Skip Message" | "Expected Failure"
+            )
+        });
+        out.push(NotPassed {
+            run: run.clone(),
+            result: node.result.clone(),
+            why: message.map(|c| c.name.clone()),
+        });
     }
 }
 

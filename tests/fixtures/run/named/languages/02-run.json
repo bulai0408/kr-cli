@@ -1,0 +1,24 @@
+{
+  "program": "xcodebuild",
+  "args": [
+    "test-without-building",
+    "-quiet",
+    "-skipMacroValidation",
+    "-destination",
+    "id=31038384-DFE3-45BC-8984-78A3857E5A5F",
+    "-xctestrun",
+    "build/kr/DerivedData/Build/Products/KrSample_iphonesimulator27.1-arm64-x86_64.xctestrun",
+    "-collect-test-diagnostics",
+    "never",
+    "-parallel-testing-enabled",
+    "NO",
+    "-only-testing:KrSampleUITests/PlanUITests/testFailsInFrench()",
+    "-only-testing:KrSampleUITests/PlanUITests/testFailsTheFirstTime()",
+    "-only-testing:KrSampleUITests/PlanUITests/testSkipsInFrench()",
+    "-resultBundlePath",
+    "build/kr/results/KrSampleUITests.PlanUITests/run.xcresult"
+  ],
+  "status": 65,
+  "stdout": "Writing result bundle at path:\n\t/private/tmp/krs/repo/build/kr/results/KrSampleUITests.PlanUITests/run.xcresult\n\n2026-12-25 17:09:46.681 xcodebuild[48206:20703855] [MT] IDETestOperationsObserverDebug: 2.431 elapsed -- Testing started completed.\n2026-12-25 17:09:46.681 xcodebuild[48206:20703855] [MT] IDETestOperationsObserverDebug: 0.000 sec, +0.000 sec -- start\n2026-12-25 17:09:46.681 xcodebuild[48206:20703855] [MT] IDETestOperationsObserverDebug: 2.431 sec, +2.431 sec -- end\nFailing tests:\n\tPlanUITests.testFailsInFrench()\n\n** TEST EXECUTE FAILED **\n\nTesting started\n",
+  "stderr": ""
+}

@@ -2,6 +2,8 @@
 //! suite on leased pool simulators, check the results against the enumeration, rerun
 //! failures once, and report PASS/FAIL per item.
 
+pub(crate) mod named;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -16,7 +18,7 @@ use kr_config::{
     DEFAULT_DEVICE, DEFAULT_TIMEOUT, Destination, ProjectConfig, Suite, parse_timeout,
 };
 use kr_events::{Event, EventKind, RunId};
-use kr_exec::{Command, Runner};
+use kr_exec::{Command, Output, Runner};
 use kr_resource::Resource;
 use kr_run::decision::{Affects, Decision};
 use kr_run::parts::{ItemEnd, OpenItems, PartEnd, PartOf, unaccounted};
@@ -28,6 +30,7 @@ use kr_xcode::{Enumeration, Xcodebuild, only_testing_id, parse_test_results, res
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use self::named::Named;
 use super::check::{self, BuildJob, Selection, Steps, with_xcode};
 use super::decide;
 use super::human_duration;
@@ -42,8 +45,11 @@ pub struct RunArgs {
     #[command(flatten)]
     selection: crate::selection::SelectionArgs,
     /// Scenarios and suites to run.
-    #[arg(required_unless_present_any = ["decide", "changed"])]
+    #[arg(required_unless_present_any = ["decide", "changed", "only"])]
     targets: Vec<String>,
+
+    #[command(flatten)]
+    named: named::NamedArgs,
 
     /// Hand back decisions of an earlier run that stopped at decision points, like
     /// `kr decide`: kr gives that run's verdict from its results and runs nothing.
@@ -101,8 +107,17 @@ pub fn run(ctx: &Ctx, args: RunArgs) -> Result<ExitCode> {
     }
     let loaded = ctx.load()?;
     let (project, root) = loaded.require_project()?;
-    let mut sel = check::select(project, &args.targets, None)?;
-    crate::selection::apply(ctx, &loaded, &mut sel, &args.targets, &args.selection)?;
+    let mut sel = match args.named.resolve(project, args.device.as_deref())? {
+        Some(named) => Selection {
+            named: Some(named),
+            ..Selection::default()
+        },
+        None => {
+            let mut sel = check::select(project, &args.targets, None)?;
+            crate::selection::apply(ctx, &loaded, &mut sel, &args.targets, &args.selection)?;
+            sel
+        }
+    };
     sel.on_device = args.device.is_some();
     if let Some(host) = &args.remote {
         // The host's kr checks the device, reads the signing back and runs.
@@ -112,12 +127,16 @@ pub fn run(ctx: &Ctx, args: RunArgs) -> Result<ExitCode> {
             .flat_map(|d| ["--device".to_owned(), d.clone()]);
         let kr_args = std::iter::once("run".to_owned())
             .chain(device)
+            .chain(args.named.flags())
             .chain(args.selection.flags())
             .chain(args.targets)
             .collect();
         return remote::execute(ctx, &loaded, project, &root, &sel, host, kr_args);
     }
     remote::check_signing_in_ssh_session(ctx, project, &sel)?;
+    if let Some(named) = &sel.named {
+        named.check_device(ctx, &loaded, project)?;
+    }
     let label = match &args.device {
         Some(name) => format!("run on {name}"),
         None => "run".to_owned(),
@@ -206,6 +225,9 @@ pub(crate) struct ItemResult {
     /// failure an environment failure), with the count in `tests.unverified`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) unverified_reason: Option<String>,
+    /// Of named tests: where each part of the item ran, in the order of its tests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) parts: Vec<PartReport>,
     /// Set when kr itself failed while it ran the item, with its error. The item fails,
     /// but that says nothing about its tests: it counts in no statistics of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -220,7 +242,27 @@ pub(crate) struct ItemResult {
     pub(crate) decisions: Vec<String>,
 }
 
+/// One part of an item of named tests.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PartReport {
+    /// From 1.
+    part: usize,
+    device: Option<String>,
+    started: Timestamp,
+    ended: Timestamp,
+    passed: bool,
+    /// How many tests it had.
+    tests: usize,
+    xcresult: Option<PathBuf>,
+    log: Option<PathBuf>,
+}
+
 impl ItemResult {
+    /// Tests from `kr run --only`, which have rules of their own (ADR 0035 §5).
+    pub(crate) fn is_named(&self) -> bool {
+        self.kind == named::KIND
+    }
+
     fn new(name: &str, kind: &str) -> Self {
         Self {
             name: name.to_owned(),
@@ -244,6 +286,7 @@ impl ItemResult {
             job: None,
             cases: Vec::new(),
             unverified_reason: None,
+            parts: Vec::new(),
             kr_error: None,
             only_test_failures: false,
             decisions: Vec::new(),
@@ -307,6 +350,7 @@ impl ItemResult {
         whole.summary.clear();
         whole.notes.clear();
         whole.cases.clear();
+        whole.parts.clear();
         for part in parts {
             for (outcome, count) in part.tests.into_iter().flatten() {
                 *whole
@@ -319,6 +363,7 @@ impl ItemResult {
             whole.summary.extend(part.summary);
             whole.notes.extend(part.notes);
             whole.cases.extend(part.cases);
+            whole.parts.extend(part.parts);
             whole.high_load = whole.high_load.or(part.high_load);
             whole.unverified_reason = whole.unverified_reason.or(part.unverified_reason);
         }
@@ -350,6 +395,49 @@ pub(crate) struct WorkItem {
     only: Vec<String>,
     skip: Vec<String>,
     timeout: Duration,
+    /// For a class of named tests: its tests as the device listed them.
+    tests: Option<Vec<String>>,
+    /// Why it has no tests to run although it was asked for: it fails.
+    missing: Option<String>,
+}
+
+impl WorkItem {
+    /// The result of the item from what its parts came to.
+    fn concluded(&self, mut r: ItemResult, named: Option<&Named>) -> ItemResult {
+        if let Some(tests) = &self.tests {
+            r = named::all_listed_ran(r, tests);
+        }
+        if let Some(named) = named {
+            named.advise(&mut r);
+        }
+        r
+    }
+}
+
+/// What a lane does with its device.
+#[derive(Debug, Clone)]
+enum Work {
+    /// Find out which tests were named, and split them into parts.
+    List(Named),
+    Part(Part),
+}
+
+impl Work {
+    /// Device kind; `None` runs on this Mac.
+    fn device(&self) -> Option<&String> {
+        match self {
+            Self::List(named) => Some(&named.kind),
+            Self::Part(part) => part.item.device.as_ref(),
+        }
+    }
+
+    /// The parts that stand for it when it never runs.
+    fn parts(self) -> Vec<Part> {
+        match self {
+            Self::List(named) => named.unlisted(),
+            Self::Part(part) => vec![part],
+        }
+    }
 }
 
 /// What a lane runs: some of an item's tests, in one `test-without-building` call on one
@@ -360,6 +448,8 @@ struct Part {
     of: PartOf,
     /// `-only-testing` identifiers of its tests; none for every test of the item.
     only: Vec<String>,
+    /// How long its tests should take; `None` goes by the item's own history.
+    estimate: Option<Duration>,
 }
 
 impl Part {
@@ -368,6 +458,7 @@ impl Part {
         Self {
             only: item.only.clone(),
             of: PartOf::whole(n),
+            estimate: None,
             item,
         }
     }
@@ -400,6 +491,10 @@ struct Shared<'a> {
     not_started: Mutex<Vec<String>>,
     /// Items a lane was running when it failed, with the lane's error.
     lane_errors: Mutex<BTreeMap<String, String>>,
+    /// The tests the run was asked for by name.
+    named: Option<&'a Named>,
+    /// The items they turned out to be, once a device has listed them.
+    listed: OnceLock<Vec<String>>,
     /// The real device the run's items run on (`kr run --device`).
     device: Option<kr_device::Device>,
 }
@@ -440,11 +535,10 @@ fn execute(
         // Stopped before any item ran, e.g. while building.
         (Err(e), Some(signal)) => {
             tracing::info!("stopped: {e:#}");
-            let all: Vec<String> = sel.suites.iter().chain(&sel.scenarios).cloned().collect();
             let stop = Stopped {
                 signal,
                 interrupted: Vec::new(),
-                not_started: all,
+                not_started: sel.names(),
             };
             stop.record(loaded, run_id, &[])?;
             stop.report(ctx, &label, &[])?;
@@ -513,7 +607,7 @@ pub(crate) fn run_start(
         EventKind::RunStart,
         json!({
             "label": label,
-            "targets": sel.suites.iter().chain(&sel.scenarios).collect::<Vec<_>>(),
+            "targets": sel.names(),
             "requester": {
                 "agent": ctx.env_var("KR_REQUESTER").or_else(|| ctx.env_var("AI_AGENT")),
                 "worktree": worktree,
@@ -734,7 +828,8 @@ fn execute_run(
     );
     let mut built = true;
     if !check::stale(&jobs, &hashes, root, &mut steps).is_empty() {
-        let task = format!("{label} build");
+        let task = sel.named.as_ref().map_or(label, |named| &named.task);
+        let task = format!("{task} build");
         let taken = slots::take(ctx, loaded, runner.as_ref(), run_id, Resource::Build, &task)?;
         // Someone may have built the same inputs while this run waited.
         let todo = check::stale(&jobs, &hashes, root, &mut steps);
@@ -795,6 +890,8 @@ fn execute_run(
         interrupted: Mutex::default(),
         not_started: Mutex::default(),
         lane_errors: Mutex::default(),
+        named: sel.named.as_ref(),
+        listed: OnceLock::new(),
         device,
     };
     let mut results: Vec<ItemResult> = Vec::new();
@@ -825,8 +922,11 @@ fn execute_run(
             }
         }
     }
-    let items = work_items(project, sel, &jobs)?;
-    results.extend(run_items(&shared, items)?);
+    let work = match &sel.named {
+        Some(named) => vec![Work::List(named.clone())],
+        None => scheduled(&shared, work_items(project, sel, &jobs)?),
+    };
+    results.extend(run_work(&shared, work)?);
     shared.preparation.finish();
     for r in &mut results {
         for report in &mut r.preparation {
@@ -849,12 +949,12 @@ fn execute_run(
     fail_unaccounted(&shared, sel, &mut results)?;
 
     // Report in the order of the selection.
-    let order: Vec<&String> = sel.suites.iter().chain(&sel.scenarios).collect();
+    let order = selected(&shared, sel);
     results.sort_by_key(|r| {
         order
             .iter()
-            .position(|n| **n == r.name)
-            .unwrap_or(usize::MAX)
+            .position(|n| *n == r.name)
+            .unwrap_or(order.len())
     });
     if let Some(signal) = kr_exec::stop_signal() {
         let stop = Stopped {
@@ -996,6 +1096,8 @@ pub(crate) fn work_items(
                 .as_deref()
                 .and_then(parse_timeout)
                 .unwrap_or(DEFAULT_TIMEOUT),
+            tests: None,
+            missing: None,
         });
     }
     for name in &sel.suites {
@@ -1025,6 +1127,8 @@ pub(crate) fn work_items(
                     .as_deref()
                     .and_then(parse_timeout)
                     .unwrap_or(DEFAULT_TIMEOUT),
+                tests: None,
+                missing: None,
             });
         }
     }
@@ -1112,6 +1216,11 @@ fn run_command_suite_once(
     Ok(r)
 }
 
+/// The items the run was asked for. Of named tests: their classes, once they are listed.
+fn selected(s: &Shared<'_>, sel: &Selection) -> Vec<String> {
+    s.listed.get().cloned().unwrap_or_else(|| sel.names())
+}
+
 /// Fails every selected item that has no result although no stop signal kept it from one:
 /// kr itself failed while it ran the item, and without this the run would pass without it
 /// (#125). The only place that looks for them, whatever lost them.
@@ -1120,8 +1229,9 @@ fn fail_unaccounted(s: &Shared<'_>, sel: &Selection, results: &mut Vec<ItemResul
         let interrupted = s.interrupted.lock().unwrap();
         let not_started = s.not_started.lock().unwrap();
         let ended = results.iter().map(|r| &r.name);
+        let selected = selected(s, sel);
         unaccounted(
-            sel.suites.iter().chain(&sel.scenarios).map(String::as_str),
+            selected.iter().map(String::as_str),
             ended
                 .chain(interrupted.iter())
                 .chain(not_started.iter())
@@ -1132,7 +1242,9 @@ fn fail_unaccounted(s: &Shared<'_>, sel: &Selection, results: &mut Vec<ItemResul
         .collect()
     };
     for name in lost {
-        let kind = if sel.scenarios.contains(&name) {
+        let kind = if sel.named.is_some() {
+            named::KIND
+        } else if sel.scenarios.contains(&name) {
             "scenario"
         } else {
             "suite"
@@ -1147,24 +1259,29 @@ fn fail_unaccounted(s: &Shared<'_>, sel: &Selection, results: &mut Vec<ItemResul
     Ok(())
 }
 
-/// Runs simulator items in lanes (one leased device each, at most `sim` capacity at
-/// once), longest first; Mac items one after another. An item that errors fails on its
-/// own; a lane that errors fails the items it could not run. After a stop signal no
-/// part starts. Returns the results of the items that have one.
-fn run_items(s: &Shared<'_>, items: Vec<WorkItem>) -> Result<Vec<ItemResult>> {
+/// The parts of the items, longest first by their recent runs.
+fn scheduled(s: &Shared<'_>, items: Vec<WorkItem>) -> Vec<Work> {
     let history = durations(s.loaded);
-    let items = longest_first(items, |i| history.get(&i.name).copied());
-    let (mac, sim): (Vec<Part>, Vec<Part>) = items
+    longest_first(items, |i| history.get(&i.name).copied())
         .into_iter()
         .enumerate()
         .map(Part::whole)
-        .partition(|p| p.item.device.is_none());
+        .map(Work::Part)
+        .collect()
+}
+
+/// Runs simulator work in lanes (one leased device each, at most `sim` capacity at
+/// once), in its order; work on this Mac one after another. An item that errors fails on
+/// its own; a lane that errors fails the items it could not run. After a stop signal
+/// nothing starts. Returns the results of the items that have one.
+fn run_work(s: &Shared<'_>, work: Vec<Work>) -> Result<Vec<ItemResult>> {
+    let (mac, sim): (Vec<Work>, Vec<Work>) = work.into_iter().partition(|w| w.device().is_none());
     let mut results = Vec::new();
-    for part in &mac {
+    for part in mac.into_iter().flat_map(Work::parts) {
         let result = if kr_exec::stop_signal().is_some() {
-            end_part(s, part, PartEnd::NotStarted)?
+            end_part(s, &part, PartEnd::NotStarted)?
         } else {
-            run_part_or_fail(s, part, None)?
+            run_part_or_fail(s, &part, None)?
         };
         results.extend(result);
     }
@@ -1172,8 +1289,8 @@ fn run_items(s: &Shared<'_>, items: Vec<WorkItem>) -> Result<Vec<ItemResult>> {
         return Ok(results);
     }
     if kr_exec::stop_signal().is_some() {
-        for part in &sim {
-            results.extend(end_part(s, part, PartEnd::NotStarted)?);
+        for part in sim.into_iter().flat_map(Work::parts) {
+            results.extend(end_part(s, &part, PartEnd::NotStarted)?);
         }
         return Ok(results);
     }
@@ -1183,20 +1300,26 @@ fn run_items(s: &Shared<'_>, items: Vec<WorkItem>) -> Result<Vec<ItemResult>> {
     }
     let simctl = Simctl::new(s.runner, s.developer_dir.map(Path::to_path_buf));
     // Also the devices beyond this worktree's `count` that the pool has (ADR 0034).
-    let pool = kr_sim::existing_and_planned(s.project, &simctl.runtimes()?, &simctl.devices()?)?;
+    let mut pool =
+        kr_sim::existing_and_planned(s.project, &simctl.runtimes()?, &simctl.devices()?)?;
+    let one = s.named.and_then(|named| named.device.as_ref());
+    if let Some(one) = one {
+        pool.retain(|d| d.name == *one);
+    }
     let pool = s.pool.get_or_init(|| pool);
     let capacity = s.loaded.capacity(Resource::Sim, s.runner)? as usize;
     let mut collected = Vec::new();
     // Kinds without devices fail right away.
     let mut devices = BTreeMap::new();
-    let mut queues = schedule::queues(sim, |p| p.item.device.clone().unwrap_or_default());
+    let mut queues = schedule::queues(sim, |w| w.device().cloned().unwrap_or_default());
     queues.retain(|kind, queue| {
         let count = kr_sim::candidates(pool, kind).len();
         if count == 0 {
-            for item in queue.iter().map(|p| &p.item) {
-                let mut r = ItemResult::new(&item.name, item.kind);
+            let what = one.map_or_else(|| format!("`{kind}` simulator"), |n| format!("`{n}`"));
+            for part in queue.drain(..).flat_map(Work::parts) {
+                let mut r = ItemResult::new(&part.item.name, part.item.kind);
                 r.summary = vec![format!(
-                    "no usable `{kind}` simulator in the pool; run `kr pool sync` and `kr doctor`"
+                    "no usable {what} in the pool; run `kr pool sync` and `kr doctor`"
                 )];
                 collected.push(r);
             }
@@ -1216,7 +1339,7 @@ fn run_items(s: &Shared<'_>, items: Vec<WorkItem>) -> Result<Vec<ItemResult>> {
             simctl: &simctl,
             pool,
             locks: &locks,
-            estimates: &history,
+            estimates: durations(s.loaded),
             scope,
             kinds: lanes.order.clone(),
             unneeded: &unneeded,
@@ -1228,6 +1351,7 @@ fn run_items(s: &Shared<'_>, items: Vec<WorkItem>) -> Result<Vec<ItemResult>> {
     });
     collected.extend(outcome.done);
     for (kind, left) in outcome.left {
+        let left: Vec<Part> = left.into_iter().flat_map(Work::parts).collect();
         if kr_exec::stop_signal().is_some() {
             for part in &left {
                 collected.extend(end_part(s, part, PartEnd::NotStarted)?);
@@ -1260,13 +1384,25 @@ fn run_items(s: &Shared<'_>, items: Vec<WorkItem>) -> Result<Vec<ItemResult>> {
 fn run_on_device(
     s: &Shared<'_>,
     device: &kr_device::Device,
-    parts: Vec<Part>,
+    work: Vec<Work>,
     results: &mut Vec<ItemResult>,
 ) -> Result<()> {
     let udid = device.udid.as_deref().unwrap_or(&device.identifier);
-    let task = format!("run on {}", device.name);
+    let task = match s.named {
+        Some(named) => named.task.clone(),
+        None => format!("run on {}", device.name),
+    };
     let taken = slots::take_device(s.ctx, s.loaded, s.runner, s.run_id, udid, &task)?;
     let mut ok = true;
+    let mut parts = Vec::new();
+    for work in work {
+        parts.extend(match work {
+            Work::List(named) if kr_exec::stop_signal().is_none() && device_lost(s)?.is_none() => {
+                named::plan(s, &named, (&device.name, udid))?
+            }
+            other => other.parts(),
+        });
+    }
     for part in &parts {
         let result = if kr_exec::stop_signal().is_some() {
             end_part(s, part, PartEnd::NotStarted)?
@@ -1332,7 +1468,7 @@ struct RealLanes<'scope, 'env, 'data> {
     pool: &'env [PoolDevice],
     locks: &'env DeviceLocks,
     /// Expected duration of each item, from history.
-    estimates: &'env BTreeMap<String, Duration>,
+    estimates: BTreeMap<String, Duration>,
     scope: &'scope std::thread::Scope<'scope, 'env>,
     kinds: Vec<String>,
     /// Per lane, set when it should stop queueing.
@@ -1372,13 +1508,13 @@ struct Held<'a> {
     /// Taken with the slot, not booted yet.
     device: Option<Granted>,
     lease: Option<(Lease<'a>, Instant)>,
-    /// The item it is running a part of.
-    item: Option<String>,
+    /// The items it is running or listing.
+    items: Vec<String>,
 }
 
 /// An action's end, with what the lane now holds.
 struct Report<'a> {
-    done: Done<Part, ItemResult>,
+    done: Done<Work, ItemResult>,
     taken: Option<slots::Taken>,
     /// Taken with the slot, not booted yet.
     device: Option<Granted>,
@@ -1386,7 +1522,7 @@ struct Report<'a> {
 }
 
 impl<'a> Report<'a> {
-    fn done(done: Done<Part, ItemResult>) -> Self {
+    fn done(done: Done<Work, ItemResult>) -> Self {
         Self {
             done,
             taken: None,
@@ -1397,31 +1533,38 @@ impl<'a> Report<'a> {
 }
 
 impl<'scope, 'env, 'data> Executor for RealLanes<'scope, 'env, 'data> {
-    type Item = Part;
+    type Item = Work;
     type Output = ItemResult;
 
-    fn start(&mut self, action: Action<Part>) {
+    fn start(&mut self, action: Action<Work>) {
         let s = self.s;
         match action {
             Action::Take(lane) => {
-                let task = format!("run {} lane", self.kinds[lane]);
+                let task = match s.named {
+                    Some(named) => named.task.clone(),
+                    None => format!("run {} lane", self.kinds[lane]),
+                };
+                let one = s.named.and_then(|named| named.device.as_ref());
+                let selection = one.map(|name| json!({ "by": "name", "value": name }));
                 let (locks, pool, tx) = (self.locks, self.pool, self.tx.clone());
                 let (kind, unneeded) = (self.kinds[lane].clone(), &self.unneeded[lane]);
                 self.spawn(lane, move || {
-                    let taken = Request::new(&kind, None, pool, locks).and_then(|mut request| {
-                        request.unneeded = Some(unneeded);
-                        request.on_wait = Some(Box::new(move || {
-                            let _ = tx.send(Report::done(Done::SteppedAside(lane)));
-                        }));
-                        slots::take_with_device(
-                            s.ctx,
-                            s.loaded,
-                            s.runner,
-                            s.run_id,
-                            &task,
-                            &mut request,
-                        )
-                    });
+                    let taken =
+                        Request::new(&kind, selection, pool, locks).and_then(|mut request| {
+                            request.announce_if_exact_is_taken(s.ctx);
+                            request.unneeded = Some(unneeded);
+                            request.on_wait = Some(Box::new(move || {
+                                let _ = tx.send(Report::done(Done::SteppedAside(lane)));
+                            }));
+                            slots::take_with_device(
+                                s.ctx,
+                                s.loaded,
+                                s.runner,
+                                s.run_id,
+                                &task,
+                                &mut request,
+                            )
+                        });
                     match taken {
                         Ok((taken, device)) => Report {
                             taken: Some(taken),
@@ -1439,15 +1582,22 @@ impl<'scope, 'env, 'data> Executor for RealLanes<'scope, 'env, 'data> {
                 let simctl = self.simctl;
                 self.spawn(lane, move || boot(s, simctl, lane, taken, device));
             }
-            Action::Run(lane, part) => {
+            Action::Run(lane, work) => {
                 let (lease, _) = self.held[lane].lease.as_ref().expect("a lane runs leased");
                 let (name, udid) = (lease.name().to_owned(), lease.udid().to_owned());
-                self.held[lane].item = Some(part.item.name.clone());
+                let items = work.clone().parts();
+                self.held[lane].items = items.into_iter().map(|p| p.item.name).collect();
                 self.spawn(lane, move || {
-                    Report::done(match run_part_or_fail(s, &part, Some((&name, &udid))) {
-                        Ok(r) => Done::Ran(lane, r),
-                        Err(e) => Done::Failed(lane, e),
-                    })
+                    let device = (name.as_str(), udid.as_str());
+                    let done = match &work {
+                        Work::List(named) => named::plan(s, named, device).map(|parts| {
+                            Done::Found(lane, parts.into_iter().map(Work::Part).collect())
+                        }),
+                        Work::Part(part) => {
+                            run_part_or_fail(s, part, Some(device)).map(|r| Done::Ran(lane, r))
+                        }
+                    };
+                    Report::done(done.unwrap_or_else(|e| Done::Failed(lane, e)))
                 });
             }
             Action::Release(lane, ok) => {
@@ -1470,18 +1620,19 @@ impl<'scope, 'env, 'data> Executor for RealLanes<'scope, 'env, 'data> {
         }
     }
 
-    fn wait(&mut self) -> Done<Part, ItemResult> {
+    fn wait(&mut self) -> Done<Work, ItemResult> {
         let report = self.rx.recv().expect("lane threads report back");
         let lane = match &report.done {
             Done::Taken(l) | Done::SteppedAside(l) | Done::GaveUp(l) => *l,
             Done::Leased(l) | Done::Ran(l, _) | Done::Released(l) => *l,
             Done::Found(l, _) | Done::Failed(l, _) => *l,
         };
-        if let Some(item) = self.held[lane].item.take()
-            && let Done::Failed(_, e) = &report.done
-        {
+        let items = std::mem::take(&mut self.held[lane].items);
+        if let Done::Failed(_, e) = &report.done {
             let mut errors = self.s.lane_errors.lock().unwrap();
-            errors.entry(item).or_insert_with(|| format!("{e:#}"));
+            for item in items {
+                errors.entry(item).or_insert_with(|| format!("{e:#}"));
+            }
         }
         if report.taken.is_some() {
             self.held[lane].taken = report.taken;
@@ -1503,10 +1654,21 @@ impl<'scope, 'env, 'data> Executor for RealLanes<'scope, 'env, 'data> {
         self.unneeded[lane].store(true, Ordering::Relaxed);
     }
 
-    fn chose(&mut self, lane: LaneId, queue: &VecDeque<Part>) {
+    fn chose(&mut self, lane: LaneId, queue: &VecDeque<Work>) {
+        let parts = || {
+            queue.iter().filter_map(|work| match work {
+                Work::Part(part) => Some(part),
+                Work::List(_) => None,
+            })
+        };
+        // Listing the tests is no choice between items.
+        let Some(first) = parts().next() else {
+            return;
+        };
         let estimate = |part: &Part| {
-            self.estimates
-                .get(&part.item.name)
+            let estimate = part.estimate.as_ref();
+            estimate
+                .or_else(|| self.estimates.get(&part.item.name))
                 .map(|d| d.as_millis() as u64)
         };
         let _ = self.s.loaded.events().append(&Event::now(
@@ -1516,10 +1678,9 @@ impl<'scope, 'env, 'data> Executor for RealLanes<'scope, 'env, 'data> {
             json!({
                 "lane": lane,
                 "kind": self.kinds[lane],
-                "item": queue.front().map(|p| &p.item.name),
-                "estimate_ms": queue.front().and_then(estimate),
-                "candidates": queue
-                    .iter()
+                "item": first.item.name,
+                "estimate_ms": estimate(first),
+                "candidates": parts()
                     .map(|p| json!({ "item": p.item.name, "estimate_ms": estimate(p) }))
                     .collect::<Vec<_>>(),
                 "rule": "longest_first",
@@ -1555,7 +1716,7 @@ fn boot<'a>(
 }
 
 /// Shuts the lane's device down and gives it and the slot back.
-fn release(s: &Shared<'_>, lane: LaneId, held: Held<'_>, ok: bool) -> Done<Part, ItemResult> {
+fn release(s: &Shared<'_>, lane: LaneId, held: Held<'_>, ok: bool) -> Done<Work, ItemResult> {
     let mut result = Ok(());
     if let Some((lease, since)) = held.lease {
         let (name, udid) = (lease.name().to_owned(), lease.udid().to_owned());
@@ -1586,8 +1747,7 @@ pub(crate) fn durations(loaded: &Loaded) -> BTreeMap<String, Duration> {
     let since = Timestamp::now() - jiff::SignedDuration::from_hours(24 * 14);
     let mut all: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     for e in loaded.events().read_since(since).unwrap_or_default() {
-        if e.kind == EventKind::ItemEnd
-            && !e.kr_failed()
+        if e.is_item_sample()
             && let (Some(name), Some(ms)) =
                 (e.fields["item"].as_str(), e.fields["duration_ms"].as_u64())
         {
@@ -1640,6 +1800,9 @@ fn item_end(s: &Shared<'_>, r: &ItemResult) -> Result<()> {
             }
             if let Some(error) = &r.kr_error {
                 fields["kr_error"] = json!(error);
+            }
+            if !r.parts.is_empty() {
+                fields["parts"] = json!(r.parts);
             }
             if !r.preparation.is_empty() {
                 fields["preparation"] = json!(r.preparation);
@@ -1728,7 +1891,9 @@ fn end_part(s: &Shared<'_>, part: &Part, end: PartEnd<ItemResult>) -> Result<Opt
         None => return Ok(None),
         Some(ItemEnd::Interrupted) => return stopped(&s.interrupted),
         Some(ItemEnd::NotStarted) => return stopped(&s.not_started),
-        Some(ItemEnd::Done(parts, took)) => ItemResult::merged(parts, took),
+        Some(ItemEnd::Done(parts, took)) => part
+            .item
+            .concluded(ItemResult::merged(parts, took), s.named),
     };
     s.quarantine.apply(&mut r);
     // One with preparation ends after the cleanup of what it shares.
@@ -1762,7 +1927,12 @@ fn failed(
     let mut r = ItemResult::new(name, kind);
     r.device = device.map(str::to_owned);
     r.summary = vec![format!("{error:#}")];
-    r.log = Some(s.loaded.run_dir(s.run_id).join(name));
+    let dir = if kind == named::KIND {
+        named::dir_name(name, PartOf::whole(0))
+    } else {
+        name.to_owned()
+    };
+    r.log = Some(s.loaded.run_dir(s.run_id).join(dir));
     r
 }
 
@@ -1874,6 +2044,14 @@ fn run_part(s: &Shared<'_>, part: &Part, device: Option<(&str, &str)>) -> Result
             }),
         ))?;
     }
+    if let Some(why) = &item.missing {
+        let mut r = ItemResult::new(&item.name, item.kind);
+        r.device = device.map(|d| d.0.to_owned());
+        r.summary = vec![why.clone()];
+        r.log = Some(s.loaded.run_dir(s.run_id));
+        return Ok(r);
+    }
+    let began = Timestamp::now();
     let steps = s
         .project
         .scenarios
@@ -1991,6 +2169,18 @@ fn run_part(s: &Shared<'_>, part: &Part, device: Option<(&str, &str)>) -> Result
         }
     }
     r.duration_ms = started.elapsed().as_millis() as u64;
+    if item.tests.is_some() {
+        r.parts = vec![PartReport {
+            part: part.of.index + 1,
+            device: r.device.clone(),
+            started: began,
+            ended: Timestamp::now(),
+            passed: r.passed,
+            tests: part.only.len(),
+            xcresult: r.xcresult.clone(),
+            log: r.log.clone(),
+        }];
+    }
     Ok(r)
 }
 
@@ -2041,7 +2231,7 @@ fn run_part_tests(s: &Shared<'_>, part: &Part, device: Option<(&str, &str)>) -> 
             .map(|h| json!({ "load": h.load, "pressure": h.pressure }))
     };
     r.load = Some(json!({ "start": state(&before), "end": state(&after) }));
-    if let (false, Some(reason)) = (r.passed, &high) {
+    if let (false, Some(reason)) = (r.passed || r.is_named(), &high) {
         if let Some(evidence) = &r.persistent_failure {
             s.loaded.events().append(&Event::now(
                 s.run_id,
@@ -2118,6 +2308,72 @@ fn not_in_profile(
     })
 }
 
+/// How `xcodebuild` runs the tests of a build on one device, or on this Mac.
+struct XctestRun<'s, 'data> {
+    s: &'s Shared<'data>,
+    cwd: PathBuf,
+    xctestrun: PathBuf,
+    destination: String,
+    timeout: Duration,
+}
+
+impl<'s, 'data> XctestRun<'s, 'data> {
+    fn new(
+        s: &'s Shared<'data>,
+        job: &BuildJob,
+        device: Option<(&str, &str)>,
+        timeout: Duration,
+    ) -> Result<Self> {
+        // Paths relative to the job's directory keep command lines independent of where
+        // the repo lives.
+        let products = Path::new(check::DERIVED_DATA).join("Build/Products");
+        let xctestrun = job.xctestrun(s.root)?;
+        Ok(Self {
+            s,
+            cwd: s.root.join(&job.dir),
+            xctestrun: products.join(xctestrun.file_name().unwrap_or_default()),
+            destination: match device {
+                Some((_, udid)) => format!("id={udid}"),
+                None => "platform=macOS".to_owned(),
+            },
+            timeout,
+        })
+    }
+
+    fn xcodebuild(&self) -> Xcodebuild {
+        Xcodebuild::new("test-without-building")
+            .xctestrun(&self.xctestrun)
+            .destination(&self.destination)
+    }
+
+    /// The tests `filters` select there, and how xcodebuild ended.
+    fn enumerate(&self, filters: &[String], log: &Path) -> Result<(Enumeration, Output)> {
+        let cmd = self
+            .xcodebuild()
+            .args([
+                "-enumerate-tests",
+                "-test-enumeration-style",
+                "flat",
+                "-test-enumeration-format",
+                "json",
+            ])
+            .args(filters.iter().cloned())
+            .command();
+        let out = self.s.runner.run_logged(
+            &with_xcode(cmd, self.s.developer_dir)
+                .current_dir(&self.cwd)
+                .timeout(self.timeout),
+            log,
+        )?;
+        // The whole log: the JSON of a big project is larger than the in-memory tail.
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        let enumeration = json_tail(&text)
+            .and_then(|j| Enumeration::parse(j).ok())
+            .unwrap_or_default();
+        Ok((enumeration, out))
+    }
+}
+
 /// One pass of a part on a device (or this Mac): enumerate, run, read results, rerun
 /// failed tests one by one, judge. `round` names a repeat ("again").
 fn run_part_once(
@@ -2131,21 +2387,12 @@ fn run_part_once(
     let mut r = ItemResult::new(&item.name, item.kind);
     r.device = device.map(|d| d.0.to_owned());
     r.job = Some(item.job);
-    let job = &s.jobs[item.job];
-    // Paths relative to the job's directory keep command lines independent of where
-    // the repo lives.
-    let cwd = s.root.join(&job.dir);
-    let products = Path::new(check::DERIVED_DATA).join("Build/Products");
-    let xctestrun = job.xctestrun(s.root)?;
-    let xctestrun = products.join(xctestrun.file_name().unwrap_or_default());
-    let destination = match device {
-        Some((_, udid)) => format!("id={udid}"),
-        None => "platform=macOS".to_owned(),
-    };
-    let name = if round.is_empty() {
-        item.name.clone()
-    } else {
-        format!("{}-{round}", item.name)
+    let run = XctestRun::new(s, &s.jobs[item.job], device, item.timeout)?;
+    let cwd = &run.cwd;
+    let name = match (&item.tests, round) {
+        (Some(_), _) => named::dir_name(&item.name, part.of),
+        (None, "") => item.name.clone(),
+        (None, _) => format!("{}-{round}", item.name),
     };
     let dir = results_dir(&name);
     let _ = std::fs::remove_dir_all(cwd.join(&dir));
@@ -2157,38 +2404,22 @@ fn run_part_once(
         .map(|t| format!("-only-testing:{t}"))
         .chain(item.skip.iter().map(|t| format!("-skip-testing:{t}")))
         .collect();
-    let base = |action: &str| {
-        Xcodebuild::new(action)
-            .xctestrun(&xctestrun)
-            .destination(&destination)
+    // What will run: the real enumeration on this device is the authority. Named tests
+    // come from one already.
+    let (enumeration, enum_timed_out) = match &item.tests {
+        Some(_) => {
+            let enabled = part.only.clone();
+            let known = Enumeration {
+                enabled,
+                ..Enumeration::default()
+            };
+            (known, false)
+        }
+        None => {
+            let (listed, out) = run.enumerate(&filters, &logs.join("enumerate.log"))?;
+            (listed, out.timed_out)
+        }
     };
-
-    // What will run: the real enumeration on this device is the authority.
-    let enumerate = |filters: &[String], log: &Path| -> Result<(Enumeration, bool)> {
-        let cmd = base("test-without-building")
-            .args([
-                "-enumerate-tests",
-                "-test-enumeration-style",
-                "flat",
-                "-test-enumeration-format",
-                "json",
-            ])
-            .args(filters.iter().cloned())
-            .command();
-        let out = s.runner.run_logged(
-            &with_xcode(cmd, s.developer_dir)
-                .current_dir(&cwd)
-                .timeout(item.timeout),
-            log,
-        )?;
-        // The whole log: the JSON of a big project is larger than the in-memory tail.
-        let text = std::fs::read_to_string(log).unwrap_or_default();
-        let enumeration = json_tail(&text)
-            .and_then(|j| Enumeration::parse(j).ok())
-            .unwrap_or_default();
-        Ok((enumeration, out.timed_out))
-    };
-    let (enumeration, enum_timed_out) = enumerate(&filters, &logs.join("enumerate.log"))?;
     // An enumeration that failed (e.g. the runner was not installed) says nothing about filters.
     for f in part.only.iter().filter(|_| enumeration.errors.is_empty()) {
         if !enumeration.hits(f) {
@@ -2205,19 +2436,20 @@ fn run_part_once(
 
     let attempt = |name: &str, extra: Vec<String>| -> Result<(Attempt, PathBuf)> {
         let bundle = dir.join(format!("{name}.xcresult"));
-        let cmd = base("test-without-building")
+        let cmd = run
+            .xcodebuild()
             .args(extra)
             .args(["-resultBundlePath".to_owned(), bundle.display().to_string()])
             .command();
         let out = s.runner.run_logged(
             &with_xcode(cmd, s.developer_dir)
-                .current_dir(&cwd)
+                .current_dir(cwd)
                 .timeout(item.timeout),
             &logs.join(format!("{name}.log")),
         )?;
         let read = s
             .runner
-            .run(&with_xcode(results_command(&bundle), s.developer_dir).current_dir(&cwd))?;
+            .run(&with_xcode(results_command(&bundle), s.developer_dir).current_dir(cwd))?;
         let results = read
             .success()
             .then(|| parse_test_results(&read.stdout).ok())
@@ -2241,18 +2473,20 @@ fn run_part_once(
             results: Some(Vec::new()),
             bundle: None,
         };
-        save(&logs, &name, &enumeration, first, Vec::new())?
+        save(&logs, &name, item, &enumeration, first, Vec::new())?
     } else {
         let (first, bundle) = attempt("run", filters.clone())?;
         r.xcresult = Some(cwd.join(&bundle));
         let mut reruns = Vec::new();
-        // On a real device that is gone, reruns would only fail again.
         let to_rerun = Verdict::to_rerun(&first);
-        let to_rerun = if !to_rerun.is_empty() && device_lost(s)?.is_some() {
-            Vec::new()
-        } else {
-            to_rerun
-        };
+        // A failed test that was named has failed: whoever named it decides what is next.
+        // On a real device that is gone, reruns would only fail again.
+        let to_rerun =
+            if item.tests.is_some() || (!to_rerun.is_empty() && device_lost(s)?.is_some()) {
+                Vec::new()
+            } else {
+                to_rerun
+            };
         for (n, test) in to_rerun.iter().enumerate() {
             let name = format!("rerun-{}", n + 1);
             // The filter follows the test's framework (Swift Testing keeps "()").
@@ -2264,7 +2498,7 @@ fn run_part_once(
                 .map_or_else(|| only_testing_id(test, None), |c| c.filter.clone());
             let filter = format!("-only-testing:{id}");
             // A filter that selects nothing would "rerun" zero tests (Krill #125).
-            let (selected, _) = enumerate(
+            let (selected, _) = run.enumerate(
                 std::slice::from_ref(&filter),
                 &logs.join(format!("{name}-enumerate.log")),
             )?;
@@ -2323,7 +2557,7 @@ fn run_part_once(
             ))?;
             reruns.push(Some(again));
         }
-        save(&logs, &name, &enumeration, first, reruns)?
+        save(&logs, &name, item, &enumeration, first, reruns)?
     };
     let verdict = &saved.verdict;
 
@@ -2369,20 +2603,26 @@ fn run_part_once(
 fn save(
     logs: &Path,
     name: &str,
+    item: &WorkItem,
     enumeration: &Enumeration,
     first: Attempt,
     reruns: Vec<Option<Attempt>>,
 ) -> Result<Saved> {
-    let saved = Saved {
+    let mut saved = Saved {
         quarantine: None,
         schema_version: rejudge::SCHEMA_VERSION,
-        item: name.to_owned(),
-        verdict: judge(enumeration, &first, &reruns),
-        named: false,
+        item: if item.tests.is_some() {
+            item.name.clone()
+        } else {
+            name.to_owned()
+        },
+        verdict: Verdict::default(),
+        named: item.tests.is_some(),
         enumeration: enumeration.clone(),
         first,
         reruns,
     };
+    saved.verdict = saved.judge(&judge);
     std::fs::create_dir_all(logs)?;
     let file = logs.join("verdict.json");
     std::fs::write(&file, serde_json::to_vec(&saved)?)
@@ -2754,5 +2994,49 @@ mod tests {
             assert!(!whole.passed && !whole.only_test_failures);
             assert_eq!(whole.tests.unwrap()["failed"], 1);
         }
+    }
+
+    /// The class `UITests/Login` of named tests, of which the device listed `listed`.
+    fn listed(listed: &[&str]) -> WorkItem {
+        let tests: Vec<String> = listed.iter().map(|t| (*t).to_owned()).collect();
+        WorkItem {
+            name: "UITests/Login".to_owned(),
+            kind: named::KIND,
+            device: Some(DEFAULT_DEVICE.to_owned()),
+            job: 0,
+            only: tests.clone(),
+            skip: Vec::new(),
+            timeout: DEFAULT_TIMEOUT,
+            tests: Some(tests),
+            missing: None,
+        }
+    }
+
+    #[test]
+    fn parts_that_pass_but_do_not_add_up_to_what_was_listed_fail_the_class() {
+        let conclude = |parts: Vec<ItemResult>| {
+            listed(&["a", "b", "c"]).concluded(ItemResult::merged(parts, TOOK), None)
+        };
+        let whole = conclude(vec![part("A", &["a", "b"], &[]), part("B", &["c"], &[])]);
+        assert!(whole.passed, "{:?}", whole.summary);
+
+        let short = conclude(vec![part("A", &["a"], &[]), part("B", &["c"], &[])]);
+        assert!(!short.passed);
+        assert_eq!(
+            short.summary,
+            ["the parts did not add up to the 3 listed tests; not run: b"]
+        );
+        let twice = conclude(vec![
+            part("A", &["a", "b"], &[]),
+            part("B", &["b", "c"], &[]),
+        ]);
+        assert!(!twice.passed);
+        assert_eq!(
+            twice.summary,
+            ["the parts did not add up to the 3 listed tests; run twice or not listed: b"]
+        );
+        // What already failed keeps its own reason.
+        let failed = conclude(vec![part("A", &["a"], &["a"])]);
+        assert_eq!(failed.summary, ["a: no"]);
     }
 }

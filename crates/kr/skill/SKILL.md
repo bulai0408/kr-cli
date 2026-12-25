@@ -9,9 +9,9 @@ This text comes with the kr you run (version {version}). Read it again when kr c
    isolation. It holds only a `build` slot. Fix what it reports before you go on.
 3. `kr run <scenario|suite>...` or `kr gate [name]`: build once, run on pool
    simulators, verify the results. `kr plan` shows what a run would do, without doing it.
+   Tests not in .kr.toml: `kr run --only <Target[/Class[/test]]>...`; each must run and pass.
 
-Read results with `--json`. Every document has `schema_version` and `decisions`; fields
-are only added, never changed.
+Read results with `--json`: always `schema_version` and `decisions`; fields are only added.
 
 ## Exit codes
 - 0 passed; 1 failed, unverified, or kr failed; 2 bad arguments.

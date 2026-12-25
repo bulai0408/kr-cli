@@ -1,0 +1,23 @@
+{
+  "program": "xcodebuild",
+  "args": [
+    "test-without-building",
+    "-quiet",
+    "-skipMacroValidation",
+    "-destination",
+    "id=31038384-DFE3-45BC-8984-78A3857E5A5F",
+    "-xctestrun",
+    "build/kr/DerivedData/Build/Products/KrSample_iphonesimulator27.1-arm64-x86_64.xctestrun",
+    "-collect-test-diagnostics",
+    "never",
+    "-parallel-testing-enabled",
+    "NO",
+    "-only-testing:KrSampleUITests/LaunchUITests/testFlakyOnce()",
+    "-only-testing:KrSampleUITests/LaunchUITests/testShowsGreeting()",
+    "-resultBundlePath",
+    "build/kr/results/KrSampleUITests.LaunchUITests/run.xcresult"
+  ],
+  "status": 0,
+  "stdout": "Writing result bundle at path:\n\t/private/tmp/krs/repo/build/kr/results/KrSampleUITests.LaunchUITests/run.xcresult\n\n2026-12-25 17:06:25.620 xcodebuild[37039:20631962] [MT] IDELaunchParametersSnapshot: debugger version lookup failed for path '<nil>': noURL\n2026-12-25 17:06:25.620 xcodebuild[37039:20631962] [MT] IDELaunchParametersSnapshot: no debugger version\n2026-12-25 17:06:28.976 xcodebuild[37039:20631962] [MT] IDETestOperationsObserverDebug: 6.662 elapsed -- Testing started completed.\n2026-12-25 17:06:28.976 xcodebuild[37039:20631962] [MT] IDETestOperationsObserverDebug: 0.000 sec, +0.000 sec -- start\n2026-12-25 17:06:28.976 xcodebuild[37039:20631962] [MT] IDETestOperationsObserverDebug: 6.662 sec, +6.662 sec -- end\nTesting started\n",
+  "stderr": ""
+}

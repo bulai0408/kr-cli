@@ -659,3 +659,57 @@ fn an_end_kr_cannot_record_fails_just_that_item_and_the_device_goes_on() {
         .count();
     assert_eq!(ends, 2, "{text}");
 }
+
+#[test]
+fn named_tests_run_on_the_device_class_by_class() {
+    // `launch` as recorded names this class too; only the command that runs it differs,
+    // by naming each test.
+    let sample = Sample::with_signing("register_devices = true\n");
+    let class = "KrSampleUITests/LaunchUITests";
+    let mut recs = device_recordings("launch-passed");
+    for r in &mut recs {
+        if r.args.first().is_some_and(|a| a == "build-for-testing") {
+            let at = r.args.iter().position(|a| a == "-allowProvisioningUpdates");
+            let flag = "-allowProvisioningDeviceRegistration".to_owned();
+            if !r.args.contains(&flag) {
+                r.args.insert(at.unwrap() + 1, flag);
+            }
+        }
+        for a in &mut r.args {
+            *a = a.replace("results/launch/", "results/KrSampleUITests.LaunchUITests/");
+        }
+        let bundle = r.args.iter().any(|a| a == "-resultBundlePath");
+        // kr lists the whole target and picks the class.
+        if r.args.iter().any(|a| a == "-enumerate-tests") {
+            let last = r.args.last_mut().unwrap();
+            *last = "-only-testing:KrSampleUITests".to_owned();
+        }
+        if let Some(at) = r.args.iter().position(|a| a.starts_with("-only-testing:"))
+            && bundle
+        {
+            let tests = ["testFlakyOnce()", "testShowsGreeting()"];
+            let each = tests.map(|t| format!("-only-testing:{class}/{t}"));
+            r.args.splice(at..=at, each);
+        }
+    }
+    let connected: Vec<Recording> = recs
+        .iter()
+        .filter(|r| r.args.iter().any(|a| a == "devicectl"))
+        .cloned()
+        .collect();
+    for _ in 0..4 {
+        recs.extend(connected.clone());
+    }
+    let (code, text) = sample.kr(&recs, &["run", "--device", IPAD, "--only", class]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains(&format!("PASS: {class} (2 tests, {IPAD}")),
+        "{text}"
+    );
+    let events = sample.events();
+    let of = |kind: &str| -> Vec<&serde_json::Value> {
+        events.iter().filter(|e| e["type"] == kind).collect()
+    };
+    assert_eq!(of("parts_planned").len(), 1);
+    assert_eq!(of("item_end")[0]["fields"]["parts"][0]["device"], IPAD);
+}

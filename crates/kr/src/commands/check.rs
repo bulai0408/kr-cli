@@ -17,6 +17,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::human_duration;
+use super::run::named::Named;
 use crate::{Ctx, Loaded, compilation_cache, slots};
 
 #[derive(Debug, Args)]
@@ -40,7 +41,7 @@ const GENERATE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const BUILD_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 /// What to check.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Selection {
     pub scenarios: Vec<String>,
     pub suites: Vec<String>,
@@ -50,6 +51,17 @@ pub struct Selection {
     /// makes a profile that includes it.
     pub device: Option<String>,
     pub selection: Option<crate::selection::SelectionReport>,
+    /// Tests named one by one, instead of scenarios and suites.
+    pub(crate) named: Option<Named>,
+}
+
+impl Selection {
+    /// Suites, then scenarios; or the filters of named tests.
+    pub fn names(&self) -> Vec<String> {
+        let named = self.named.iter().flat_map(|n| &n.only);
+        let names = self.suites.iter().chain(&self.scenarios).chain(named);
+        names.cloned().collect()
+    }
 }
 
 pub fn select(
@@ -59,11 +71,7 @@ pub fn select(
 ) -> Result<Selection> {
     if !targets.is_empty() {
         let mut sel = Selection {
-            scenarios: Vec::new(),
-            suites: Vec::new(),
-            on_device: false,
-            device: None,
-            selection: None,
+            ..Selection::default()
         };
         for t in targets {
             if project.scenarios.contains_key(t) {
@@ -90,9 +98,7 @@ pub fn select(
         Some(g) => Ok(Selection {
             scenarios: project.gate_scenarios(g),
             suites: g.suites.clone(),
-            on_device: false,
-            device: None,
-            selection: None,
+            ..Selection::default()
         }),
         None if gate.is_some() => {
             let known: Vec<&str> = project.gates.keys().map(String::as_str).collect();
@@ -104,9 +110,7 @@ pub fn select(
         None => Ok(Selection {
             scenarios: project.scenarios.keys().cloned().collect(),
             suites: project.suites.keys().cloned().collect(),
-            on_device: false,
-            device: None,
-            selection: None,
+            ..Selection::default()
         }),
     }
 }
@@ -128,7 +132,8 @@ pub struct BuildJob {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Filter {
     pub test: String,
-    /// Key path in .kr.toml, e.g. ["scenarios", "ratings", "only"], and the index.
+    /// Key path in .kr.toml, e.g. ["scenarios", "ratings", "only"], and the index. Empty
+    /// for a filter from the command line.
     pub path: Vec<String>,
     pub index: usize,
 }
@@ -193,6 +198,32 @@ pub fn build_jobs(project: &ProjectConfig, sel: &Selection) -> Result<Vec<BuildJ
         }
         None => jobs.push(job),
     };
+    if let Some(named) = &sel.named {
+        let Some(scheme) = &project.project.scheme else {
+            bail!("--only needs [project].scheme in .kr.toml");
+        };
+        let runtime = runtime_of(project, Some(&named.kind)).unwrap_or("iOS");
+        let filter = |(index, test): (usize, &String)| Filter {
+            test: test.clone(),
+            path: Vec::new(),
+            index,
+        };
+        add(
+            BuildJob {
+                dir: PathBuf::new(),
+                action: "build-for-testing",
+                scheme: scheme.clone(),
+                destination: if sel.on_device {
+                    device_destination(sel)
+                } else {
+                    simulator_destination(runtime)
+                },
+                filters: named.only.iter().enumerate().map(filter).collect(),
+                scenarios: true,
+            },
+            &mut jobs,
+        );
+    }
     for name in &sel.scenarios {
         let scenario = &project.scenarios[name];
         let Some(scheme) = &project.project.scheme else {
@@ -968,6 +999,9 @@ fn first_three(problems: &[String]) -> Vec<String> {
 }
 
 fn at(project_file: Option<&Path>, path: &[String], index: Option<usize>) -> String {
+    if path.is_empty() {
+        return " (from --only)".to_owned();
+    }
     let Some(file) = project_file else {
         return String::new();
     };
@@ -1004,6 +1038,11 @@ fn check_filters(
             .join(target.bundle.file_stem().unwrap_or_default());
         let cmd = with_xcode(TestSymbols::command(&binary), developer_dir).current_dir(&products);
         let out = runner.run(&cmd)?;
+        // Without symbols the device still finds out which named tests there are.
+        let named = |f: &Filter| f.path.is_empty();
+        if !out.success() && job.filters.iter().all(named) {
+            continue;
+        }
         if !out.success() {
             problems.push(format!(
                 "cannot read the symbols of {}: {}",
@@ -1029,6 +1068,13 @@ fn check_filters(
                 job.scheme,
                 known.join(", ")
             ));
+        } else if f.path.is_empty() {
+            // A device decides what a name on the command line selects; stop only one that
+            // certainly selects nothing (ADR 0035).
+            if !symbols.may_match(&as_module) {
+                let known = "no class, suite or function of that name is in the test bundle";
+                problems.push(format!("`{}` matches no test: {known}{where_}", f.test));
+            }
         } else if !symbols.matches(&as_module) {
             problems.push(format!("`{}` matches no test{where_}", f.test));
         }

@@ -5,7 +5,8 @@
 mod results;
 
 pub use results::{
-    Enumeration, TestCase, TestOutcome, only_testing_id, parse_test_results, results_command,
+    Enumeration, NotPassed, TestCase, TestOutcome, only_testing_id, parse_test_results,
+    results_command, selects,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -288,6 +289,8 @@ fn target(entry: &plist::Dictionary) -> Option<TestTarget> {
 pub struct TestSymbols {
     /// target → class → methods. Free functions are under class "".
     targets: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
+    /// target → everything `nm` said.
+    text: BTreeMap<String, String>,
 }
 
 impl TestSymbols {
@@ -301,6 +304,8 @@ impl TestSymbols {
 
     /// Adds the demangled `nm` output of `target`'s bundle; `target` is also its module.
     pub fn add(&mut self, target: &str, demangled: &str) {
+        let text = self.text.entry(target.to_owned()).or_default();
+        text.push_str(demangled);
         let classes = self.targets.entry(target.to_owned()).or_default();
         let prefix = format!("{target}.");
         for line in demangled.lines() {
@@ -354,6 +359,23 @@ impl TestSymbols {
                 .get(class)
                 .is_some_and(|m| m.contains(&strip(method))),
         }
+    }
+
+    /// False only if the bundle certainly has nothing `filter` could name: its class, suite
+    /// or function appears nowhere in the symbols. Inherited methods and those made at run
+    /// time do not show here under their class, so only a device can tell about a method.
+    pub fn may_match(&self, filter: &str) -> bool {
+        let mut parts = filter.split('/');
+        let Some(text) = parts.next().and_then(|t| self.text.get(t)) else {
+            return true; // the symbols could not be read
+        };
+        let Some(name) = parts.next() else {
+            return true;
+        };
+        let name = name.split('(').next().unwrap_or(name);
+        // A raw identifier (`a name with spaces`) is encoded in the symbols.
+        let plain = name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        !plain || text.contains(name)
     }
 
     pub fn has_target(&self, target: &str) -> bool {

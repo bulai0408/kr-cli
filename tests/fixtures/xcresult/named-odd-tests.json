@@ -1,0 +1,170 @@
+{
+ "testNodes": [
+  {
+   "name": "KrSample",
+   "nodeType": "Test Plan",
+   "result": "Failed",
+   "children": [
+    {
+     "name": "KrSampleTests",
+     "nodeType": "Unit test bundle",
+     "nodeIdentifierURL": "test://com.apple.xcode/KrSample/KrSampleTests",
+     "result": "Failed",
+     "children": [
+      {
+       "name": "freeFunction()",
+       "nodeType": "Test Case",
+       "nodeIdentifier": "freeFunction()",
+       "nodeIdentifierURL": "test://com.apple.xcode/KrSample/KrSampleTests/freeFunction()",
+       "result": "Passed",
+       "durationInSeconds": 6.9141387939453125e-06
+      },
+      {
+       "name": "FailParam",
+       "nodeType": "Test Suite",
+       "nodeIdentifierURL": "test://com.apple.xcode/KrSample/KrSampleTests/FailParam",
+       "result": "Failed",
+       "children": [
+        {
+         "name": "fails(n:)",
+         "nodeType": "Test Case",
+         "nodeIdentifier": "FailParam/fails(n:)",
+         "nodeIdentifierURL": "test://com.apple.xcode/KrSample/KrSampleTests/FailParam/fails(n:)",
+         "result": "Failed",
+         "durationInSeconds": 0.0019373893737792969,
+         "children": [
+          {
+           "name": "1",
+           "nodeType": "Arguments",
+           "nodeIdentifierURL": "test://com.apple.xcode/KrSample/KrSampleTests/FailParam/fails(n:)?args=6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+           "result": "Passed",
+           "durationInSeconds": 4.6253204345703125e-05
+          },
+          {
+           "name": "2",
+           "nodeType": "Arguments",
+           "nodeIdentifierURL": "test://com.apple.xcode/KrSample/KrSampleTests/FailParam/fails(n:)?args=d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35",
+           "result": "Failed",
+           "durationInSeconds": 0.005738973617553711,
+           "children": [
+            {
+             "name": "Expectation failed: n != 2 || !failAlways\nn != 2 → false\n!failAlways → false",
+             "nodeType": "Failure Message"
+            }
+           ]
+          },
+          {
+           "name": "3",
+           "nodeType": "Arguments",
+           "nodeIdentifierURL": "test://com.apple.xcode/KrSample/KrSampleTests/FailParam/fails(n:)?args=4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce",
+           "result": "Passed",
+           "durationInSeconds": 2.6941299438476562e-05
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "name": "Outer",
+       "nodeType": "Test Suite",
+       "nodeIdentifierURL": "test://com.apple.xcode/KrSample/KrSampleTests/Outer",
+       "result": "Passed",
+       "children": [
+        {
+         "name": "Inner",
+         "nodeType": "Test Suite",
+         "nodeIdentifierURL": "test://com.apple.xcode/KrSample/KrSampleTests/Outer/Inner",
+         "result": "Passed",
+         "children": [
+          {
+           "name": "works()",
+           "nodeType": "Test Case",
+           "nodeIdentifier": "Outer/Inner/works()",
+           "nodeIdentifierURL": "test://com.apple.xcode/KrSample/KrSampleTests/Outer/Inner/works()",
+           "result": "Passed",
+           "durationInSeconds": 6.9141387939453125e-06
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "name": "KnownIssueTests",
+       "nodeType": "Test Suite",
+       "nodeIdentifierURL": "test://com.apple.xcode/KrSample/KrSampleTests/KnownIssueTests",
+       "result": "Expected Failure",
+       "children": [
+        {
+         "name": "hasAKnownIssue()",
+         "nodeType": "Test Case",
+         "nodeIdentifier": "KnownIssueTests/hasAKnownIssue()",
+         "nodeIdentifierURL": "test://com.apple.xcode/KrSample/KrSampleTests/KnownIssueTests/hasAKnownIssue()",
+         "result": "Expected Failure",
+         "durationInSeconds": 0.001987934112548828,
+         "children": [
+          {
+           "name": "a known bug",
+           "nodeType": "Expected Failure"
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "name": "KrSampleUITests",
+     "nodeType": "UI test bundle",
+     "nodeIdentifierURL": "test://com.apple.xcode/KrSample/KrSampleUITests",
+     "result": "Failed",
+     "children": [
+      {
+       "name": "ChildUITests",
+       "nodeType": "Test Suite",
+       "nodeIdentifierURL": "test://com.apple.xcode/KrSample/KrSampleUITests/ChildUITests",
+       "result": "Failed",
+       "children": [
+        {
+         "name": "testFailsWhenAsked()",
+         "nodeType": "Test Case",
+         "nodeIdentifier": "ChildUITests/testFailsWhenAsked()",
+         "nodeIdentifierURL": "test://com.apple.xcode/KrSample/KrSampleUITests/ChildUITests/testFailsWhenAsked",
+         "result": "Failed",
+         "durationInSeconds": 0.03336799144744873,
+         "children": [
+          {
+           "name": "failed - asked to fail",
+           "nodeType": "Failure Message"
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "name": "ExpectedUITests",
+       "nodeType": "Test Suite",
+       "nodeIdentifierURL": "test://com.apple.xcode/KrSample/KrSampleUITests/ExpectedUITests",
+       "result": "Expected Failure",
+       "children": [
+        {
+         "name": "testFailsAsExpected()",
+         "nodeType": "Test Case",
+         "nodeIdentifier": "ExpectedUITests/testFailsAsExpected()",
+         "nodeIdentifierURL": "test://com.apple.xcode/KrSample/KrSampleUITests/ExpectedUITests/testFailsAsExpected",
+         "result": "Expected Failure",
+         "durationInSeconds": 0.031584978103637695,
+         "children": [
+          {
+           "name": "a known bug",
+           "nodeType": "Expected Failure"
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

@@ -1320,3 +1320,41 @@ fn remote_quarantined_failures_are_recorded_and_not_printed_as_passes() {
         serde_json::json!(["KrillTests/A/one()"])
     );
 }
+
+#[test]
+fn named_tests_are_passed_to_the_host_and_come_back_by_class() {
+    let class = "KrillUITests/RatingsUITests";
+    let flags = [
+        "--only",
+        "KrillUITests/RatingsUITests/testA",
+        "--kind",
+        "default",
+        "--task",
+        "verify ratings",
+    ];
+    let result = serde_json::json!({
+        "schema_version": 1, "ok": true, "label": "run", "passed": 1, "total": 1,
+        "build": { "steps": [], "cached": [] }, "decisions": [], "concluded": true,
+        "duration_ms": 1000, "aborted": null,
+        "items": [{
+            "name": class, "kind": "tests", "passed": true, "duration_ms": 900,
+            "device": "Krill-Verify-1", "flaky": [], "summary": [], "notes": [],
+            "tests": { "passed": 1, "failed": 0, "flaky": 0, "skipped": 0 },
+            "parts": [{ "part": 1, "device": "Krill-Verify-1" }],
+        }],
+    });
+    let r = Repo::new();
+    let mut recs = with(fixture("git-pushed"), &["probe-localhost"]);
+    let host_args: Vec<&str> = std::iter::once("run").chain(flags).collect();
+    recs.push(host_run("Krill", &host_args, &result.to_string(), 0));
+    let mut args = vec!["run", "--remote", "localhost"];
+    args.extend(flags);
+    let out = r.kr(&recs, &args);
+    assert_eq!(out.code, Some(0), "{}{}", out.stdout, out.stderr);
+    let ends = r.events_of("item_end");
+    assert_eq!(ends.len(), 1);
+    assert_eq!(ends[0]["fields"]["item"], class);
+    assert_eq!(ends[0]["fields"]["parts"][0]["device"], "Krill-Verify-1");
+    // Only the host's kr knows the classes: a start here would have no end.
+    assert!(r.events_of("item_start").is_empty());
+}

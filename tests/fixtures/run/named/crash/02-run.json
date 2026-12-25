@@ -1,0 +1,23 @@
+{
+  "program": "xcodebuild",
+  "args": [
+    "test-without-building",
+    "-quiet",
+    "-skipMacroValidation",
+    "-destination",
+    "id=31038384-DFE3-45BC-8984-78A3857E5A5F",
+    "-xctestrun",
+    "build/kr/DerivedData/Build/Products/KrSample_iphonesimulator27.1-arm64-x86_64.xctestrun",
+    "-collect-test-diagnostics",
+    "never",
+    "-parallel-testing-enabled",
+    "NO",
+    "-only-testing:KrSampleUITests/CrashUITests/testACrash()",
+    "-only-testing:KrSampleUITests/CrashUITests/testBAfterIt()",
+    "-resultBundlePath",
+    "build/kr/results/KrSampleUITests.CrashUITests/run.xcresult"
+  ],
+  "status": 65,
+  "stdout": "Writing result bundle at path:\n\t/private/tmp/krs/repo/build/kr/results/KrSampleUITests.CrashUITests/run.xcresult\n\n2026-12-25 17:09:24.678 xcodebuild[46182:20693055] [MT] IDETestOperationsObserverDebug: 4.651 elapsed -- Testing started completed.\n2026-12-25 17:09:24.678 xcodebuild[46182:20693055] [MT] IDETestOperationsObserverDebug: 0.000 sec, +0.000 sec -- start\n2026-12-25 17:09:24.678 xcodebuild[46182:20693055] [MT] IDETestOperationsObserverDebug: 4.651 sec, +4.651 sec -- end\nFailing tests:\n\tCrashUITests.testACrash()\n\n** TEST EXECUTE FAILED **\n\nTesting started\n",
+  "stderr": ""
+}
