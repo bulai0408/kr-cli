@@ -1244,6 +1244,11 @@ fn tests_the_plan_leaves_out_are_named_but_fail_nothing_else() {
         json!(off)
     );
     assert_eq!(s.of("parts_planned")[0]["disabled"], json!(off));
+
+    // Of the classes it was not asked for, a run says nothing.
+    let ran = s.kr(&named("disabled"), &["run", "--only", plan, "--json"]);
+    assert_eq!(ran.code, Some(0), "{}{}", ran.out, ran.err);
+    assert_eq!(ran.json()["disabled"], json!(off[..1]));
 }
 
 #[test]

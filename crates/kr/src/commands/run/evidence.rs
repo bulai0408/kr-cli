@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use kr_events::RunId;
+use kr_run::Verdict;
 use kr_run::parts::PartOf;
-use kr_run::{Final, Verdict};
 use kr_xcode::{Attachment, attachments_command, parse_attachments};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -63,7 +63,7 @@ pub(super) fn proofs(
         .map(|t| Proof {
             test: t.id.clone(),
             ran: true,
-            failure: t.failure.clone().filter(|_| t.outcome != Final::Passed),
+            failure: t.failure.clone(),
             part: Some(of.index + 1),
             device: r.device.clone(),
             xcresult: r.xcresult.clone(),
