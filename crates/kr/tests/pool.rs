@@ -226,19 +226,7 @@ fn pool_lease_without_a_task_queues_a_command_longer_than_a_file_name() {
         .collect();
     let mut args = vec!["pool", "lease", "--", "sh", "-c", "exit 0", "sh"];
     args.extend(only_testing.iter().map(String::as_str));
-    let out = repo
-        .kr(replay)
-        .args(&args)
-        .env(
-            "KR_LEGACY__MACHINE_LOCK",
-            repo.home.path().join("native-build.lock"),
-        )
-        .env(
-            "KR_LEGACY__QUEUE",
-            repo.home.path().join("native-build.queue"),
-        )
-        .output()
-        .unwrap();
+    let out = repo.kr(replay).args(&args).output().unwrap();
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -1154,42 +1142,6 @@ fn many_processes_share_slots_and_devices_without_clashes_or_losers() {
 }
 
 #[test]
-fn a_task_waiting_for_a_device_does_not_hold_the_old_machine_lock() {
-    let repo = Repo::new();
-    let sims = kr_sim::locks_dir(&repo.state());
-    std::fs::create_dir_all(&sims).unwrap();
-    let ipad = std::fs::File::create(sims.join(format!("{IPAD_1}.lock"))).unwrap();
-    ipad.lock().unwrap();
-    let lock = repo.home.path().join("native-build.lock");
-    let legacy = |udid: &str, task: &str, kind: &str| {
-        let command = format!("touch {task}.ready");
-        Child(
-            repo.process(repo.lease_replay(udid))
-                .env("KR_RESOURCES__SIM", "2")
-                .env("KR_LEGACY__MACHINE_LOCK", &lock)
-                .env(
-                    "KR_LEGACY__QUEUE",
-                    repo.home.path().join("native-build.queue"),
-                )
-                .env("KR_LEGACY__POLL", "1s")
-                .args(["pool", "lease", "--task", task, "--kind", kind])
-                .args(["--", "sh", "-c", &command])
-                .spawn()
-                .unwrap(),
-        )
-    };
-    let mut waiter = legacy(IPAD_1, "waiter", "iPad");
-    wait_until(|| repo.tasks("2", "device_waiters") == ["waiter"]);
-    wait_until(|| !lock.exists());
-    let mut other = legacy(KRILL_1, "other", "default");
-    ends(&mut other);
-    assert!(!repo.ready("waiter"));
-    drop(ipad);
-    ends(&mut waiter);
-    assert!(repo.ready("waiter") && !lock.exists());
-}
-
-#[test]
 fn a_high_load_after_the_slot_gives_the_device_back_with_it() {
     let sysctl = |load: &str| {
         let mut r = kr_exec::read_recording(&fixture("sysctl/m3-imac.json")).unwrap();
@@ -1249,44 +1201,26 @@ fn hold_ipad(repo: &Repo) -> std::fs::File {
 }
 
 #[test]
-fn a_waiter_held_up_by_the_old_lock_lets_others_have_its_device() {
+fn a_waiter_held_up_by_the_load_lets_others_have_its_device() {
     let repo = Repo::new();
     let ipad = hold_ipad(&repo);
-    let lock = repo.home.path().join("native-build.lock");
-    let mut waiter = Child(
-        repo.process(repo.lease_replay(IPAD_1))
-            .env("KR_LEGACY__MACHINE_LOCK", &lock)
-            .env(
-                "KR_LEGACY__QUEUE",
-                repo.home.path().join("native-build.queue"),
-            )
-            .env("KR_LEGACY__POLL", "1s")
+    // Fine when it queues, too high when the device is free.
+    let _waiter = Child(
+        repo.process(with_loads(&repo, &["1.00", "99.00"]))
+            .env("KR_LOAD__BLOCK", "true")
             .args(["pool", "lease", "--task", "waiter", "--kind", "iPad"])
             .args(["--", "touch", "waiter.ready"])
             .spawn()
             .unwrap(),
     );
-    wait_until(|| repo.tasks("1", "device_waiters") == ["waiter"] && !lock.exists());
-    let mut old_script = Child(
-        std::process::Command::new("sleep")
-            .arg("120")
-            .spawn()
-            .unwrap(),
-    );
-    std::fs::create_dir(&lock).unwrap();
-    let owner = format!("krill-e2e s {} 2026-10-14T00:00:00Z\n", old_script.0.id());
-    std::fs::write(lock.join("owner"), owner).unwrap();
+    wait_until(|| repo.tasks("1", "device_waiters") == ["waiter"]);
     drop(ipad);
-    // It came later, but the waiter cannot use the device while the script runs.
+    // It came later, but the waiter cannot use the device until the next load reading.
     let mut other = repo.spawn_lease(IPAD_1, "1", "other", &["--kind", "iPad"]);
     wait_until(|| repo.ready("other"));
     assert!(!repo.ready("waiter"));
     repo.release("other");
     ends(&mut other);
-    old_script.0.kill().unwrap();
-    old_script.0.wait().unwrap();
-    ends(&mut waiter); // takes over the dead script's lock
-    assert!(repo.ready("waiter"));
 }
 
 #[test]

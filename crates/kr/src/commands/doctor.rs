@@ -83,7 +83,6 @@ pub fn run(ctx: &Ctx, args: DoctorArgs) -> Result<ExitCode> {
         .filter(|p| p.severity == Severity::Error)
         .count();
     let warnings = problems.len() - errors;
-    let legacy = legacy_report(&loaded)?;
     let cache_limit = compilation_cache::Limit::new(
         &loaded.config.machine,
         compilation_cache::disk_bytes(&loaded.state_dir),
@@ -127,9 +126,6 @@ pub fn run(ctx: &Ctx, args: DoctorArgs) -> Result<ExitCode> {
         if let Some(p) = project {
             out["pool_kinds"] = json!(p.simulators.devices.keys().collect::<Vec<_>>());
         }
-        if let Some(legacy) = &legacy {
-            out["legacy"] = legacy.clone();
-        }
         crate::output::print_json(&out)?;
     } else {
         print_human(
@@ -146,56 +142,12 @@ pub fn run(ctx: &Ctx, args: DoctorArgs) -> Result<ExitCode> {
             println!("device    {}", d.line());
             println!("          {}", device::Inspected::UI_AUTOMATION_NOTE);
         }
-        if let Some(legacy) = &legacy {
-            println!("legacy    {}", legacy["next"].as_str().unwrap_or(""));
-            for observation in legacy["recent_non_kr_owners"]
-                .as_array()
-                .into_iter()
-                .flatten()
-            {
-                println!(
-                    "          {} (pid {}, last seen {})",
-                    observation["owner"]["task"].as_str().unwrap_or("?"),
-                    observation["owner"]["pid"],
-                    observation["last_seen"].as_str().unwrap_or("?")
-                );
-            }
-        }
     }
     Ok(if errors == 0 {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     })
-}
-
-fn legacy_report(loaded: &crate::Loaded) -> Result<Option<Value>> {
-    let config = &loaded.config.machine.legacy;
-    let (Some(lock), Some(queue)) = (&config.machine_lock, &config.queue) else {
-        return Ok(None);
-    };
-    let bridge = kr_resource::legacy::LegacyLock::new(lock, queue)
-        .with_history(loaded.state_dir.join("legacy-observations.json"));
-    let owners = bridge.recent_non_kr_owners()?;
-    let unknown = lock.exists() && bridge.owner().is_none();
-    let can_disable = owners.is_empty() && !unknown;
-    let next = if unknown {
-        "legacy lock owner is unknown; keep [legacy], inspect its owner file and confirm the migration checklist"
-    } else if can_disable {
-        "can remove [legacy] after confirming the migration checklist; no non-kr owners observed in the last 7 days (observations only)"
-    } else {
-        "legacy lock is still in use or has recent non-kr owners; migrate the listed entry points to `kr lock`, confirm the migration checklist, then remove [legacy] on this machine"
-    };
-    Ok(Some(json!({
-        "enabled": true,
-        "lock": lock,
-        "recent_non_kr_owners": owners,
-        "window_days": 7,
-        "observation_scope": "doctor calls and kr bridge acquisition; unobserved legacy activity is unknown",
-        "unknown_owner": unknown,
-        "can_disable": can_disable,
-        "next": next,
-    })))
 }
 
 /// The Xcode kr will use: the required one if installed, else the selected one.

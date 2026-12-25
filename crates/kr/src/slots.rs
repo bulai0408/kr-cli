@@ -7,7 +7,6 @@ use anyhow::Result;
 use jiff::Timestamp;
 use kr_events::{Event, EventKind, RunId};
 use kr_exec::Runner;
-use kr_resource::legacy::{LegacyGuard, LegacyLock};
 use kr_resource::{Holder, Resource, Slot, Ticket, Turn};
 use kr_sim::HeldDevice;
 use serde_json::json;
@@ -29,8 +28,6 @@ pub struct Taken {
     pub slot: Slot,
     pub task: String,
     pub started: Instant,
-    /// The old machine-wide lock, held with heavy slots when the bridge is on.
-    pub legacy: Option<LegacyGuard>,
 }
 
 /// Queues for a slot of `res`, then (for `build` and `sim`) waits for the load to be
@@ -107,14 +104,6 @@ pub fn take_spare(
     if spare_device(&pool, capacity, request)?.is_none() {
         return Ok(None);
     }
-    // Its other lanes hold the old machine lock for all of them.
-    let legacy = match legacy_lock(loaded) {
-        Some(bridge) => match bridge.try_share() {
-            None => return Ok(None),
-            guard => guard,
-        },
-        None => None,
-    };
     let policy = &loaded.config.machine.load;
     let Some(hw) = calm(runner, policy) else {
         return Ok(None);
@@ -142,7 +131,6 @@ pub fn take_spare(
         slot,
         task: task.to_owned(),
         started: Instant::now(),
-        legacy,
     };
     Ok(Some((taken, request.granted(device, Duration::ZERO))))
 }
@@ -237,7 +225,7 @@ fn holder(ctx: &Ctx, loaded: &Loaded, task: &str) -> Holder {
 }
 
 /// Queues for the one slot of the real device `udid`, like [`take`]: a test run on a
-/// device is heavy work, so it also waits for the load and takes the old machine lock.
+/// device is heavy work, so it also waits for the load.
 pub fn take_device(
     ctx: &Ctx,
     loaded: &Loaded,
@@ -357,11 +345,10 @@ fn take_in(
     let mut device_wait = Duration::ZERO;
     // Kept while the task waits for a device.
     let mut place = Place(None);
-    let (slot, device, legacy, sample) = loop {
-        // Old scripts enter kr while holding the machine lock. Never occupy a slot
-        // while waiting for that lock, or their nested kr can wait for our slot. Nor
-        // claim a device then: the nested kr can need that too.
-        let legacy = if heavy {
+    let (slot, device, sample) = loop {
+        // While the load is too high, hold no slot and claim no device: others may be
+        // able to use them.
+        if heavy {
             let mut held_up = || {
                 if let Some(ticket) = &mut place.0 {
                     ticket.stop_claiming()?;
@@ -369,10 +356,7 @@ fn take_in(
                 check_still_waiting(res, request.as_deref())
             };
             wait_for_load(ctx, loaded, runner, run_id, res, task, &mut held_up)?;
-            machine_lock(ctx, loaded, run_id, res, task, &mut held_up)?
-        } else {
-            None
-        };
+        }
         let ticket = match &mut place.0 {
             Some(ticket) => ticket,
             none => none.insert(pool.enqueue(res, &holder)?),
@@ -397,9 +381,8 @@ fn take_in(
             std::thread::sleep(POLL);
         };
         let Got::All(taken) = got else {
-            // Hold nothing while waiting for the device: neither the slot nor the old
-            // lock, so whoever has the device can always finish.
-            drop(legacy);
+            // Hold no slot while waiting for the device, so whoever has the device can
+            // always finish.
             let since = Instant::now();
             let request = request
                 .as_deref_mut()
@@ -420,12 +403,12 @@ fn take_in(
         place.0 = None;
         let (slot, device) = *taken;
         if !heavy {
-            break (slot, device, legacy, None);
+            break (slot, device, None);
         }
         // The load can rise while the task waits in the queue. Read it again now and
         // keep the reading this decision used, so a refusal can be checked later.
         let Ok(hw) = kr_machine::read_hardware(runner) else {
-            break (slot, device, legacy, None);
+            break (slot, device, None);
         };
         let sample = json!({
             "load": hw.load,
@@ -433,11 +416,11 @@ fn take_in(
             "threshold": hw.load_threshold(policy.per_core),
         });
         let Some(reason) = hw.must_wait(policy.block, policy.per_core) else {
-            break (slot, device, legacy, Some(sample));
+            break (slot, device, Some(sample));
         };
         if queued.elapsed() >= max_wait {
             eprintln!("{reason} after the wait for {res}; going ahead");
-            break (slot, device, legacy, Some(sample));
+            break (slot, device, Some(sample));
         }
         // Give the slot back instead of holding it while the load falls, then queue again.
         log.append(&Event::now(
@@ -461,7 +444,6 @@ fn take_in(
         suggest_remote(ctx, loaded);
         drop(device);
         drop(slot);
-        drop(legacy);
     };
     let mut fields = json!({ "resource": res, "slot": slot.index(), "task": task, "waited_ms": queued.elapsed().as_millis() as u64, "load_sample": sample, "resumed_place": resumed });
     if let Some(request) = &request {
@@ -487,7 +469,6 @@ fn take_in(
         slot,
         task: task.to_owned(),
         started: Instant::now(),
-        legacy,
     };
     Ok((taken, granted))
 }
@@ -555,94 +536,17 @@ pub fn give_back_with(
         fields,
     ))?;
     drop(taken.slot);
-    drop(taken.legacy);
     Ok(())
 }
 
-/// What holds the machine now (ADR 0010): `build` and `sim` slots held by any project,
-/// and the holder of the old machine-wide lock if the bridge is configured.
+/// What holds the machine now (ADR 0010): `build` and `sim` slots held by any project.
 pub fn concurrency(loaded: &Loaded) -> serde_json::Value {
     let pool = loaded.pool();
     let held = |res| pool.status(res, 0).map_or(0, |s| s.holders.len());
-    let legacy = &loaded.config.machine.legacy;
-    let legacy_holder = legacy
-        .machine_lock
-        .as_ref()
-        .zip(legacy.queue.as_ref())
-        .and_then(|(lock, queue)| LegacyLock::new(lock, queue).owner())
-        .map(|o| format!("{} (pid {}, since {})", o.task, o.pid, o.started));
     json!({
         "build": held(Resource::Build),
         "sim": held(Resource::Sim),
-        "legacy_holder": legacy_holder,
     })
-}
-
-/// The old machine-wide lock, if the bridge to it is configured.
-fn legacy_lock(loaded: &Loaded) -> Option<LegacyLock> {
-    let legacy = &loaded.config.machine.legacy;
-    let (lock, queue) = legacy.machine_lock.as_ref().zip(legacy.queue.as_ref())?;
-    let poll = legacy.poll.as_ref().map(kr_config::Interval::get);
-    let poll = poll.unwrap_or(kr_resource::legacy::DEFAULT_POLL);
-    let history = loaded.state_dir.join("legacy-observations.json");
-    let bridge = LegacyLock::new(lock, queue);
-    Some(bridge.with_poll(poll).with_history(history))
-}
-
-/// Takes the old machine-wide lock too, if the bridge is configured (ADR 0009). Calls
-/// `held_up` over and over while it has to wait for it, also behind another lane of this
-/// run; an error from it ends the wait.
-fn machine_lock(
-    ctx: &Ctx,
-    loaded: &Loaded,
-    run_id: RunId,
-    res: Resource,
-    task: &str,
-    held_up: &mut dyn FnMut() -> Result<()>,
-) -> Result<Option<LegacyGuard>> {
-    let Some(bridge) = legacy_lock(loaded) else {
-        return Ok(None);
-    };
-    let lock = bridge.lock_dir();
-    let start = Instant::now();
-    let mut waited_for = None;
-    let guard = bridge.acquire_while(
-        &format!("kr-{task}"),
-        |owner| {
-            let who = owner.map_or_else(
-                || "unknown".to_owned(),
-                |o| format!("{} (pid {}, since {})", o.task, o.pid, o.started),
-            );
-            waited_for = Some(who.clone());
-            if ctx.json {
-                eprintln!(
-                    "{}",
-                    json!({ "waiting": "machine_lock", "lock": lock, "holder": who })
-                );
-            } else {
-                eprintln!(
-                    "waiting for the machine lock {}: held by {who}",
-                    lock.display()
-                );
-            }
-        },
-        held_up,
-    )?;
-    loaded.events().append(&Event::now(
-        run_id,
-        loaded.project(),
-        EventKind::MachineLock,
-        json!({
-            "resource": res,
-            "task": task,
-            "lock": lock,
-            "waited_ms": start.elapsed().as_millis() as u64,
-            "waited_for": waited_for,
-            "held_by_ancestor": guard.is_ancestors(),
-            "shared_in_process": !guard.is_owned() && !guard.is_ancestors(),
-        }),
-    ))?;
-    Ok(Some(guard))
 }
 
 /// Waits before taking locks while the machine is overloaded, and records it. Calls
@@ -784,21 +688,6 @@ fn announce_wait(
         );
     }
     Ok(())
-}
-
-/// Keeps the old machine lock's owner pointing at a running child (ADR 0009): the
-/// newest one still running, else kr itself.
-pub fn watch_children() {
-    let active = std::sync::Mutex::new(Vec::<u32>::new());
-    kr_exec::set_spawn_observer(move |event| {
-        let mut active = active.lock().unwrap_or_else(|e| e.into_inner());
-        match event {
-            kr_exec::Spawn::Started(pid) => active.push(pid),
-            kr_exec::Spawn::Finished(pid) => active.retain(|p| *p != pid),
-        }
-        let owner = active.last().copied().unwrap_or_else(std::process::id);
-        kr_resource::legacy::set_owner_pid(owner);
-    });
 }
 
 #[cfg(test)]

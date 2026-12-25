@@ -22,11 +22,6 @@ expression: "serde_json::from_str::<serde_json::Value>(&sb.clean(json.to_string(
           "stall_after": null
         }
       },
-      "legacy": {
-        "machine_lock": null,
-        "poll": null,
-        "queue": null
-      },
       "load": {
         "block": false,
         "max_wait": "20m",
