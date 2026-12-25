@@ -6,17 +6,25 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-/// Which part of its item a part is.
+/// Which part of which item a part is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PartOf {
+    /// The item's number in its run. Not its name: a run can be asked for an item twice.
+    pub item: usize,
     pub index: usize,
     /// How many parts the item has.
     pub count: usize,
 }
 
 impl PartOf {
-    /// The only part of its item.
-    pub const WHOLE: Self = Self { index: 0, count: 1 };
+    /// The only part of `item`.
+    pub fn whole(item: usize) -> Self {
+        Self {
+            item,
+            index: 0,
+            count: 1,
+        }
+    }
 }
 
 /// How one part ended.
@@ -42,9 +50,9 @@ pub enum ItemEnd<R> {
     NotStarted,
 }
 
-/// The items with parts that have not ended yet, by name.
+/// The items with parts that have not ended yet, by number.
 #[derive(Debug)]
-pub struct OpenItems<R>(BTreeMap<String, Open<R>>);
+pub struct OpenItems<R>(BTreeMap<usize, Open<R>>);
 
 #[derive(Debug)]
 struct Open<R> {
@@ -59,29 +67,29 @@ impl<R> Default for OpenItems<R> {
 }
 
 impl<R> OpenItems<R> {
-    fn open(&mut self, item: &str) -> &mut Open<R> {
-        self.0.entry(item.to_owned()).or_insert_with(|| Open {
+    fn open(&mut self, item: usize) -> &mut Open<R> {
+        self.0.entry(item).or_insert_with(|| Open {
             started: None,
             ends: BTreeMap::new(),
         })
     }
 
-    /// A part of `item` starts. True if it is the first one to.
-    pub fn start(&mut self, item: &str) -> bool {
-        let open = self.open(item);
+    /// A part starts. True if it is the first one of its item to.
+    pub fn start(&mut self, part: PartOf) -> bool {
+        let open = self.open(part.item);
         let first = open.started.is_none();
         open.started.get_or_insert_with(Instant::now);
         first
     }
 
-    /// Records how a part of `item` ended. Returns how the item did if it was the last.
-    pub fn end(&mut self, item: &str, part: PartOf, end: PartEnd<R>) -> Option<ItemEnd<R>> {
-        let open = self.open(item);
+    /// Records how a part ended. Returns how its item did if it was the last.
+    pub fn end(&mut self, part: PartOf, end: PartEnd<R>) -> Option<ItemEnd<R>> {
+        let open = self.open(part.item);
         open.ends.insert(part.index, end);
         if open.ends.len() < part.count {
             return None;
         }
-        let Open { started, ends } = self.0.remove(item)?;
+        let Open { started, ends } = self.0.remove(&part.item)?;
         if ends.values().all(|e| matches!(e, PartEnd::NotStarted)) {
             return Some(ItemEnd::NotStarted);
         }
@@ -103,7 +111,11 @@ mod tests {
     use super::*;
 
     fn part(index: usize, count: usize) -> PartOf {
-        PartOf { index, count }
+        PartOf {
+            item: 0,
+            index,
+            count,
+        }
     }
 
     /// Ends `ends` as the parts of one item, in the given order of indexes.
@@ -112,7 +124,7 @@ mod tests {
         let count = ends.len();
         let mut whole = None;
         for (n, (index, end)) in ends.into_iter().enumerate() {
-            whole = items.end("A", part(index, count), end);
+            whole = items.end(part(index, count), end);
             assert_eq!(
                 whole.is_some(),
                 n + 1 == count,
@@ -125,17 +137,17 @@ mod tests {
     #[test]
     fn an_item_with_one_part_ends_with_it() {
         let mut items = OpenItems::default();
-        assert!(items.start("A"));
-        match items.end("A", PartOf::WHOLE, Done("r")) {
+        assert!(items.start(PartOf::whole(0)));
+        match items.end(PartOf::whole(0), Done("r")) {
             Some(ItemEnd::Done(results, _)) => assert_eq!(results, ["r"]),
             other => panic!("{other:?}"),
         }
         assert_eq!(
-            items.end("B", PartOf::WHOLE, NotStarted),
+            items.end(PartOf::whole(1), NotStarted),
             Some(ItemEnd::NotStarted)
         );
         assert_eq!(
-            items.end("C", PartOf::WHOLE, Interrupted),
+            items.end(PartOf::whole(2), Interrupted),
             Some(ItemEnd::Interrupted)
         );
     }
@@ -166,12 +178,15 @@ mod tests {
     #[test]
     fn an_item_starts_with_its_first_part_and_lasts_until_its_last() {
         let mut items = OpenItems::default();
-        assert!(items.start("A"));
-        assert!(items.start("B"), "another item has its own start");
+        assert!(items.start(part(0, 2)));
+        assert!(
+            items.start(PartOf::whole(1)),
+            "another item has its own start"
+        );
         std::thread::sleep(Duration::from_millis(20));
-        assert!(!items.start("A"));
-        assert_eq!(items.end("A", part(1, 2), Done(())), None);
-        match items.end("A", part(0, 2), Done(())) {
+        assert!(!items.start(part(1, 2)));
+        assert_eq!(items.end(part(1, 2), Done(())), None);
+        match items.end(part(0, 2), Done(())) {
             Some(ItemEnd::Done(_, took)) => assert!(took >= Duration::from_millis(20)),
             other => panic!("{other:?}"),
         }

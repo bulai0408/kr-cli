@@ -275,7 +275,7 @@ impl ItemResult {
     /// The result of an item from its parts' (at least one), in their order: it passed if
     /// they all did, and has all their tests. What only one part can tell (where it ran,
     /// its result bundle and log, the load) comes from the first part that did not pass,
-    /// or from the first one. `took` is the item's time from its first part's start to its
+    /// or from the first one. An item with preparation has only one part. `took` is the item's time from its first part's start to its
     /// last one's end; parts on several devices overlap.
     fn merged(mut parts: Vec<Self>, took: Duration) -> Self {
         if parts.len() == 1 {
@@ -287,7 +287,6 @@ impl ItemResult {
         whole.only_test_failures = !whole.passed && only_test_failures;
         whole.duration_ms = took.as_millis() as u64;
         whole.tests = None;
-        whole.preparation.clear();
         whole.flaky.clear();
         whole.summary.clear();
         whole.notes.clear();
@@ -300,7 +299,6 @@ impl ItemResult {
                     .entry(outcome)
                     .or_default() += count;
             }
-            whole.preparation.extend(part.preparation);
             whole.flaky.extend(part.flaky);
             whole.summary.extend(part.summary);
             whole.notes.extend(part.notes);
@@ -349,11 +347,11 @@ struct Part {
 }
 
 impl Part {
-    /// A scenario or suite is never split.
-    fn whole(item: WorkItem) -> Self {
+    /// The only part of the run's `n`-th item: a scenario or suite is never split.
+    fn whole((n, item): (usize, WorkItem)) -> Self {
         Self {
             only: item.only.clone(),
-            of: PartOf::WHOLE,
+            of: PartOf::whole(n),
             item,
         }
     }
@@ -1102,6 +1100,7 @@ fn run_items(s: &Shared<'_>, items: Vec<WorkItem>) -> Result<Vec<ItemResult>> {
     let items = longest_first(items, |i| history.get(&i.name).copied());
     let (mac, sim): (Vec<Part>, Vec<Part>) = items
         .into_iter()
+        .enumerate()
         .map(Part::whole)
         .partition(|p| p.item.device.is_none());
     let mut results = Vec::new();
@@ -1138,7 +1137,7 @@ fn run_items(s: &Shared<'_>, items: Vec<WorkItem>) -> Result<Vec<ItemResult>> {
     queues.retain(|kind, queue| {
         let count = kr_sim::candidates(pool, kind).len();
         if count == 0 {
-            for item in queue.iter().filter(|p| p.of.index == 0).map(|p| &p.item) {
+            for item in queue.iter().map(|p| &p.item) {
                 let mut r = ItemResult::new(&item.name, item.kind);
                 r.summary = vec![format!(
                     "no usable `{kind}` simulator in the pool; run `kr pool sync` and `kr doctor`"
@@ -1535,8 +1534,13 @@ pub(crate) fn durations(loaded: &Loaded) -> BTreeMap<String, Duration> {
         .collect()
 }
 
+/// Records the end of an item: its quarantine state with its saved verdict, and the event.
 fn item_event(s: &Shared<'_>, r: &ItemResult) -> Result<()> {
     super::quarantine::save_state(r)?;
+    item_end(s, r)
+}
+
+fn item_end(s: &Shared<'_>, r: &ItemResult) -> Result<()> {
     s.loaded.events().append(&Event::now(
         s.run_id,
         s.loaded.project(),
@@ -1608,45 +1612,66 @@ fn run_part_or_fail(
     part: &Part,
     device: Option<(&str, &str)>,
 ) -> Result<Option<ItemResult>> {
-    let item = &part.item;
     let end = match run_part(s, part, device) {
         Ok(r) => PartEnd::Done(r),
-        Err(_) if kr_exec::stop_signal().is_some() => PartEnd::Interrupted,
-        Err(e) => {
-            let r = failed(s, &item.name, item.kind, device.map(|d| d.0), &e);
-            PartEnd::Done(match device_lost(s)? {
-                Some(why) => ItemResult {
-                    job: Some(item.job),
-                    ..r
-                }
-                .unverified(format!("{why}; the item did not finish")),
-                None => r,
-            })
-        }
+        Err(e) => end_on_error(s, part, device.map(|d| d.0), &e)?,
     };
     end_part(s, part, end)
 }
 
-/// Records how a part ended. If it was the last of its item, records the item's end and
-/// returns its result, unless a stop signal left it without one.
-fn end_part(s: &Shared<'_>, part: &Part, end: PartEnd<ItemResult>) -> Result<Option<ItemResult>> {
-    let name = &part.item.name;
-    let end = s.open_items.lock().unwrap().end(name, part.of, end);
-    match end {
-        None => {}
-        Some(ItemEnd::Interrupted) => s.interrupted.lock().unwrap().push(name.clone()),
-        Some(ItemEnd::NotStarted) => s.not_started.lock().unwrap().push(name.clone()),
-        Some(ItemEnd::Done(parts, took)) => {
-            let mut r = ItemResult::merged(parts, took);
-            s.quarantine.apply(&mut r);
-            // One with preparation ends after the cleanup of what it shares.
-            if r.preparation.is_empty() {
-                item_event(s, &r)?;
-            }
-            return Ok(Some(r));
-        }
+/// How a part ends that an error kept from finishing.
+fn end_on_error(
+    s: &Shared<'_>,
+    part: &Part,
+    device: Option<&str>,
+    error: &anyhow::Error,
+) -> Result<PartEnd<ItemResult>> {
+    if kr_exec::stop_signal().is_some() {
+        return Ok(PartEnd::Interrupted);
     }
-    Ok(None)
+    let item = &part.item;
+    let r = failed(s, &item.name, item.kind, device, error);
+    Ok(PartEnd::Done(match device_lost(s)? {
+        Some(why) => ItemResult {
+            job: Some(item.job),
+            ..r
+        }
+        .unverified(format!("{why}; the item did not finish")),
+        None => r,
+    }))
+}
+
+/// Records how a part ended. If it was the last of its item, records the item's end and
+/// returns its result, unless a stop signal left it without one. An end kr cannot record
+/// fails just this item, wherever it ran.
+fn end_part(s: &Shared<'_>, part: &Part, end: PartEnd<ItemResult>) -> Result<Option<ItemResult>> {
+    let stopped = |items: &Mutex<Vec<String>>| {
+        items.lock().unwrap().push(part.item.name.clone());
+        Ok(None)
+    };
+    let end = s.open_items.lock().unwrap().end(part.of, end);
+    let mut r = match end {
+        None => return Ok(None),
+        Some(ItemEnd::Interrupted) => return stopped(&s.interrupted),
+        Some(ItemEnd::NotStarted) => return stopped(&s.not_started),
+        Some(ItemEnd::Done(parts, took)) => ItemResult::merged(parts, took),
+    };
+    s.quarantine.apply(&mut r);
+    // One with preparation ends after the cleanup of what it shares.
+    if !r.preparation.is_empty() {
+        return Ok(Some(r));
+    }
+    let Err(e) = item_event(s, &r) else {
+        return Ok(Some(r));
+    };
+    let PartEnd::Done(mut r) = end_on_error(s, part, r.device.as_deref(), &e)? else {
+        return stopped(&s.interrupted);
+    };
+    s.quarantine.apply(&mut r);
+    // The saved verdict may be what could not be written; the event says enough.
+    let _ = super::quarantine::save_state(&r);
+    item_end(s, &r)?;
+    Ok(Some(r))
 }
 
 /// The failed result of an item for an error that kept it from finishing.
@@ -1751,13 +1776,14 @@ fn ensure_products(s: &Shared<'_>, item: &WorkItem) -> Result<Option<String>, St
 }
 
 /// Runs one part, with its item's preparation around it, and samples the machine load
-/// before and after. A failure during high load (`[load] per_core`) is marked as such and the whole item runs once more; if it
-/// passes then, the item counts as flaky. A solo rerun that failed with normal load
-/// measured before and after it already proves a persistent failure (ADR 0003).
+/// before and after. A failure during high load (`[load] per_core`) is marked as such and
+/// the whole item runs once more; if it passes then, the item counts as flaky. A solo
+/// rerun that failed with normal load measured before and after it already proves a
+/// persistent failure (ADR 0003).
 fn run_part(s: &Shared<'_>, part: &Part, device: Option<(&str, &str)>) -> Result<ItemResult> {
     let started = Instant::now();
     let item = &part.item;
-    let first = s.open_items.lock().unwrap().start(&item.name);
+    let first = s.open_items.lock().unwrap().start(part.of);
     if first {
         s.loaded.events().append(&Event::now(
             s.run_id,
@@ -2590,6 +2616,33 @@ mod tests {
         assert_eq!(whole.duration_ms, 90_000, "parts overlap: not their sum");
         assert_eq!(whole.high_load.as_deref(), Some("load 200"));
         assert_eq!(whole.notes, ["noted"]);
+    }
+
+    #[test]
+    fn an_item_has_the_flaky_tests_of_all_its_parts() {
+        let mut parts = [part("A", &["a"], &[]), part("B", &["b"], &[])];
+        for (part, test) in parts.iter_mut().zip(["a", "b"]) {
+            part.flaky = vec![test.to_owned()];
+            part.tests = Some(BTreeMap::from([("flaky".to_owned(), 1)]));
+        }
+        let whole = ItemResult::merged(parts.to_vec(), TOOK);
+        assert!(whole.passed);
+        assert_eq!(whole.flaky, ["a", "b"]);
+        assert_eq!(whole.tests.unwrap()["flaky"], 2);
+    }
+
+    #[test]
+    fn an_item_says_why_a_part_is_unverified_also_when_another_part_failed() {
+        let lost = part("B", &["b"], &["b"]).unverified("lost B".to_owned());
+        for parts in [
+            vec![part("A", &["a"], &["a"]), lost.clone()],
+            vec![lost, part("A", &["a"], &[])],
+        ] {
+            let whole = ItemResult::merged(parts, TOOK);
+            assert!(!whole.passed && !whole.only_test_failures);
+            assert_eq!(whole.unverified_reason.as_deref(), Some("lost B"));
+            assert_eq!(whole.unverified_count(), 1);
+        }
     }
 
     #[test]
