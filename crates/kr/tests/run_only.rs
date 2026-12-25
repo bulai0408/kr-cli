@@ -65,7 +65,22 @@ fn named(case: &str) -> Vec<Recording> {
         .collect();
     recs.extend(recordings("named/symbols"));
     recs.extend(recordings(&format!("named/{case}")));
+    // xcodebuild leaves the bundle, which was not recorded.
+    for r in recs.iter_mut().filter(|r| runs(r)) {
+        r.writes.push(kr_exec::Written {
+            into: "-resultBundlePath".to_owned(),
+            name: "Info.plist".to_owned(),
+            text: String::new(),
+        });
+    }
     recs
+}
+
+/// `named("skip")`, asked for tests of the UI test target alone.
+fn skip() -> Vec<Recording> {
+    edited(named("skip"), lists, |r| {
+        r.args.retain(|a| a != "-only-testing:KrSampleTests");
+    })
 }
 
 fn edited(
@@ -353,7 +368,7 @@ fn a_failure_under_high_load_is_not_run_again_but_says_so() {
 fn a_skipped_test_fails_its_class_with_the_reason() {
     let s = Sample::new();
     let ran = s.kr(
-        &named("skip"),
+        &skip(),
         &[
             "run",
             "--only",
@@ -374,6 +389,14 @@ fn a_skipped_test_fails_its_class_with_the_reason() {
     assert!(!item.contains("note:"), "nothing to run again: {item}");
     assert!(ran.item(LAUNCH).starts_with("PASS: "));
     assert!(ran.out.contains("run: 1/2 PASS"), "{}", ran.out);
+    // The index has the reason with the test.
+    let result = read_json(&evidence(&s).join("result.json"));
+    let skipped = case(&result, &format!("{SKIPPED}/testOnlyOnIPad()"));
+    assert_eq!(skipped["outcome"], "skipped");
+    assert_eq!(
+        skipped["failure"],
+        "skipped: Test skipped - only on an iPad"
+    );
 
     // Judged again later, it is still what it was.
     let again = s.kr(&[], &["--json", "rejudge"]).json();
@@ -435,6 +458,16 @@ fn a_run_without_results_or_with_too_few_fails() {
     let ran = s.kr(&none, &["run", "--only", CRASH]);
     assert_eq!(ran.code, Some(1), "{}{}", ran.out, ran.err);
     assert!(ran.item(CRASH).contains("no test results: "), "{}", ran.out);
+
+    // Not even a bundle: nothing points to one.
+    let s = Sample::new();
+    let none = edited(none, runs, |r| r.writes.clear());
+    s.kr(&none, &["run", "--only", CRASH]);
+    let result = read_json(&evidence(&s).join("result.json"));
+    let item = &result["items"][0];
+    assert_eq!(item["xcresult"], Value::Null);
+    assert_eq!(item["parts"][0]["xcresult"], Value::Null);
+    assert!(Path::new(item["log"].as_str().unwrap()).is_file());
 }
 
 #[test]
@@ -597,17 +630,19 @@ fn a_pass_with_anything_else_below_it_is_no_pass() {
 fn a_name_the_device_does_not_list_fails_and_the_others_run() {
     // The class is there, so only the device can tell that the method is not.
     let s = Sample::new();
-    let missing = "KrSampleUITests/LaunchUITests/testNope";
+    let missing = "KrSampleUITests/LaunchUITests/testShowsGreting";
     let flaky = "KrSampleUITests/LaunchUITests/testFlakyOnce";
     let ran = s.kr(
-        &named("skip"),
+        &skip(),
         &["run", "--only", missing, "--only", flaky, "--only", SKIPPED],
     );
     assert_eq!(ran.code, Some(1), "{}{}", ran.out, ran.err);
     let item = ran.item(missing);
     assert!(item.starts_with("FAIL: "), "{item}");
     assert!(
-        item.contains(&format!("`{missing}` selects no test on the device")),
+        item.contains(&format!(
+            "`{missing}` selects no test on the device; did you mean `{LAUNCH}/testShowsGreeting()`?"
+        )),
         "{item}"
     );
     assert!(ran.item(LAUNCH).starts_with("PASS: "));
@@ -634,7 +669,7 @@ fn a_test_that_two_test_plans_list_runs_once() {
 fn a_disabled_test_fails_and_says_so() {
     let s = Sample::new();
     let off = "KrSampleUITests/LaunchUITests/testFlakyOnce()";
-    let recs = edited(named("skip"), lists, |r| {
+    let recs = edited(skip(), lists, |r| {
         let start = r.stdout.find("\n{").unwrap_or(0);
         let mut list: Value = serde_json::from_str(&r.stdout[start..]).unwrap();
         let plan = &mut list["values"][0];
@@ -647,7 +682,7 @@ fn a_disabled_test_fails_and_says_so() {
     assert_eq!(ran.code, Some(1), "{}{}", ran.out, ran.err);
     assert!(
         ran.item(off)
-            .contains(&format!("`{off}` is disabled on the device")),
+            .contains(&format!("`{off}` is disabled in the scheme or test plan")),
         "{}",
         ran.out
     );
@@ -681,7 +716,7 @@ fn a_device_that_cannot_list_the_tests_fails_every_name() {
     let flaky = "KrSampleUITests/LaunchUITests/testFlakyOnce";
     for (broken, why) in ways {
         let s = Sample::new();
-        let recs = edited(named("skip"), lists, broken);
+        let recs = edited(skip(), lists, broken);
         let ran = s.kr(&recs, &["run", "--only", SKIPPED, "--only", flaky]);
         assert_eq!(ran.code, Some(1), "{why}: {}{}", ran.out, ran.err);
         for name in [SKIPPED, flaky] {
@@ -878,6 +913,29 @@ fn the_quarantine_excuses_no_named_test() {
 }
 
 #[test]
+fn rejudging_a_named_test_does_not_use_the_quarantine_either() {
+    let s = Sample::new();
+    let plan = "KrSampleUITests/PlanUITests";
+    s.kr(&named("retry"), &["run", "--only", plan]);
+    let dir = s.home.path().join("repo/.kr");
+    std::fs::create_dir_all(&dir).unwrap();
+    let list = json!({
+        "schema_version": 1, "limit": 1, "basis": "test",
+        "tests": [{
+            "item": plan, "test": format!("{plan}/testFailsTheFirstTime()"),
+            "reason": "flaky", "added": "2026-12-25",
+        }],
+    });
+    std::fs::write(dir.join("quarantine.json"), list.to_string()).unwrap();
+    let again = s.kr(&[], &["--json", "rejudge"]).json();
+    assert_eq!(
+        (&again["items"], &again["changed"]),
+        (&json!(1), &json!(0)),
+        "{again:#}"
+    );
+}
+
+#[test]
 fn arguments_that_make_no_sense_together_are_refused() {
     let s = Sample::new();
     for (args, says) in [
@@ -987,4 +1045,406 @@ fn a_scenario_named_like_a_class_keeps_its_own_history() {
     let plan = plan.json();
     assert_eq!(plan["items"][0]["name"], "KrSampleTests");
     assert_eq!(plan["items"][0]["estimate_ms"], json!(null), "{plan:#}");
+}
+
+/// `<repo>/build/kr/evidence/<run id>` of the only run.
+fn evidence(s: &Sample) -> PathBuf {
+    let dir = s.home.path().join("repo/build/kr/evidence");
+    let mut runs: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    runs.remove(0).canonicalize().unwrap()
+}
+
+fn read_json(file: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()
+}
+
+/// The case of the test `id`.
+fn case(result: &Value, id: &str) -> Value {
+    let items = result["items"].as_array().unwrap().iter();
+    let mut cases = items.flat_map(|i| i["cases"].as_array().unwrap());
+    let case = cases.find(|c| c["id"] == id);
+    case.unwrap_or_else(|| panic!("no {id}: {result:#}"))
+        .clone()
+}
+
+const MANY: &str = "KrSampleUITests/ManyUITests";
+const ATTACH: &str = "KrSampleUITests/AttachUITests";
+
+#[test]
+fn every_test_says_why_and_where_to_look() {
+    let args = ["run", "--only", MANY, "--only", ATTACH];
+    let s = Sample::new();
+    let ran = s.kr(&named("many"), &args);
+    assert_eq!(ran.code, Some(1), "{}{}", ran.out, ran.err);
+    let dir = evidence(&s);
+    let part = dir.join("KrSampleUITests.ManyUITests/part-1");
+    let item = ran.item(MANY);
+    assert!(
+        item.contains("testC(): failed - testC() asked to fail"),
+        "{item}"
+    );
+    assert!(!item.contains("testD(): "), "{item}");
+    let more = format!(
+        "  and 2 more that did not pass: see {}",
+        dir.join("result.json").display()
+    );
+    assert!(item.contains(&more), "{item}");
+    assert!(
+        item.contains(&format!("  evidence: {}", part.display())),
+        "{item}"
+    );
+    let last = ran.out.lines().last().unwrap();
+    assert_eq!(last, format!("evidence: {}", dir.display()));
+
+    let result = read_json(&dir.join("result.json"));
+    assert_eq!(result["evidence"], dir.display().to_string());
+    for letter in ["A", "B", "C", "D", "E"] {
+        let case = case(&result, &format!("{MANY}/test{letter}()"));
+        assert_eq!(case["outcome"], "failed");
+        let why = format!("failed - test{letter}() asked to fail");
+        assert_eq!(case["failure"], why);
+        assert_eq!(case["part"], 1);
+        assert_eq!(case["device"], "KrSample-Verify-1");
+        assert_eq!(
+            case["xcresult"],
+            part.join("run.xcresult").display().to_string()
+        );
+        assert_eq!(
+            case["log"],
+            part.join("xcodebuild.log").display().to_string()
+        );
+    }
+    assert!(part.join("xcodebuild.log").is_file());
+    // The screenshot the test kept and the recording of its failure, each with its test.
+    let case = case(&result, &format!("{ATTACH}/testKeepsAPicture()"));
+    let files = case["attachments"].as_array().unwrap();
+    assert_eq!(files.len(), 2, "{case:#}");
+    assert!(files[0]["name"].as_str().unwrap().starts_with("root_"));
+    let attached = dir.join("KrSampleUITests.AttachUITests/part-1/attachments");
+    for file in files {
+        let file = Path::new(file["file"].as_str().unwrap());
+        assert_eq!(file.parent().unwrap(), attached);
+    }
+    // Events stay small: they are read again and again.
+    for end in s.of("item_end") {
+        assert_eq!(end["cases"][0]["attachments"], Value::Null);
+        assert_eq!(end["cases"][0]["failure"], Value::Null);
+    }
+
+    // `--json` prints what it writes.
+    let s = Sample::new();
+    let ran = s.kr(&named("many"), &[&["--json"], &args[..]].concat());
+    assert_eq!(ran.json(), read_json(&evidence(&s).join("result.json")));
+}
+
+#[test]
+fn runs_of_the_same_class_keep_their_own_evidence() {
+    let s = Sample::new();
+    for _ in 0..2 {
+        s.kr(&named("fail"), &["run", "--only", SETTINGS]);
+    }
+    let dir = s.home.path().join("repo/build/kr/evidence");
+    let runs: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(runs.len(), 2);
+    for run in runs {
+        let part = run.join("KrSampleUITests.SettingsUITests/part-1");
+        assert!(part.join("xcodebuild.log").is_file(), "{}", part.display());
+    }
+}
+
+#[test]
+fn a_test_without_a_result_is_in_the_index_too() {
+    let without = |edit: fn(&mut Recording)| {
+        let s = Sample::new();
+        let recs = edited(
+            named("crash"),
+            |r| {
+                r.args
+                    .starts_with(&["xcresulttool".to_owned(), "get".to_owned()])
+            },
+            edit,
+        );
+        s.kr(&recs, &["--json", "run", "--only", CRASH]).json()
+    };
+    // Not in the bundle.
+    let result = without(|r| {
+        r.stdout = r.stdout.replace(
+            r#""nodeType":"Test Case","result":"Failed""#,
+            r#""nodeType":"Lost""#,
+        );
+    });
+    let lost = case(&result, &format!("{CRASH}/testACrash()"));
+    assert_eq!(lost["outcome"], "not_run");
+    assert!(
+        lost["failure"].as_str().unwrap().starts_with("ran 1 of 2"),
+        "{lost}"
+    );
+    assert_eq!(
+        case(&result, &format!("{CRASH}/testBAfterIt()"))["outcome"],
+        "passed"
+    );
+    // A bundle nobody can read.
+    let result = without(|r| r.status = Some(1));
+    for test in ["testACrash()", "testBAfterIt()"] {
+        let lost = case(&result, &format!("{CRASH}/{test}"));
+        assert_eq!(lost["outcome"], "not_run");
+        assert!(
+            lost["failure"]
+                .as_str()
+                .unwrap()
+                .starts_with("no test results"),
+            "{lost}"
+        );
+    }
+}
+
+#[test]
+fn attachments_that_cannot_be_exported_change_no_verdict() {
+    let export = |r: &Recording| r.args.iter().any(|a| a == "export");
+    for (edit, why) in [
+        (
+            (|r: &mut Recording| {
+                r.status = Some(1);
+                r.stderr = "Error: no space left\n".to_owned();
+            }) as fn(&mut Recording),
+            "its attachments were not exported: Error: no space left",
+        ),
+        (
+            |r| r.writes.clear(),
+            "its attachments were not exported: cannot read ",
+        ),
+    ] {
+        let s = Sample::new();
+        let ran = s.kr(&edited(named("pass"), export, edit), &PASS);
+        assert_eq!(ran.code, Some(0), "{}{}", ran.out, ran.err);
+        assert!(ran.item(LAUNCH).contains(why), "{}", ran.out);
+    }
+}
+
+#[test]
+fn tests_the_plan_leaves_out_are_named_but_fail_nothing_else() {
+    // Real: a test plan that skips one method and a whole class.
+    let plan = "KrSampleUITests/PlanUITests";
+    let alone = "KrSampleUITests/SkippedUITests/testAnywhere";
+    let s = Sample::new();
+    let ran = s.kr(
+        &named("disabled"),
+        &["run", "--only", plan, "--only", alone, "--only", SKIPPED],
+    );
+    assert_eq!(ran.code, Some(1), "{}{}", ran.out, ran.err);
+    // The class passes without the method the plan leaves out.
+    assert!(
+        ran.item(plan)
+            .starts_with(&format!("PASS: {plan} (2 tests")),
+        "{}",
+        ran.out
+    );
+    let off = [
+        format!("{plan}/testFailsInFrench()"),
+        format!("{SKIPPED}/testAnywhere()"),
+        format!("{SKIPPED}/testOnlyOnIPad()"),
+    ];
+    let line = format!(
+        "not run, disabled in the scheme or test plan: {}",
+        off.join(", ")
+    );
+    assert!(ran.out.lines().any(|l| l == line), "{}", ran.out);
+    // Named by itself, or a class of which nothing is left, it is no pass.
+    for name in [alone, SKIPPED] {
+        let item = ran.item(name);
+        assert!(item.starts_with("FAIL: "), "{item}");
+        assert!(
+            item.contains(&format!("`{name}` is disabled in the scheme")),
+            "{item}"
+        );
+    }
+    assert_eq!(
+        read_json(&evidence(&s).join("result.json"))["disabled"],
+        json!(off)
+    );
+    assert_eq!(s.of("parts_planned")[0]["disabled"], json!(off));
+
+    // Of the classes it was not asked for, a run says nothing.
+    let ran = s.kr(&named("disabled"), &["run", "--only", plan, "--json"]);
+    assert_eq!(ran.code, Some(0), "{}{}", ran.out, ran.err);
+    assert_eq!(ran.json()["disabled"], json!(off[..1]));
+}
+
+#[test]
+fn a_test_disabled_in_its_code_counts_as_skipped() {
+    // Real: Swift Testing's `.disabled` is listed like any other test, then skipped.
+    let s = Sample::new();
+    let ran = s.kr(
+        &named("skip"),
+        &[
+            "run",
+            "--only",
+            SKIPPED,
+            "--only",
+            "KrSampleUITests/LaunchUITests/testFlakyOnce",
+            "--only",
+            "KrSampleTests/DisabledTests/isOff",
+        ],
+    );
+    assert_eq!(ran.code, Some(1), "{}{}", ran.out, ran.err);
+    let item = ran.item("KrSampleTests/DisabledTests");
+    assert!(
+        item.contains("isOff() was skipped: Test skipped: not now"),
+        "{item}"
+    );
+}
+
+#[test]
+fn a_stopped_run_leaves_its_index() {
+    let s = Sample::new();
+    let slow = edited(named("pass"), runs, |r| r.duration_ms = Some(20_000));
+    let ran = s.stopped(&slow, &PASS, |e| e["type"] == "item_start");
+    assert_eq!(ran.code, Some(143), "{}{}", ran.out, ran.err);
+    let dir = evidence(&s);
+    let last = ran.out.lines().last().unwrap();
+    assert_eq!(last, format!("evidence: {}", dir.display()));
+    let result = read_json(&dir.join("result.json"));
+    assert_eq!(result["concluded"], false);
+    assert_eq!(
+        result["aborted"]["not_started"].as_array().unwrap().len(),
+        2
+    );
+}
+
+#[test]
+fn a_part_that_runs_out_of_time_says_how_many_tests_it_did_not_get_to() {
+    // The bundle has the results so far: A failed, D and E did not run.
+    let recs = edited(named("many"), runs, |r| r.timed_out = true);
+    let recs = edited(
+        recs,
+        |r| r.args.starts_with(&["xcresulttool".into(), "get".into()]),
+        |r| {
+            for test in ["testD()", "testE()"] {
+                r.stdout = r.stdout.replace(test, "gone");
+            }
+            let lost = r#""nodeType":"Lost","name":"gone""#;
+            r.stdout = r
+                .stdout
+                .replace(r#""name":"gone","nodeType":"Test Case""#, lost);
+        },
+    );
+    let s = Sample::new();
+    let ran = s.kr(&recs, &["run", "--only", MANY, "--only", ATTACH]);
+    assert_eq!(ran.code, Some(1), "{}{}", ran.out, ran.err);
+    let index = evidence(&s).join("result.json");
+    let result = read_json(&index);
+    let outcome =
+        |letter: &str| case(&result, &format!("{MANY}/test{letter}()"))["outcome"].clone();
+    assert_eq!(
+        ["A", "D", "E"].map(outcome),
+        ["failed", "not_run", "not_run"]
+    );
+    // What the part left says more than kr can.
+    let late = case(&result, &format!("{MANY}/testD()"));
+    assert_eq!(
+        (&late["part"], &late["failure"]),
+        (&json!(1), &json!("timed out"))
+    );
+    for file in ["log", "xcresult"] {
+        let file = Path::new(late[file].as_str().unwrap());
+        assert!(file.exists(), "{}", file.display());
+    }
+    let item = ran.item(MANY);
+    assert!(item.contains("\n  timed out\n"), "{item}");
+    let lost = format!(
+        "\n  2 of its tests did not run or finish: see {}\n",
+        index.display()
+    );
+    assert!(item.contains(&lost), "{item}");
+    // All that has not passed is run again.
+    let again = run_again(&ran);
+    for letter in ["A", "B", "C", "D", "E"] {
+        let test = format!("{MANY}/test{letter}()");
+        assert!(again.contains(&test), "{test}: {again:?}");
+    }
+}
+
+#[test]
+fn a_crash_of_kr_while_a_class_runs_still_lists_its_tests() {
+    let s = Sample::new();
+    let recs = edited(named("many"), runs, |r| {
+        r.panics = r.args.iter().any(|a| a.contains("ManyUITests"));
+    });
+    let ran = s.kr(&recs, &["run", "--only", MANY, "--only", ATTACH]);
+    assert_eq!(ran.code, Some(1), "{}{}", ran.out, ran.err);
+    let item = ran.item(MANY);
+    assert!(item.contains("kr failed while it ran this item"), "{item}");
+    assert!(
+        item.contains("5 of its tests did not run or finish: see /"),
+        "{item}"
+    );
+    let result = read_json(&evidence(&s).join("result.json"));
+    for letter in ["A", "B", "C", "D", "E"] {
+        let case = case(&result, &format!("{MANY}/test{letter}()"));
+        assert_eq!(case["outcome"], "not_run");
+        assert!(case["failure"].as_str().unwrap().starts_with("kr failed"));
+        // No bundle came to be, so none is named.
+        assert_eq!(case["xcresult"], Value::Null);
+    }
+}
+
+#[test]
+fn attachments_of_no_test_kr_knows_are_mentioned() {
+    let recs = edited(
+        named("many"),
+        |r| r.args.iter().any(|a| a == "export"),
+        |r| {
+            for file in &mut r.writes {
+                file.text = file
+                    .text
+                    .replace("AttachUITests/testKeepsAPicture", "Other/test");
+            }
+        },
+    );
+    let s = Sample::new();
+    let ran = s.kr(&recs, &["run", "--only", ATTACH, "--only", MANY]);
+    let item = ran.item(ATTACH);
+    let dir = evidence(&s).join("KrSampleUITests.AttachUITests/part-1/attachments");
+    let note = format!(
+        "note: attachments of what kr knows no test of: KrSampleUITests/Other/test(); they are in {}",
+        dir.display()
+    );
+    assert!(item.contains(&note), "{item}");
+    assert!(!ran.item(MANY).contains("knows no test"), "{}", ran.out);
+}
+
+#[test]
+fn an_index_that_cannot_be_written_is_not_pointed_to() {
+    let s = Sample::new();
+    let slow = edited(named("many"), runs, |r| r.duration_ms = Some(700));
+    let args = ["run", "--only", MANY, "--only", ATTACH];
+    let child = s.command(&slow, &args).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while s.of("item_start").is_empty() {
+        assert!(Instant::now() < deadline, "no item started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let index = evidence(&s).join("result.json");
+    std::fs::create_dir_all(index.join("in the way")).unwrap();
+    let ran = finish(child);
+    assert_eq!(ran.code, Some(1), "{}{}", ran.out, ran.err);
+    assert!(ran.err.contains("warning: cannot write "), "{}", ran.err);
+    assert!(!ran.out.contains("result.json"), "{}", ran.out);
+    let last = ran.out.lines().last().unwrap();
+    assert!(
+        last.starts_with("run: 0/2 PASS") || last.starts_with("run: 1/2 PASS"),
+        "{last}"
+    );
+    assert!(
+        ran.item(MANY).contains("  and 2 more that did not pass\n"),
+        "{}",
+        ran.out
+    );
 }

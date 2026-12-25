@@ -1,0 +1,22 @@
+{
+  "program": "xcrun",
+  "args": [
+    "xcresulttool",
+    "export",
+    "attachments",
+    "--path",
+    "build/kr/evidence/01a2aca2-5945-74f7-9910-d59964206480/KrSampleUITests.PlanUITests/part-1/run.xcresult",
+    "--output-path",
+    "build/kr/evidence/01a2aca2-5945-74f7-9910-d59964206480/KrSampleUITests.PlanUITests/part-1/attachments"
+  ],
+  "status": 0,
+  "stdout": "",
+  "stderr": "",
+  "writes": [
+    {
+      "into": "--output-path",
+      "name": "manifest.json",
+      "text": "[\n  {\n    \"attachments\" : [\n      {\n        \"configurationName\" : \"Default\",\n        \"deviceId\" : \"31038384-DFE3-45BC-8984-78A3857E5A5F\",\n        \"deviceName\" : \"KrSample-Verify-1\",\n        \"exportedFileName\" : \"C86D73CC-7E49-471F-92D6-EE6E793410AE.mp4\",\n        \"isAssociatedWithFailure\" : false,\n        \"repetitionNumber\" : 1,\n        \"suggestedHumanReadableName\" : \"Screen Recording 2026-12-25 at 17.57.46.mp4\",\n        \"timestamp\" : 1798192666.916\n      }\n    ],\n    \"testIdentifier\" : \"PlanUITests/testFailsTheFirstTime()\",\n    \"testIdentifierURL\" : \"test://com.apple.xcode/KrSample/KrSampleUITests/PlanUITests/testFailsTheFirstTime\"\n  }\n]"
+    }
+  ]
+}

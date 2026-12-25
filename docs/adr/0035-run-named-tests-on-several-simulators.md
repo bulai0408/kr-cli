@@ -131,7 +131,9 @@ Krill 该用 `--xctestrun`。让 kr 编出它的签名产物，要补下面这�
 
 | 情况 | 结论 |
 |---|---|
-| 点名的某一项枚举不到（写错、被禁用） | FAIL，写出是哪一项；其余照跑 |
+| 点名的某一项枚举不到 | FAIL，写出是哪一项，列出相近的名字；其余照跑 |
+| 单独点名的测试被 scheme 或测试计划禁用，或点名的类里一条能跑的都没有 | FAIL，写明是被禁用的 |
+| 点名整个类或整个目标，里面有几条被禁用 | 不判 FAIL；写明没跑的是哪几条、是被禁用的 |
 | 枚举失败（报错、超时、退出码不是 0），或枚举出 0 条 | FAIL |
 | 有测试的结果不是 Passed，或它下面某个配置、某次运行不是 Passed | FAIL，写明哪条、哪个配置或哪次、为什么 |
 | 某份崩溃、没有结果包、少跑了几条 | 那一项 FAIL，写「ran k of n」和没跑的名字 |
@@ -143,6 +145,7 @@ Krill 该用 `--xctestrun`。让 kr 编出它的签名产物，要补下面这�
 **通过只有一种：结果是 Passed，并且它下面每个配置、每次运行、每组参数也都是 Passed。** 其余一律不算：跳过、失败、先失败后通过（测试计划的 `retryOnFailure`）、预期失败（`XCTExpectFailure`、`withKnownIssue`）、`unknown` 和 kr 不认识的取值。只对点名的运行生效，场景、套件、门禁的判定不变。
 
 - 不逐种列「哪些不算」，是因为结果包把这些写在 `Test Case` 的下一层：示例工程实测，French 下跳过、第一次失败重试才过的，`Test Case` 这一层都写着 Passed。以后多出新的取值，也不会默认算过。
+- 「被禁用」指 scheme 或测试计划里去掉的，枚举时列在 `disabledTests` 里。写在代码里的 Swift Testing `.disabled()` 照样列为能跑，跑出来是 Skipped，所以按跳过判 FAIL（示例工程实测）。
 - Krill 现在的 `verify.sh` 要求 passed == total，预期失败、跳过本来就判 FAIL，所以迁移后规则不变。
 
 - 每份仍由现有的 `judge` 判，「选中的」就是分给它的那几条。类的结论是各份的合并：有一份不过，类就不过。
@@ -164,6 +167,7 @@ Krill 该用 `--xctestrun`。让 kr 编出它的签名产物，要补下面这�
 ```
 build/kr/evidence/<run id>/
   result.json                     和 --json 的输出相同
+  enumerate.log                   设备上的枚举
   KrillUITests-iOS.MusicUITests/
     part-1/run.xcresult
     part-1/xcodebuild.log
@@ -172,8 +176,11 @@ build/kr/evidence/<run id>/
 ```
 
 - 目录按运行 ID 分，同一个 worktree 里同时跑两次也不会互相覆盖。场景现在的 `build/kr/results/<名字>` 每次覆盖，不能用在这里。
-- `result.json` 的每条测试带 `outcome`、`failure`、`device`、`part`、`xcresult`、`log`、`attachments`。agent 找失败的那条：`.items[].cases[] | select(.outcome == "failed")`。
-- 人读输出在每条失败下面直接写出附件目录和日志的绝对路径，最后一行写证据目录。
+- `result.json` 先写成临时文件再改名，看得到它就是完整的。它写不成时只提醒，不改结论，输出里也不指向它。每条测试带 `outcome`、`failure`、`device`、`part`、`xcresult`、`log`、`attachments`（名字和文件）。没有结果的测试也在里面，`outcome` 是 `not_run`，`failure` 是原因，`log`、`xcresult` 指到它那一份留下的文件；没留下就是 null。kr 自己崩溃时正在跑的那个类也一样列出。顶层有 `evidence`（目录）和 `disabled`。这些不写进事件，事件要反复读。agent 找失败的那条：`.items[].cases[] | select(.outcome == "failed")`。
+- 人读输出每个类最多写三行原因，没写到的失败还有几条、有几条没跑或没跑完，都写明数目、去 `result.json` 看。印出的重跑命令包含没跑的那几条。下面写这一份的目录，结果包、日志、附件都在里面；最后一行写整次运行的目录。被中断的运行也写。
+- 构建失败，或排队前核对没过时，什么都没跑，没有这个目录。
+- 附件导不出来，或对不上任何测试，只在这一项下面注明，不影响结论。
+- 点名运行的人读输出只有一处来写，照 `--json` 的文档印，本机和 `--remote` 共用；远程的路径写明在哪台机器上。远程的结果记进本机事件时，也只留有结果的测试，不带这些路径。
 - 附件每份导出一次，162 MB 的结果包约 0.4 秒。
 - kr 不清理，和现在一样；保留多久由项目定。
 

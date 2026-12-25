@@ -1,0 +1,22 @@
+{
+  "program": "xcrun",
+  "args": [
+    "xcresulttool",
+    "export",
+    "attachments",
+    "--path",
+    "build/kr/evidence/01a2aca0-3e7d-7323-9ebc-1f2703a2407b/KrSampleUITests.ChildUITests/part-1/run.xcresult",
+    "--output-path",
+    "build/kr/evidence/01a2aca0-3e7d-7323-9ebc-1f2703a2407b/KrSampleUITests.ChildUITests/part-1/attachments"
+  ],
+  "status": 0,
+  "stdout": "",
+  "stderr": "",
+  "writes": [
+    {
+      "into": "--output-path",
+      "name": "manifest.json",
+      "text": "[\n  {\n    \"attachments\" : [\n      {\n        \"configurationName\" : \"Test Scheme Action\",\n        \"deviceId\" : \"31038384-DFE3-45BC-8984-78A3857E5A5F\",\n        \"deviceName\" : \"KrSample-Verify-1\",\n        \"exportedFileName\" : \"E6631C4B-6F70-4684-85D2-BB77ED6D1F48.mp4\",\n        \"isAssociatedWithFailure\" : false,\n        \"suggestedHumanReadableName\" : \"Screen Recording 2026-12-25 at 17.55.23.mp4\",\n        \"timestamp\" : 1798192523.009\n      }\n    ],\n    \"testIdentifier\" : \"ChildUITests/testFailsWhenAsked()\",\n    \"testIdentifierURL\" : \"test://com.apple.xcode/KrSample/KrSampleUITests/ChildUITests/testFailsWhenAsked\"\n  }\n]"
+    }
+  ]
+}

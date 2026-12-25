@@ -17,13 +17,18 @@ pub const DECISIONS_PENDING: u8 = 4;
 /// Prints a `--json` document. An object gets `schema_version` and `decisions` (the
 /// decision points; empty for most commands) unless it has them already.
 pub fn print_json(value: &impl Serialize) -> anyhow::Result<()> {
+    println!("{}", serde_json::to_string_pretty(&document(value)?)?);
+    Ok(())
+}
+
+/// The document [`print_json`] prints.
+pub fn document(value: &impl Serialize) -> anyhow::Result<serde_json::Value> {
     let mut value = serde_json::to_value(value)?;
     if let Some(obj) = value.as_object_mut() {
         obj.entry("schema_version").or_insert(json!(SCHEMA_VERSION));
         obj.entry("decisions").or_insert(json!([]));
     }
-    println!("{}", serde_json::to_string_pretty(&value)?);
-    Ok(())
+    Ok(value)
 }
 
 /// An argument kr could not use, found after parsing (e.g. an unknown decision ID):

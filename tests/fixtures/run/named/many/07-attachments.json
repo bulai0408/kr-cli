@@ -1,0 +1,22 @@
+{
+  "program": "xcrun",
+  "args": [
+    "xcresulttool",
+    "export",
+    "attachments",
+    "--path",
+    "build/kr/evidence/01a2aca0-caef-72af-9a0a-85684174efdd/KrSampleUITests.AttachUITests/part-1/run.xcresult",
+    "--output-path",
+    "build/kr/evidence/01a2aca0-caef-72af-9a0a-85684174efdd/KrSampleUITests.AttachUITests/part-1/attachments"
+  ],
+  "status": 0,
+  "stdout": "",
+  "stderr": "",
+  "writes": [
+    {
+      "into": "--output-path",
+      "name": "manifest.json",
+      "text": "[\n  {\n    \"attachments\" : [\n      {\n        \"configurationName\" : \"Test Scheme Action\",\n        \"deviceId\" : \"31038384-DFE3-45BC-8984-78A3857E5A5F\",\n        \"deviceName\" : \"KrSample-Verify-1\",\n        \"exportedFileName\" : \"9248D1C1-3BD3-4738-9C38-3F27B84EEB36.png\",\n        \"isAssociatedWithFailure\" : false,\n        \"suggestedHumanReadableName\" : \"root_0_612C744E-5F70-4EC2-994F-3D1138BE3D50.png\",\n        \"timestamp\" : 1798192570.204\n      },\n      {\n        \"configurationName\" : \"Test Scheme Action\",\n        \"deviceId\" : \"31038384-DFE3-45BC-8984-78A3857E5A5F\",\n        \"deviceName\" : \"KrSample-Verify-1\",\n        \"exportedFileName\" : \"695D9FF7-9910-4993-88B5-757D9EF74589.mp4\",\n        \"isAssociatedWithFailure\" : false,\n        \"suggestedHumanReadableName\" : \"Screen Recording 2026-12-25 at 17.56.06.mp4\",\n        \"timestamp\" : 1798192566.243\n      }\n    ],\n    \"testIdentifier\" : \"AttachUITests/testKeepsAPicture()\",\n    \"testIdentifierURL\" : \"test://com.apple.xcode/KrSample/KrSampleUITests/AttachUITests/testKeepsAPicture\"\n  }\n]"
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "configurations": [
+    {
+      "id": "6A1D6C52-0000-4000-8000-000000000004",
+      "name": "Default",
+      "options": {}
+    }
+  ],
+  "defaultOptions": {},
+  "testTargets": [
+    {
+      "target": {
+        "containerPath": "container:KrSample.xcodeproj",
+        "identifier": "43AACF0B5A3A2C0EB2DDD0E5",
+        "name": "KrSampleTests"
+      },
+      "skippedTests": [
+        "Outer/Inner/works()"
+      ]
+    },
+    {
+      "target": {
+        "containerPath": "container:KrSample.xcodeproj",
+        "identifier": "F5BD552EBB8939392701F791",
+        "name": "KrSampleUITests"
+      },
+      "skippedTests": [
+        "PlanUITests/testFailsInFrench()",
+        "SkippedUITests"
+      ]
+    }
+  ],
+  "version": 1
+}

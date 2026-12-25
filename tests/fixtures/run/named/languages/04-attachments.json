@@ -1,0 +1,22 @@
+{
+  "program": "xcrun",
+  "args": [
+    "xcresulttool",
+    "export",
+    "attachments",
+    "--path",
+    "build/kr/evidence/01a2aca2-1ef6-7441-9091-e43b2cfa0bb1/KrSampleUITests.PlanUITests/part-1/run.xcresult",
+    "--output-path",
+    "build/kr/evidence/01a2aca2-1ef6-7441-9091-e43b2cfa0bb1/KrSampleUITests.PlanUITests/part-1/attachments"
+  ],
+  "status": 0,
+  "stdout": "",
+  "stderr": "",
+  "writes": [
+    {
+      "into": "--output-path",
+      "name": "manifest.json",
+      "text": "[\n  {\n    \"attachments\" : [\n      {\n        \"configurationName\" : \"French\",\n        \"deviceId\" : \"31038384-DFE3-45BC-8984-78A3857E5A5F\",\n        \"deviceName\" : \"KrSample-Verify-1\",\n        \"exportedFileName\" : \"C560171D-4D5A-4E2A-8F61-85B570D29A57.mp4\",\n        \"isAssociatedWithFailure\" : false,\n        \"suggestedHumanReadableName\" : \"Screen Recording 2026-12-25 at 17.57.26.mp4\",\n        \"timestamp\" : 1798192646.884\n      }\n    ],\n    \"testIdentifier\" : \"PlanUITests/testFailsInFrench()\",\n    \"testIdentifierURL\" : \"test://com.apple.xcode/KrSample/KrSampleUITests/PlanUITests/testFailsInFrench\"\n  }\n]"
+    }
+  ]
+}

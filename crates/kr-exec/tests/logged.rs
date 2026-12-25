@@ -69,6 +69,7 @@ fn a_replayed_logged_run_writes_the_recorded_output_to_the_log() {
         timed_out: false,
         duration_ms: None,
         panics: false,
+        writes: Vec::new(),
     }]);
 
     let out = runner

@@ -423,6 +423,30 @@ impl Runner for RealRunner {
     }
 }
 
+/// `text` with every run ID (a lower-case UUID v7) as "<run>".
+fn without_run_ids(text: &str) -> String {
+    const SHAPE: &[u8] = b"xxxxxxxx-xxxx-7xxx-xxxx-xxxxxxxxxxxx";
+    let is_id = |at: &[u8]| {
+        at.len() >= SHAPE.len()
+            && at.iter().zip(SHAPE).all(|(c, shape)| match shape {
+                b'x' => matches!(c, b'0'..=b'9' | b'a'..=b'f'),
+                other => c == other,
+            })
+    };
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        if is_id(rest.as_bytes()) {
+            out.push_str("<run>");
+            rest = &rest[SHAPE.len()..];
+        } else {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    out
+}
+
 /// One recorded command and its output, as stored in `tests/fixtures/<tool>/*.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recording {
@@ -442,11 +466,39 @@ pub struct Recording {
     /// Recording does not set it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub panics: bool,
+    /// Files the command leaves, which a replay writes. Recording does not see them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub writes: Vec<Written>,
+}
+
+/// A file a recorded command leaves in a directory it was given.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Written {
+    /// The option whose value is the directory, e.g. "--output-path".
+    pub into: String,
+    pub name: String,
+    pub text: String,
 }
 
 impl Recording {
     fn matches(&self, cmd: &Command) -> bool {
-        self.program == cmd.program && self.args == cmd.args
+        // Each run has its own ID, also in paths it hands to commands.
+        let same = |(a, b): (&String, &String)| a == b || without_run_ids(a) == without_run_ids(b);
+        self.program == cmd.program
+            && self.args.len() == cmd.args.len()
+            && self.args.iter().zip(&cmd.args).all(same)
+    }
+
+    fn write(&self, cmd: &Command) -> Result<()> {
+        for file in &self.writes {
+            let option = cmd.args.iter().position(|a| *a == file.into);
+            let dir = option.and_then(|at| cmd.args.get(at + 1));
+            let dir = dir.with_context(|| format!("`{cmd}` has no {}", file.into))?;
+            let dir = cmd.cwd.as_deref().unwrap_or(Path::new("")).join(dir);
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join(&file.name), &file.text)?;
+        }
+        Ok(())
     }
 
     fn output(&self) -> Output {
@@ -515,6 +567,7 @@ impl Runner for ReplayRunner {
             let rec = pending.remove(i).unwrap();
             drop(pending);
             assert!(!rec.panics, "the replay of `{}` panics", cmd.program);
+            rec.write(cmd)?;
             let out = rec.output();
             let duration = rec.duration_ms.map(Duration::from_millis);
             self.calls.lock().unwrap().push(cmd.to_string());
@@ -586,6 +639,7 @@ impl Sanitizer {
             timed_out: rec.timed_out,
             duration_ms: rec.duration_ms,
             panics: rec.panics,
+            writes: rec.writes,
         }
     }
 
@@ -646,6 +700,7 @@ impl<R: Runner> RecordingRunner<R> {
             timed_out: out.timed_out,
             duration_ms: None,
             panics: false,
+            writes: Vec::new(),
         });
         std::fs::create_dir_all(&self.dir)?;
         let path = self.dir.join(format!("{n:03}-{name}.json"));

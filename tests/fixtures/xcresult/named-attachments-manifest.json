@@ -1,0 +1,41 @@
+[
+  {
+    "attachments" : [
+      {
+        "configurationName" : "Test Scheme Action",
+        "deviceId" : "DA94315B-C5A3-4039-B6D6-114F2F52AEC2",
+        "deviceName" : "KrSample-Verify-1",
+        "exportedFileName" : "01B27633-BE07-423E-9519-27621ECC1BAD.png",
+        "isAssociatedWithFailure" : false,
+        "suggestedHumanReadableName" : "root_0_3C64050C-A7E5-4F09-A7D7-6DD7654281D3.png",
+        "timestamp" : 1798192287.898
+      },
+      {
+        "configurationName" : "Test Scheme Action",
+        "deviceId" : "DA94315B-C5A3-4039-B6D6-114F2F52AEC2",
+        "deviceName" : "KrSample-Verify-1",
+        "exportedFileName" : "2DBD2F13-F3EA-4E60-B181-564FF6BC6C36.mp4",
+        "isAssociatedWithFailure" : false,
+        "suggestedHumanReadableName" : "Screen Recording 2026-12-25 at 17.51.26.mp4",
+        "timestamp" : 1798192286.181
+      }
+    ],
+    "testIdentifier" : "AttachUITests/testKeepsAPicture()",
+    "testIdentifierURL" : "test://com.apple.xcode/KrSample/KrSampleUITests/AttachUITests/testKeepsAPicture"
+  },
+  {
+    "attachments" : [
+      {
+        "configurationName" : "Test Scheme Action",
+        "deviceId" : "DA94315B-C5A3-4039-B6D6-114F2F52AEC2",
+        "deviceName" : "KrSample-Verify-1",
+        "exportedFileName" : "887793B9-4343-4BE3-ADF1-48BD81FCD70C.mp4",
+        "isAssociatedWithFailure" : false,
+        "suggestedHumanReadableName" : "Screen Recording 2026-12-25 at 17.51.28.mp4",
+        "timestamp" : 1798192288.132
+      }
+    ],
+    "testIdentifier" : "ManyUITests/testA()",
+    "testIdentifierURL" : "test://com.apple.xcode/KrSample/KrSampleUITests/ManyUITests/testA"
+  }
+]

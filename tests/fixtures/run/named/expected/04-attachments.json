@@ -1,0 +1,22 @@
+{
+  "program": "xcrun",
+  "args": [
+    "xcresulttool",
+    "export",
+    "attachments",
+    "--path",
+    "build/kr/evidence/01a2aca1-89f1-7260-a2f8-b4427623a527/KrSampleUITests.ExpectedUITests/part-1/run.xcresult",
+    "--output-path",
+    "build/kr/evidence/01a2aca1-89f1-7260-a2f8-b4427623a527/KrSampleUITests.ExpectedUITests/part-1/attachments"
+  ],
+  "status": 0,
+  "stdout": "",
+  "stderr": "",
+  "writes": [
+    {
+      "into": "--output-path",
+      "name": "manifest.json",
+      "text": "[\n\n]"
+    }
+  ]
+}

@@ -1,7 +1,8 @@
 //! What xcodebuild says about tests: `-enumerate-tests` JSON and
 //! `xcresulttool get test-results tests` JSON.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use kr_exec::Command;
@@ -268,4 +269,83 @@ pub fn results_command(xcresult: &Path) -> Command {
         xcresult.display().to_string(),
         "--compact".to_owned(),
     ])
+}
+
+/// A file a test attached to its results: a screenshot, a recording of a failed UI test.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    /// What the test called it, as far as xcresulttool still knows.
+    pub name: String,
+    /// The exported file.
+    pub file: PathBuf,
+}
+
+/// Exports the attachments of a result bundle to a directory, with a `manifest.json`.
+pub fn attachments_command(xcresult: &Path, dir: &Path) -> Command {
+    Command::new("xcrun").args([
+        "xcresulttool".to_owned(),
+        "export".to_owned(),
+        "attachments".to_owned(),
+        "--path".to_owned(),
+        xcresult.display().to_string(),
+        "--output-path".to_owned(),
+        dir.display().to_string(),
+    ])
+}
+
+/// `text` of a URL as it was before it was put there. What is no valid escape stays.
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let escaped = (bytes[at] == b'%')
+            .then(|| text.get(at + 1..at + 3))
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        out.push(escaped.unwrap_or(bytes[at]));
+        at += if escaped.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
+}
+
+/// The attachments of each test ("Target/Class/method()") in the `manifest.json` that
+/// [`attachments_command`] writes, with file names as they are there.
+pub fn parse_attachments(manifest: &str) -> Result<BTreeMap<String, Vec<Attachment>>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Of {
+        test_identifier: String,
+        #[serde(rename = "testIdentifierURL")]
+        test_identifier_url: Option<String>,
+        #[serde(default)]
+        attachments: Vec<Exported>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Exported {
+        exported_file_name: PathBuf,
+        suggested_human_readable_name: Option<String>,
+    }
+    let all: Vec<Of> =
+        serde_json::from_str(manifest).context("cannot read the attachments manifest")?;
+    let mut out: BTreeMap<String, Vec<Attachment>> = BTreeMap::new();
+    for of in all {
+        // "test://com.apple.xcode/<project>/<target>/<class>/<method>"
+        let target = of
+            .test_identifier_url
+            .as_deref()
+            .and_then(|url| url.strip_prefix("test://"))
+            .and_then(|url| url.split('/').nth(2));
+        let id = match target {
+            Some(target) => format!("{}/{}", percent_decoded(target), of.test_identifier),
+            None => of.test_identifier,
+        };
+        let files = of.attachments.into_iter().map(|a| Attachment {
+            name: a.suggested_human_readable_name.unwrap_or_default(),
+            file: a.exported_file_name,
+        });
+        out.entry(id).or_default().extend(files);
+    }
+    Ok(out)
 }

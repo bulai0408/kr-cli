@@ -1,0 +1,15 @@
+{
+  "program": "xcrun",
+  "args": [
+    "xcresulttool",
+    "get",
+    "test-results",
+    "tests",
+    "--path",
+    "build/kr/evidence/01a2aca0-7be4-7344-a2e8-3e246626935e/KrSampleTests.FailParam/part-1/run.xcresult",
+    "--compact"
+  ],
+  "status": 0,
+  "stdout": "{\"devices\":[{\"architecture\":\"arm64\",\"deviceId\":\"31038384-DFE3-45BC-8984-78A3857E5A5F\",\"deviceName\":\"KrSample-Verify-1\",\"modelName\":\"iPhone 16 Pro\",\"osBuildNumber\":\"22G86\",\"osVersion\":\"18.6\",\"platform\":\"iOS Simulator\"}],\"testNodes\":[{\"children\":[{\"children\":[{\"children\":[{\"children\":[{\"duration\":\"0.000037s\",\"durationInSeconds\":3.695487976074219e-05,\"name\":\"1\",\"nodeIdentifierURL\":\"test://com.apple.xcode/KrSample/KrSampleTests/FailParam/fails(n:)?args=6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b\",\"nodeType\":\"Arguments\",\"result\":\"Passed\"},{\"children\":[{\"name\":\"Expectation failed: n != 2 || !failAlways\\nn != 2 → false\\n!failAlways → false\",\"nodeType\":\"Failure Message\",\"sourceLocation\":{\"filePath\":\"/tmp/krs/repo/Tests/OddTests.swift\",\"lineNumber\":10}}],\"duration\":\"0.0041s\",\"durationInSeconds\":0.004146099090576172,\"name\":\"2\",\"nodeIdentifierURL\":\"test://com.apple.xcode/KrSample/KrSampleTests/FailParam/fails(n:)?args=d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35\",\"nodeType\":\"Arguments\",\"result\":\"Failed\"},{\"duration\":\"0.000022s\",\"durationInSeconds\":2.193450927734375e-05,\"name\":\"3\",\"nodeIdentifierURL\":\"test://com.apple.xcode/KrSample/KrSampleTests/FailParam/fails(n:)?args=4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce\",\"nodeType\":\"Arguments\",\"result\":\"Passed\"}],\"duration\":\"0.0014s\",\"durationInSeconds\":0.001401662826538086,\"name\":\"fails(n:)\",\"nodeIdentifier\":\"FailParam/fails(n:)\",\"nodeIdentifierURL\":\"test://com.apple.xcode/KrSample/KrSampleTests/FailParam/fails(n:)\",\"nodeType\":\"Test Case\",\"result\":\"Failed\"}],\"name\":\"FailParam\",\"nodeIdentifierURL\":\"test://com.apple.xcode/KrSample/KrSampleTests/FailParam\",\"nodeType\":\"Test Suite\",\"result\":\"Failed\"}],\"name\":\"KrSampleTests\",\"nodeIdentifierURL\":\"test://com.apple.xcode/KrSample/KrSampleTests\",\"nodeType\":\"Unit test bundle\",\"result\":\"Failed\"}],\"name\":\"KrSample\",\"nodeType\":\"Test Plan\",\"result\":\"Failed\"}],\"testPlanConfigurations\":[{\"configurationId\":\"1\",\"configurationName\":\"Test Scheme Action\"}]}\n",
+  "stderr": ""
+}

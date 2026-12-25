@@ -129,6 +129,10 @@ impl Quarantine {
         saved: &kr_run::rejudge::Saved,
     ) -> Option<kr_run::rejudge::Change> {
         use kr_run::rejudge::{Change, Conclusion, compare};
+        // As in `apply`: the list excuses no named test.
+        if saved.named {
+            return saved.rejudge(&kr_run::judge);
+        }
         let item = saved
             .quarantine
             .as_ref()

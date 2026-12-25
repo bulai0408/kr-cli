@@ -666,6 +666,7 @@ fn trial_sign_on_host(stdout: &str) -> Recording {
         timed_out: false,
         duration_ms: None,
         panics: false,
+        writes: Vec::new(),
     }
 }
 
@@ -711,6 +712,7 @@ fn host_run(project: &str, kr_args: &[&str], result: &str, status: i32) -> Recor
         timed_out: false,
         duration_ms: None,
         panics: false,
+        writes: Vec::new(),
     }
 }
 
@@ -810,6 +812,7 @@ fn trial_sign_here(stdout: &str) -> Recording {
         timed_out: false,
         duration_ms: None,
         panics: false,
+        writes: Vec::new(),
     }
 }
 
@@ -921,6 +924,69 @@ fn a_device_on_the_host_runs_and_its_results_come_back() {
     assert_eq!(end["fields"]["device"], IPAD, "{end}");
     assert_eq!(end["fields"]["host"], "work", "{end}");
     assert_eq!(end["fields"]["tests"]["passed"], 2, "{end}");
+}
+
+/// What the host's kr prints for tests named with `--only`: one failed, one did not run,
+/// one is disabled.
+fn named_result() -> serde_json::Value {
+    let dir = "/tmp/host/build/kr/evidence/run";
+    let part = format!("{dir}/T.A/part-1");
+    let case = |name: &str, outcome: &str| {
+        serde_json::json!({
+            "id": format!("T/A/{name}()"), "outcome": outcome, "duration_s": 1.0,
+            "failure": "why", "part": 1, "device": "iPad", "xcresult": format!("{part}/run.xcresult"),
+            "log": format!("{part}/xcodebuild.log"), "attachments": [{ "name": "a", "file": "b" }],
+        })
+    };
+    serde_json::json!({
+        "schema_version": 1, "ok": false, "label": "run", "passed": 0, "total": 1,
+        "build": {}, "concluded": true, "aborted": null, "decisions": [],
+        "evidence": dir, "disabled": ["T/A/off()"],
+        "items": [{
+            "name": "T/A", "kind": "tests", "passed": false, "duration_ms": 3000,
+            "device": "iPad", "tests": { "passed": 1, "failed": 1 }, "flaky": [],
+            "summary": ["timed out"], "xcresult": format!("{part}/run.xcresult"),
+            "notes": ["run it again: kr run --only 'T/A/fails()'"],
+            "parts": [{ "part": 1, "passed": false, "log": format!("{part}/xcodebuild.log") }],
+            "cases": [case("runs", "passed"), case("fails", "failed"), case("late", "not_run")],
+        }],
+    })
+}
+
+#[test]
+fn tests_named_for_a_host_are_reported_as_those_named_here() {
+    let r = Repo::new();
+    let mut recs = with(fixture("git-pushed"), &["probe-localhost"]);
+    let result = named_result();
+    let asked = ["run", "--only", "T/A"];
+    recs.push(host_run("Krill", &asked, &result.to_string(), 1));
+    let out = r.kr(&recs, &["run", "--remote", "localhost", "--only", "T/A"]);
+    assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
+    let dir = "/tmp/host/build/kr/evidence/run";
+    let report = format!(
+        "FAIL: T/A (2 tests, iPad, 3s)
+  timed out
+  and 1 more that did not pass: see {dir}/result.json on localhost
+  1 of its tests did not run or finish: see {dir}/result.json on localhost
+  evidence on localhost: {dir}/T.A/part-1
+  note: run it again: kr run --remote localhost --only 'T/A/fails()'
+"
+    );
+    assert!(out.stdout.contains(&report), "{}", out.stdout);
+    let after = format!(
+        "not run, disabled in the scheme or test plan: T/A/off()
+evidence on localhost: {dir}
+"
+    );
+    assert!(out.stdout.ends_with(&after), "{}", out.stdout);
+
+    // The events here are as those of a run here: what has a result, and no paths.
+    let end = &r.events_of("item_end")[0]["fields"];
+    let case = |name: &str, outcome: &str| serde_json::json!({ "id": format!("T/A/{name}()"), "outcome": outcome, "duration_s": 1.0 });
+    assert_eq!(
+        end["cases"],
+        serde_json::json!([case("runs", "passed"), case("fails", "failed")])
+    );
 }
 
 #[test]

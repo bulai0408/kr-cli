@@ -16,7 +16,7 @@ use kr_sim::{Simctl, existing_and_planned};
 use kr_xcode::{Enumeration, selects};
 use serde_json::json;
 
-use super::{ItemResult, Part, Shared, WorkItem, XctestRun, end_part, ensure_products};
+use super::{ItemResult, Part, Shared, WorkItem, XctestRun, end_part, ensure_products, evidence};
 use crate::commands::pool;
 use crate::output::BadArguments;
 use crate::{Ctx, Loaded};
@@ -219,22 +219,16 @@ impl Named {
         if r.passed || r.parts.is_empty() || r.kr_error.is_some() {
             return;
         }
-        let failed: Vec<&str> = r
-            .cases
-            .iter()
-            .filter(|c| c.outcome == Final::Failed)
-            .map(|c| c.id.as_str())
-            .collect();
-        let had: usize = r.parts.iter().map(|p| p.tests).sum();
-        let again = if failed.is_empty() {
-            // All ran, so some were skipped: running them there again changes nothing.
-            if r.cases.len() == had {
-                return;
-            }
-            vec![r.name.as_str()]
-        } else {
-            failed
-        };
+        let failed = r.cases.iter().filter(|c| c.outcome == Final::Failed);
+        let mut again: Vec<&str> = failed.map(|c| c.id.as_str()).collect();
+        let lost = r.proof.iter().filter(|p| !p.ran);
+        let lost: Vec<&str> = lost.map(|p| p.test.as_str()).collect();
+        match (again.is_empty(), lost.is_empty()) {
+            // Some were skipped: running them there again changes nothing.
+            (true, true) => return,
+            (true, false) => again.push(&r.name),
+            (false, _) => again.extend(lost),
+        }
         let only: Vec<String> = again
             .iter()
             .map(|id| format!("--only {}", quoted(id)))
@@ -248,7 +242,8 @@ impl Named {
                 .push("the load was not high while it ran".to_owned());
         }
         r.notes.push(format!(
-            "run it again: kr run {}{}",
+            "{}{}{}",
+            evidence::AGAIN,
             only.join(" "),
             self.place
         ));
@@ -287,6 +282,17 @@ fn classes<'a>(only: &'a [String], listed: &'a [String]) -> Vec<(&'a str, Vec<St
     classes
 }
 
+/// What the names turned out to be, once a device has listed them.
+#[derive(Debug)]
+pub(super) struct Listed {
+    /// The classes, in the order of the names.
+    pub(super) items: Vec<String>,
+    /// The tests of each part of them.
+    pub(super) parts: Vec<(PartOf, Vec<String>)>,
+    /// The tests named with their class or target that the scheme or test plan leaves out.
+    pub(super) disabled: Vec<String>,
+}
+
 /// Lists the named tests on `device` and splits them into parts. A filter that selects
 /// nothing, or a list kr cannot get, becomes an item that fails and says so. Empty after
 /// a stop signal.
@@ -315,9 +321,11 @@ pub(super) fn plan(s: &Shared<'_>, named: &Named, device: (&str, &str)) -> Resul
             })
             .collect(),
     };
-    let names = items.iter().map(|i| i.name.clone()).collect();
-    s.listed.set(names).expect("a run lists its tests once");
-
+    let disabled: Vec<String> = listed
+        .iter()
+        .flat_map(|list| &list.disabled)
+        .cloned()
+        .collect();
     let history = durations(s, device.0);
     let estimate = |test: &String| {
         let known = history.get(test).copied();
@@ -337,6 +345,12 @@ pub(super) fn plan(s: &Shared<'_>, named: &Named, device: (&str, &str)) -> Resul
             .collect(),
         lanes,
     );
+    let once = s.listed.set(Listed {
+        items: items.iter().map(|i| i.name.clone()).collect(),
+        parts: planned.iter().map(|p| (p.of, p.tests.clone())).collect(),
+        disabled: disabled.clone(),
+    });
+    once.expect("a run lists its tests once");
     s.loaded.events().append(&Event::now(
         s.run_id,
         s.loaded.project(),
@@ -352,6 +366,7 @@ pub(super) fn plan(s: &Shared<'_>, named: &Named, device: (&str, &str)) -> Resul
                 "estimate_ms": p.estimate.as_millis() as u64,
             })).collect::<Vec<_>>(),
             "missing": items.iter().filter(|i| i.missing.is_some()).map(|i| &i.name).collect::<Vec<_>>(),
+            "disabled": disabled,
         }),
     ))?;
     Ok(planned
@@ -375,7 +390,10 @@ fn list(
     if let Err(why) = ensure_products(s, &item) {
         return Ok(Err(why));
     }
-    let log = s.loaded.run_dir(s.run_id).join("enumerate.log");
+    let log = s
+        .root
+        .join(evidence::run_dir(s.run_id))
+        .join("enumerate.log");
     let run = XctestRun::new(s, &s.jobs[item.job], Some(device), item.timeout)?;
     // By target, not by the names themselves: listing, Xcode 27.3 does not know the ID of a
     // test with arguments ("T/Suite/fails(n:)"), which it runs well enough.
@@ -388,6 +406,11 @@ fn list(
     // Once each, however many test plans have it.
     let mut known = BTreeSet::new();
     list.enabled.retain(|id| known.insert(id.clone()));
+    // Of the disabled ones, those the names are about: xcodebuild may count in all it was
+    // not asked to list.
+    let named = |id: &String| named.only.iter().any(|filter| selects(filter, id));
+    list.disabled
+        .retain(|id| named(id) && known.insert(id.clone()));
     Ok(if out.timed_out {
         Err(format!(
             "xcodebuild did not list the tests in time (log: {})",
@@ -416,10 +439,53 @@ fn list(
 
 fn why_missing(filter: &str, list: &Enumeration) -> String {
     if list.disabled.iter().any(|id| selects(filter, id)) {
-        format!("`{filter}` is disabled on the device: the test plan or the test itself says so")
-    } else {
-        format!("`{filter}` selects no test on the device")
+        return format!("`{filter}` is disabled in the scheme or test plan");
     }
+    let similar: Vec<String> = similar(filter, &list.enabled)
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect();
+    if similar.is_empty() {
+        format!("`{filter}` selects no test on the device")
+    } else {
+        format!(
+            "`{filter}` selects no test on the device; did you mean {}?",
+            similar.join(" or ")
+        )
+    }
+}
+
+/// Up to three names of `listed` that `filter`, which selects none, may have been meant to
+/// be: tests of its class; a test of that name elsewhere; a class of about that name.
+fn similar<'a>(filter: &str, listed: &'a [String]) -> Vec<&'a str> {
+    let bare = |name: &str| name.split('(').next().unwrap_or(name).to_owned();
+    let last = |name: &str| bare(name.rsplit('/').next().unwrap_or(name));
+    let near = |a: &str, b: &str| {
+        strsim::normalized_damerau_levenshtein(&a.to_lowercase(), &b.to_lowercase())
+    };
+    let of_class = |id: &&String| class_of(id) == class_of(filter);
+    let mut found: Vec<(f64, &str)> = if listed.iter().any(|id| of_class(&id)) {
+        let tests = listed.iter().filter(of_class);
+        tests
+            .map(|id| (near(&last(id), &last(filter)), id.as_str()))
+            .collect()
+    } else {
+        let classes: BTreeSet<&str> = listed.iter().map(|id| class_of(id)).collect();
+        // Without the target, which they share: a long one makes any two classes alike.
+        let own = |name: &str| name.split_once('/').map_or("", |(_, own)| own).to_owned();
+        let class = |name: &&str| {
+            let near = |filter: &str| near(&own(name), &own(filter));
+            near(filter).max(near(class_of(filter)))
+        };
+        let same_test = listed.iter().filter(|id| last(id) == last(filter));
+        same_test
+            .map(|id| (1.0, id.as_str()))
+            .chain(classes.iter().map(|name| (class(name), *name)))
+            .collect()
+    };
+    found.retain(|(score, _)| *score >= 0.6);
+    found.sort_by(|a, b| b.0.total_cmp(&a.0));
+    found.into_iter().take(3).map(|(_, name)| name).collect()
 }
 
 /// Mean duration of each test's last five passes in the past 14 days, on devices like
@@ -492,19 +558,40 @@ pub(super) fn all_listed_ran(mut r: ItemResult, listed: &[String]) -> ItemResult
     r
 }
 
-/// Where the logs and results of a part go: a class name is no single directory name.
-pub(super) fn dir_name(item: &str, of: PartOf) -> String {
-    let class = item.replace('/', ".");
-    if of.count == 1 {
-        class
-    } else {
-        format!("{class}.part-{}", of.index + 1)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_that_selects_nothing_gets_the_ones_it_is_like() {
+        let listed = strings(&[
+            "T/LaunchUITests/testShowsGreeting()",
+            "T/LaunchUITests/testFlakyOnce()",
+            "T/SettingsUITests/testShowsVersion()",
+            "T/Param/fails(n:)",
+            "LongTargetName-iOS/Music/testPlays()",
+            "LongTargetName-iOS/Photos/testOpens()",
+        ]);
+        for (filter, like) in [
+            (
+                "T/LaunchUITests/testShowsGreting",
+                vec!["T/LaunchUITests/testShowsGreeting()"],
+            ),
+            ("T/Param/fail", vec!["T/Param/fails(n:)"]),
+            (
+                "T/Moved/testShowsVersion",
+                vec!["T/SettingsUITests/testShowsVersion()"],
+            ),
+            ("T/LaunchUITest", vec!["T/LaunchUITests"]),
+            ("LongTargetName-iOS/Zebra", vec![]),
+            ("LongTargetName-iOS/Zebra/testRuns", vec![]),
+            ("LongTargetName-iOS/Musik", vec!["LongTargetName-iOS/Music"]),
+            ("T/LaunchUITests/testSomethingElseEntirely", vec![]),
+            ("T/Zebra", vec![]),
+        ] {
+            assert_eq!(similar(filter, &listed), like, "{filter}");
+        }
+    }
 
     fn strings(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_owned()).collect()

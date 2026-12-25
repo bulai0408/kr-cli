@@ -14,9 +14,9 @@
     "NO",
     "-only-testing:KrSampleUITests/ChildUITests/testFailsWhenAsked()",
     "-resultBundlePath",
-    "build/kr/results/KrSampleUITests.ChildUITests/run.xcresult"
+    "build/kr/evidence/01a2aca0-7be4-7344-a2e8-3e246626935e/KrSampleUITests.ChildUITests/part-1/run.xcresult"
   ],
   "status": 65,
-  "stdout": "Writing result bundle at path:\n\t/private/tmp/krs/repo/build/kr/results/KrSampleUITests.ChildUITests/run.xcresult\n\n2026-12-25 17:08:23.068 xcodebuild[42452:20671130] [MT] IDETestOperationsObserverDebug: 1.522 elapsed -- Testing started completed.\n2026-12-25 17:08:23.068 xcodebuild[42452:20671130] [MT] IDETestOperationsObserverDebug: 0.000 sec, +0.000 sec -- start\n2026-12-25 17:08:23.068 xcodebuild[42452:20671130] [MT] IDETestOperationsObserverDebug: 1.522 sec, +1.522 sec -- end\nFailing tests:\n\tChildUITests.testFailsWhenAsked()\n\n** TEST EXECUTE FAILED **\n\nTesting started\n",
+  "stdout": "Writing result bundle at path:\n\t/private/tmp/krs/repo/build/kr/evidence/01a2aca0-7be4-7344-a2e8-3e246626935e/KrSampleUITests.ChildUITests/part-1/run.xcresult\n\n2026-12-25 17:55:43.803 xcodebuild[70130:21976297] [MT] IDETestOperationsObserverDebug: 1.181 elapsed -- Testing started completed.\n2026-12-25 17:55:43.803 xcodebuild[70130:21976297] [MT] IDETestOperationsObserverDebug: 0.000 sec, +0.000 sec -- start\n2026-12-25 17:55:43.803 xcodebuild[70130:21976297] [MT] IDETestOperationsObserverDebug: 1.181 sec, +1.181 sec -- end\nFailing tests:\n\tChildUITests.testFailsWhenAsked()\n\n** TEST EXECUTE FAILED **\n\nTesting started\n",
   "stderr": ""
 }

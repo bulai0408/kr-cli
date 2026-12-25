@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 
-use kr_xcode::{Enumeration, TestOutcome, only_testing_id, parse_test_results, selects};
+use kr_xcode::{
+    Enumeration, TestOutcome, only_testing_id, parse_attachments, parse_test_results, selects,
+};
 
 fn fixture(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -243,5 +245,42 @@ fn a_name_selects_a_test_with_or_without_its_parentheses() {
         ("Inner", "T/Outer/Inner/works()"),
     ] {
         assert!(!selects(filter, id), "{filter} {id}");
+    }
+}
+
+#[test]
+fn attachments_belong_to_their_test() {
+    let all = parse_attachments(&read("xcresult/named-attachments-manifest.json")).unwrap();
+    let tests: Vec<&str> = all.keys().map(String::as_str).collect();
+    assert_eq!(
+        tests,
+        [
+            "KrSampleUITests/AttachUITests/testKeepsAPicture()",
+            "KrSampleUITests/ManyUITests/testA()",
+        ]
+    );
+    let files = &all["KrSampleUITests/AttachUITests/testKeepsAPicture()"];
+    assert_eq!(files.len(), 2);
+    assert!(files[0].name.starts_with("root_") && files[0].name.ends_with(".png"));
+    assert!(files[1].file.extension().is_some_and(|x| x == "mp4"));
+}
+
+#[test]
+fn attachments_belong_to_their_test_whatever_its_target_is_called() {
+    let manifest = |target: &str| {
+        read("xcresult/named-attachments-manifest.json").replace(
+            "/KrSampleUITests/AttachUITests",
+            &format!("/{target}/AttachUITests"),
+        )
+    };
+    for (escaped, target) in [
+        ("Odd%20UI%20Tests", "Odd UI Tests"),
+        ("%E7%95%8C%E9%9D%A2%E6%B5%8B%E8%AF%95", "界面测试"),
+        ("100%", "100%"),
+        ("A%2FB", "A/B"),
+    ] {
+        let all = parse_attachments(&manifest(escaped)).unwrap();
+        let test = format!("{target}/AttachUITests/testKeepsAPicture()");
+        assert!(all.contains_key(&test), "{test}: {:?}", all.keys());
     }
 }

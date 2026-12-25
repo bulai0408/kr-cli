@@ -1,0 +1,22 @@
+{
+  "program": "xcodebuild",
+  "args": [
+    "test-without-building",
+    "-quiet",
+    "-skipMacroValidation",
+    "-destination",
+    "id=31038384-DFE3-45BC-8984-78A3857E5A5F",
+    "-xctestrun",
+    "build/kr/DerivedData/Build/Products/KrSample_iphonesimulator27.1-arm64-x86_64.xctestrun",
+    "-collect-test-diagnostics",
+    "never",
+    "-parallel-testing-enabled",
+    "NO",
+    "-only-testing:KrSampleTests/KnownIssueTests/hasAKnownIssue()",
+    "-resultBundlePath",
+    "build/kr/evidence/01a2aca1-89f1-7260-a2f8-b4427623a527/KrSampleTests.KnownIssueTests/part-1/run.xcresult"
+  ],
+  "status": 0,
+  "stdout": "Writing result bundle at path:\n\t/private/tmp/krs/repo/build/kr/evidence/01a2aca1-89f1-7260-a2f8-b4427623a527/KrSampleTests.KnownIssueTests/part-1/run.xcresult\n\n2026-12-25 17:56:56.611 xcodebuild[77854:22010144] [MT] IDETestOperationsObserverDebug: 2.926 elapsed -- Testing started completed.\n2026-12-25 17:56:56.611 xcodebuild[77854:22010144] [MT] IDETestOperationsObserverDebug: 0.000 sec, +0.000 sec -- start\n2026-12-25 17:56:56.611 xcodebuild[77854:22010144] [MT] IDETestOperationsObserverDebug: 2.926 sec, +2.926 sec -- end\nTesting started\n",
+  "stderr": ""
+}

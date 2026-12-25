@@ -1,0 +1,25 @@
+{
+  "program": "xcodebuild",
+  "args": [
+    "test-without-building",
+    "-quiet",
+    "-skipMacroValidation",
+    "-destination",
+    "id=31038384-DFE3-45BC-8984-78A3857E5A5F",
+    "-xctestrun",
+    "build/kr/DerivedData/Build/Products/KrSample_iphonesimulator27.1-arm64-x86_64.xctestrun",
+    "-collect-test-diagnostics",
+    "never",
+    "-parallel-testing-enabled",
+    "NO",
+    "-enumerate-tests",
+    "-test-enumeration-style",
+    "flat",
+    "-test-enumeration-format",
+    "json",
+    "-only-testing:KrSampleUITests"
+  ],
+  "status": 0,
+  "stdout": "{\n  \"errors\" : [\n\n  ],\n  \"values\" : [\n    {\n      \"disabledTests\" : [\n        {\n          \"identifier\" : \"KrSampleUITests/PlanUITests/testFailsInFrench()\"\n        },\n        {\n          \"identifier\" : \"KrSampleUITests/SkippedUITests/testAnywhere()\"\n        },\n        {\n          \"identifier\" : \"KrSampleUITests/SkippedUITests/testOnlyOnIPad()\"\n        }\n      ],\n      \"enabledTests\" : [\n        {\n          \"identifier\" : \"KrSampleUITests/AttachUITests/testKeepsAPicture()\"\n        },\n        {\n          \"identifier\" : \"KrSampleUITests/ChildUITests/testFailsWhenAsked()\"\n        },\n        {\n          \"identifier\" : \"KrSampleUITests/CrashUITests/testACrash()\"\n        },\n        {\n          \"identifier\" : \"KrSampleUITests/CrashUITests/testBAfterIt()\"\n        },\n        {\n          \"identifier\" : \"KrSampleUITests/ExpectedUITests/testFailsAsExpected()\"\n        },\n        {\n          \"identifier\" : \"KrSampleUITests/LaunchUITests/testFlakyOnce()\"\n        },\n        {\n          \"identifier\" : \"KrSampleUITests/LaunchUITests/testShowsGreeting()\"\n        },\n        {\n          \"identifier\" : \"KrSampleUITests/ManyUITests/testA()\"\n        },\n        {\n          \"identifier\" : \"KrSampleUITests/ManyUITests/testB()\"\n        },\n        {\n          \"identifier\" : \"KrSampleUITests/ManyUITests/testC()\"\n        },\n        {\n          \"identifier\" : \"KrSampleUITests/ManyUITests/testD()\"\n        },\n        {\n          \"identifier\" : \"KrSampleUITests/ManyUITests/testE()\"\n        },\n        {\n          \"identifier\" : \"KrSampleUITests/ParentUITests/testFailsWhenAsked()\"\n        },\n        {\n          \"identifier\" : \"KrSampleUITests/PlanUITests/testFailsTheFirstTime()\"\n        },\n        {\n          \"identifier\" : \"KrSampleUITests/PlanUITests/testSkipsInFrench()\"\n        },\n        {\n          \"identifier\" : \"KrSampleUITests/SettingsUITests/testFailsOnRequest()\"\n        },\n        {\n          \"identifier\" : \"KrSampleUITests/SettingsUITests/testLaunchesTwice()\"\n        }\n      ],\n      \"testPlan\" : \"Skips\"\n    }\n  ]\n}\n",
+  "stderr": ""
+}

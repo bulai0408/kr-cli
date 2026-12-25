@@ -157,7 +157,8 @@ pub enum EventKind {
     LoadSample,
     /// The device listed the tests and kr picked those of `kr run --only` and split them
     /// (ADR 0035). Fields: tests (how many were picked), lanes (how many devices they were split for), parts (each:
-    /// item, part of parts, tests, `estimate_ms`), missing (filters that selected none).
+    /// item, part of parts, tests, `estimate_ms`), missing (filters that selected none),
+    /// disabled (named tests that the scheme or test plan leaves out).
     PartsPlanned,
     /// The scheduler gave a simulator lane its next item. Fields: lane, kind (device
     /// kind), item, `estimate_ms` (null without history), candidates (the kind's queue

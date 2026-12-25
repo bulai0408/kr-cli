@@ -16,9 +16,9 @@
     "-only-testing:KrSampleUITests/PlanUITests/testFailsTheFirstTime()",
     "-only-testing:KrSampleUITests/PlanUITests/testSkipsInFrench()",
     "-resultBundlePath",
-    "build/kr/results/KrSampleUITests.PlanUITests/run.xcresult"
+    "build/kr/evidence/01a2aca2-5945-74f7-9910-d59964206480/KrSampleUITests.PlanUITests/part-1/run.xcresult"
   ],
   "status": 0,
-  "stdout": "Writing result bundle at path:\n\t/private/tmp/krs/repo/build/kr/results/KrSampleUITests.PlanUITests/run.xcresult\n\n2026-12-25 17:10:05.097 xcodebuild[48995:20709473] [MT] IDETestOperationsObserverDebug: 1.826 elapsed -- Testing started completed.\n2026-12-25 17:10:05.097 xcodebuild[48995:20709473] [MT] IDETestOperationsObserverDebug: 0.000 sec, +0.000 sec -- start\n2026-12-25 17:10:05.097 xcodebuild[48995:20709473] [MT] IDETestOperationsObserverDebug: 1.826 sec, +1.826 sec -- end\nTesting started\n",
+  "stdout": "Writing result bundle at path:\n\t/private/tmp/krs/repo/build/kr/evidence/01a2aca2-5945-74f7-9910-d59964206480/KrSampleUITests.PlanUITests/part-1/run.xcresult\n\n2026-12-25 17:57:47.945 xcodebuild[81431:22032078] [MT] IDETestOperationsObserverDebug: 3.161 elapsed -- Testing started completed.\n2026-12-25 17:57:47.945 xcodebuild[81431:22032078] [MT] IDETestOperationsObserverDebug: 0.000 sec, +0.000 sec -- start\n2026-12-25 17:57:47.945 xcodebuild[81431:22032078] [MT] IDETestOperationsObserverDebug: 3.161 sec, +3.161 sec -- end\nTesting started\n",
   "stderr": ""
 }

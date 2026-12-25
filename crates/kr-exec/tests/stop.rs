@@ -18,6 +18,7 @@ fn a_sigterm_stops_a_replayed_command_and_every_later_one() {
         timed_out: false,
         duration_ms: Some(10_000),
         panics: false,
+        writes: Vec::new(),
     }]);
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_millis(200));
