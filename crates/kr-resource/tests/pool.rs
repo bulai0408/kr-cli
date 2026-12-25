@@ -9,12 +9,12 @@ fn holder(task: &str) -> Holder {
         project: Some("krill".into()),
         task: task.into(),
         pid: std::process::id(),
-        child_pid: None,
-        child_started: None,
+        command: None,
         started: Timestamp::now(),
         worktree: None,
         limits: None,
         progress: None,
+        taking_back: None,
         wants: None,
     }
 }

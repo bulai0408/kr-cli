@@ -2,6 +2,8 @@
 //! recordings (tests/fixtures/remote): git on a clean, pushed clone; ssh to localhost
 //! (a Mac), to `vps` and `fnos` (Linux) and to a name that does not resolve.
 
+#![allow(clippy::disallowed_methods, reason = "only what a test started itself")]
+
 use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
@@ -669,6 +671,7 @@ fn trial_sign_on_host(stdout: &str) -> Recording {
         panics: false,
         repeats: false,
         until: None,
+        really: None,
         writes: Vec::new(),
     }
 }
@@ -717,6 +720,7 @@ fn host_run(project: &str, kr_args: &[&str], result: &str, status: i32) -> Recor
         panics: false,
         repeats: false,
         until: None,
+        really: None,
         writes: Vec::new(),
     }
 }
@@ -819,6 +823,7 @@ fn trial_sign_here(stdout: &str) -> Recording {
         panics: false,
         repeats: false,
         until: None,
+        really: None,
         writes: Vec::new(),
     }
 }

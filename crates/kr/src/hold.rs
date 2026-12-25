@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::Result;
 use kr_events::{Event, EventKind, RunId};
 use kr_resource::hold::{Limits, Over};
-use kr_resource::{Holder, Resource};
+use kr_resource::{Holder, Resource, Unended};
 use serde_json::{Value, json};
 
 use crate::Loaded;
@@ -53,41 +53,32 @@ pub fn limits(loaded: &Loaded, res: Resource, flags: &Flags) -> Result<Limits> {
         Resource::Device => None,
     };
     let (default_stall, default_max) = default_limits(res);
+    // What is configured was checked where it was read.
     let pick = |flag: &Option<String>,
                 flag_name: &str,
-                set: Option<&String>,
-                key: &str,
+                set: Option<&kr_config::Limit>,
                 default: Option<Duration>|
      -> Result<Option<Duration>> {
-        if let Some(text) = flag {
-            return kr_config::parse_limit(text).ok_or_else(|| {
-                crate::output::BadArguments(format!(
-                    "{flag_name} `{text}` is not a duration: use e.g. 90s, 10m, 1h30m, or off"
-                ))
-                .into()
-            });
-        }
-        let Some(text) = set else {
-            return Ok(default);
+        let Some(text) = flag else {
+            return Ok(set.map_or(default, kr_config::Limit::get));
         };
         kr_config::parse_limit(text).ok_or_else(|| {
-            anyhow::anyhow!(
-                "hold.{res}.{key} = \"{text}\" in the machine config (~/.config/kr/config.toml) is not a duration: use e.g. \"10m\", \"1h30m\", or \"off\""
-            )
+            crate::output::BadArguments(format!(
+                "{flag_name} `{text}` is not a duration: use e.g. 90s, 10m, 1h30m, or off"
+            ))
+            .into()
         })
     };
     let stall = pick(
         &flags.stall_after,
         "--stall-after",
         configured.and_then(|c| c.stall_after.as_ref()),
-        "stall_after",
         default_stall,
     )?;
     let max = pick(
         &flags.max_hold,
         "--max-hold",
         configured.and_then(|c| c.max_hold.as_ref()),
-        "max_hold",
         default_max,
     )?;
     Ok(Limits {
@@ -125,7 +116,7 @@ pub fn fields(
         "processes": processes,
         "by": match by { By::Holder => "holder", By::Waiter => "waiter" },
         "pid": holder.pid,
-        "child_pid": holder.child_pid,
+        "child_pid": holder.command.as_ref().map(|c| c.shown_pid()),
     })
 }
 
@@ -149,6 +140,26 @@ pub fn report(
         eprintln!("{}", message(&fields));
     }
     Ok(())
+}
+
+/// Tells the user of a command kr could not end, and what they can do.
+pub fn say_unended(ctx: &crate::Ctx, u: &Unended) {
+    let how = u.holder.command.as_ref().map(|c| c.how_to_end());
+    let how = how.unwrap_or_default();
+    if ctx.json {
+        let not_ended = json!({
+            "slot": u.slot, "task": u.holder.task, "reason": u.over.reason.as_str(),
+            "end_command": format!("sudo {how}"), "retry_seconds": u.retry_in.as_secs(),
+        });
+        eprintln!("{}", json!({ "not_ended": not_ended }));
+    } else {
+        eprintln!(
+            "kr could not end the orphaned command of task `{}`, which is over its limit (another user may run it). It keeps slot {}; end it with `sudo {how}`. kr tries again in {}",
+            u.holder.task,
+            u.slot,
+            human_duration(u.retry_in)
+        );
+    }
 }
 
 /// One paragraph: what was taken back, why, and how to change the limit.

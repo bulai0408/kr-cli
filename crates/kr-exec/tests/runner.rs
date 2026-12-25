@@ -12,6 +12,7 @@ fn recording(program: &str, args: &[&str], status: i32, stdout: &str) -> Recordi
         panics: false,
         repeats: false,
         until: None,
+        really: None,
         writes: Vec::new(),
     }
 }
@@ -207,4 +208,30 @@ fn a_command_has_the_environment_of_kr() {
     let dir = tempfile::tempdir().unwrap();
     let logged = RealRunner.run_logged(&cmd.env("OTHER", "1"), &dir.path().join("log"));
     assert_eq!(logged.unwrap().stdout, path);
+}
+
+#[test]
+fn what_is_around_children_here_happens_in_the_logged_commands_of_this_thread() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    let run = |log: &std::path::Path| {
+        let sh = Command::new("sh").args(["-c", "echo ran"]);
+        assert!(RealRunner.run_logged(&sh, log).unwrap().success());
+    };
+    let noted = dir.path().join("noted");
+    let file = std::fs::File::create(&noted).unwrap();
+    let ended = std::rc::Rc::new(std::cell::Cell::new(0));
+    let ends = ended.clone();
+    let note = move || (&file).write_all(b"child ").unwrap();
+    // SAFETY: a plain write(2).
+    let around = unsafe { kr_exec::around_children_here(note, move || ends.set(ends.get() + 1)) };
+    run(&log);
+    std::thread::scope(|scope| {
+        scope.spawn(|| run(&dir.path().join("other")));
+    });
+    drop(around);
+    run(&log);
+    assert_eq!(std::fs::read_to_string(&noted).unwrap(), "child ");
+    assert_eq!(ended.get(), 1);
 }

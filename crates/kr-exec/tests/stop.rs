@@ -1,6 +1,8 @@
 //! Stop signals (SIGINT, SIGTERM, SIGHUP) end the command that is running and every
 //! later one. Its own test binary: the signal goes to the whole process.
 
+#![allow(clippy::disallowed_methods, reason = "only what a test started itself")]
+
 use std::time::{Duration, Instant};
 
 use kr_exec::{Command, RealRunner, Recording, ReplayRunner, Runner};
@@ -20,6 +22,7 @@ fn a_sigterm_stops_a_replayed_command_and_every_later_one() {
         panics: false,
         repeats: false,
         until: None,
+        really: None,
         writes: Vec::new(),
     }]);
     std::thread::spawn(|| {

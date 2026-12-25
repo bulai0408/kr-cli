@@ -1,5 +1,7 @@
 //! `kr pool` against recorded simctl outputs (KR_REPLAY).
 
+#![allow(clippy::disallowed_methods, reason = "only what a test started itself")]
+
 use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
@@ -1075,12 +1077,12 @@ fn an_older_kr_that_holds_a_slot_while_it_waits_does_not_deadlock_with_a_new_one
         project: Some("Krill".into()),
         task: "old".into(),
         pid: std::process::id(),
-        child_pid: None,
-        child_started: None,
+        command: None,
         started: jiff::Timestamp::now(),
         worktree: None,
         limits: None,
         progress: None,
+        taking_back: None,
         wants: None,
     };
     let ticket = pool.enqueue(kr_resource::Resource::Sim, &old).unwrap();

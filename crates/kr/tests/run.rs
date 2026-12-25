@@ -1,6 +1,8 @@
 //! `kr gate` / `kr run` on the sample project, replaying real recorded runs
 //! (tests/fixtures/run), one simulator lane.
 
+#![allow(clippy::disallowed_methods, reason = "only what a test started itself")]
+
 use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
@@ -664,12 +666,12 @@ fn holder() -> kr_resource::Holder {
         project: Some("other".into()),
         task: "test".into(),
         pid: std::process::id(),
-        child_pid: None,
-        child_started: None,
+        command: None,
         started: jiff::Timestamp::now(),
         worktree: None,
         limits: None,
         progress: None,
+        taking_back: None,
         wants: None,
     }
 }
@@ -1271,6 +1273,7 @@ fn tree() -> Recording {
         panics: false,
         repeats: false,
         until: None,
+        really: None,
         writes: Vec::new(),
     }
 }
@@ -2291,6 +2294,7 @@ fn shell_recording(script: &str, status: i32) -> Recording {
         panics: false,
         repeats: false,
         until: None,
+        really: None,
         writes: Vec::new(),
     }
 }
@@ -2770,6 +2774,7 @@ fn changed_run_and_gate_default_efficiency_decisions_continue_and_record_pending
                 panics: false,
                 repeats: false,
                 until: None,
+                really: None,
                 writes: Vec::new(),
             });
         }
@@ -2823,6 +2828,7 @@ fn selection_defaults_are_recorded_even_when_the_build_fails() {
             panics: false,
             repeats: false,
             until: None,
+            really: None,
             writes: Vec::new(),
         });
     }
@@ -2893,6 +2899,7 @@ fn selection_review_and_a_failure_decision_have_distinct_ids_and_independent_ver
             panics: false,
             repeats: false,
             until: None,
+            really: None,
             writes: Vec::new(),
         });
     }
@@ -2955,6 +2962,7 @@ fn changed_runs_keep_selection_and_quarantine_decisions_in_one_namespace() {
             panics: false,
             repeats: false,
             until: None,
+            really: None,
             writes: Vec::new(),
         });
     }

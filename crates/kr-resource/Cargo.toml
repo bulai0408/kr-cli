@@ -10,9 +10,11 @@ publish = false
 anyhow.workspace = true
 blake3.workspace = true
 jiff.workspace = true
+kr-process.workspace = true
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+kr-process = { workspace = true, features = ["fake"] }
 tempfile.workspace = true

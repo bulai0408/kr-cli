@@ -17,6 +17,7 @@ use jiff::Timestamp;
 use kr_config::ProjectConfig;
 use kr_exec::{Command, Output, Runner};
 use kr_machine::{Runtime, SimDevices, parse_runtimes};
+use kr_resource::CommandRecord;
 use serde::{Deserialize, Serialize};
 
 /// `simctl` through the runner, with the project's Xcode.
@@ -301,19 +302,26 @@ impl DeviceLocks {
             .udid
             .clone()
             .with_context(|| format!("{} does not exist; run `kr pool sync`", device.name))?;
-        Ok(self.try_lock(&udid, holder)?.map(|lock| HeldDevice {
+        let Some(lock) = self.try_lock(&udid, holder)? else {
+            return Ok(None);
+        };
+        Ok(Some(HeldDevice {
             device: device.clone(),
+            record: CommandRecord::new(&self.path(&udid), holder)?,
             udid,
             lock: Some(lock),
         }))
     }
 
-    /// True if nobody has the device now.
+    /// True if nobody has the device now, and no command of a kr that is gone still uses it
+    /// (#113).
     pub fn is_free(&self, udid: &str) -> bool {
+        let path = self.path(udid);
         // Shared, so that waiters looking at the same time do not see each other.
-        File::open(self.path(udid)).map_or(true, |f| {
+        let unlocked = File::open(&path).map_or(true, |f| {
             !matches!(f.try_lock_shared(), Err(TryLockError::WouldBlock))
-        })
+        });
+        unlocked && !kr_resource::command_is_alive(&path)
     }
 
     fn try_lock(&self, udid: &str, holder: &LeaseHolder) -> Result<Option<File>> {
@@ -327,6 +335,7 @@ impl DeviceLocks {
             .open(&path)
             .with_context(|| format!("failed to open {}", path.display()))?;
         match file.try_lock() {
+            Ok(()) if kr_resource::command_is_alive(&path) => Ok(None),
             Ok(()) => {
                 file.set_len(0)?;
                 file.write_all(&serde_json::to_vec(holder)?)?;
@@ -354,6 +363,7 @@ impl DeviceLocks {
 pub struct HeldDevice {
     device: PoolDevice,
     udid: String,
+    record: CommandRecord,
     lock: Option<File>,
 }
 
@@ -366,6 +376,7 @@ impl HeldDevice {
             simctl,
             device: self.device.clone(),
             udid: self.udid.clone(),
+            record: self.record.clone(),
             lock: self.lock.take(),
             boot: Duration::ZERO,
         };
@@ -389,6 +400,7 @@ pub struct Lease<'a> {
     simctl: &'a Simctl<'a>,
     device: PoolDevice,
     udid: String,
+    record: CommandRecord,
     lock: Option<File>,
     boot: Duration,
 }
@@ -409,6 +421,11 @@ impl Lease<'_> {
 
     pub fn kind(&self) -> &str {
         &self.device.kind
+    }
+
+    /// Keeps the command that uses the device in its lock file.
+    pub fn command_record(&self) -> CommandRecord {
+        self.record.clone()
     }
 
     /// Shuts the device down and frees it.

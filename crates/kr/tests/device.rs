@@ -722,3 +722,26 @@ fn named_tests_run_on_the_device_class_by_class() {
     assert_eq!(of("parts_planned").len(), 1);
     assert_eq!(of("item_end")[0]["fields"]["parts"][0]["device"], IPAD);
 }
+
+#[test]
+fn the_slot_of_a_real_device_names_the_command_that_uses_it() {
+    // So it stays taken while the tests of a kr that was killed still run (#113).
+    let sample = Sample::with_signing("register_devices = true\n");
+    let state = sample.home.path().join(".local/state/kr");
+    let seen = sample.home.path().join("seen");
+    let mut recordings = device_recordings("launch-passed");
+    let runs = |r: &&mut Recording| r.args.iter().any(|a| a == "-resultBundlePath");
+    let slots = format!("{}/resources/devices/*/device/slot-1.lock", state.display());
+    for r in recordings.iter_mut().filter(runs) {
+        r.really = Some(format!(
+            "echo $$ > '{0}'; cat {slots} >> '{0}'",
+            seen.display()
+        ));
+    }
+    let (code, text) = sample.kr(&recordings, &["run", "--device", IPAD, "launch"]);
+    assert_eq!(code, Some(0), "{text}");
+    let seen = std::fs::read_to_string(seen).unwrap();
+    let (pid, record) = seen.split_once('\n').unwrap();
+    let record: serde_json::Value = serde_json::from_str(record).unwrap();
+    assert_eq!(record["child_pid"].to_string(), pid);
+}

@@ -3,19 +3,23 @@
 //! Production code takes a `&dyn Runner`; tests pass a [`ReplayRunner`] loaded with
 //! real outputs recorded from xcodebuild, simctl and friends.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fmt;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::marker::PhantomData;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use kr_process::OwnChild;
 use serde::{Deserialize, Serialize};
 
 /// An external command to run.
@@ -119,8 +123,72 @@ pub fn set_spawn_observer(observer: impl Fn(Spawn) + Send + Sync + 'static) {
     *SPAWN_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(observer));
 }
 
-/// Tells the observer, if any, about a child.
+/// What happens around the children one thread starts.
+#[derive(Clone)]
+struct Around {
+    in_child: Arc<dyn Fn() + Send + Sync>,
+    ended: Rc<dyn Fn()>,
+}
+
+thread_local! {
+    static AROUND: RefCell<Vec<Around>> = const { RefCell::new(Vec::new()) };
+}
+
+/// See [`around_children_here`].
+#[must_use]
+pub struct AroundChildren(PhantomData<Rc<()>>);
+
+/// Until the returned value is dropped, `in_child` runs in each long-running child this
+/// thread starts, before the child becomes the command, and `ended` here once it is gone.
+/// So whatever `in_child` notes is there as soon as the command is, whenever kr is killed.
+///
+/// # Safety
+/// `in_child` runs between fork and exec (see [`CommandExt::pre_exec`]): it may only do what
+/// is safe in a signal handler, so it must not allocate or lock.
+pub unsafe fn around_children_here(
+    in_child: impl Fn() + Send + Sync + 'static,
+    ended: impl Fn() + 'static,
+) -> AroundChildren {
+    let around = Around {
+        in_child: Arc::new(in_child),
+        ended: Rc::new(ended),
+    };
+    AROUND.with_borrow_mut(|here| here.push(around));
+    AroundChildren(PhantomData)
+}
+
+impl Drop for AroundChildren {
+    fn drop(&mut self) {
+        AROUND.with_borrow_mut(Vec::pop);
+    }
+}
+
+/// Starts a long-running child and tells everyone who wants to know. Whoever starts one this
+/// way calls [`notify_spawn`] when it has finished.
+///
+/// It leads a new process group.
+pub fn spawn(command: &mut std::process::Command) -> std::io::Result<OwnChild> {
+    for around in AROUND.with_borrow(Clone::clone) {
+        // SAFETY: as `around_children_here` asks for.
+        unsafe {
+            command.pre_exec(move || {
+                (around.in_child)();
+                Ok(())
+            });
+        }
+    }
+    let child = OwnChild::spawn(command)?;
+    notify_spawn(Spawn::Started(child.id()));
+    Ok(child)
+}
+
+/// Tells the observer, if any, about a child, and this thread that one is gone.
 pub fn notify_spawn(event: Spawn) {
+    if let Spawn::Finished(_) = event {
+        for around in AROUND.with_borrow(Clone::clone) {
+            (around.ended)();
+        }
+    }
     let observer = SPAWN_OBSERVER
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -219,33 +287,29 @@ pub trait Background: Send {
 }
 
 struct ProcessGroup {
-    child: std::process::Child,
-    pgid: libc::pid_t,
-    stopped: bool,
+    /// `None` once it was stopped and reaped.
+    child: Option<OwnChild>,
 }
 
 impl Background for ProcessGroup {
     fn exited(&mut self) -> Result<bool> {
-        Ok(self.child.try_wait()?.is_some())
+        self.child
+            .as_ref()
+            .map_or(Ok(true), |c| Ok(c.has_exited()?))
     }
 
     fn stop(&mut self) -> Result<()> {
-        if self.stopped {
+        let Some(child) = self.child.take() else {
             return Ok(());
-        }
-        kill_group(self.pgid, libc::SIGTERM);
+        };
+        // Reaped last: until then the group is its own, also after the leader ended.
+        child.signal_group(libc::SIGTERM);
         let started = Instant::now();
-        while started.elapsed() < KILL_GRACE {
-            let _ = self.child.try_wait()?;
-            // SAFETY: probe only the process group created by this instance.
-            if unsafe { libc::kill(-self.pgid, 0) } != 0 {
-                break;
-            }
+        while started.elapsed() < KILL_GRACE && child.group_runs() {
             std::thread::sleep(Duration::from_millis(50));
         }
-        kill_group(self.pgid, libc::SIGKILL);
-        self.child.wait()?;
-        self.stopped = true;
+        child.signal_group(libc::SIGKILL);
+        child.reap()?;
         Ok(())
     }
 }
@@ -290,11 +354,6 @@ fn tail(log: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn kill_group(pgid: libc::pid_t, signal: libc::c_int) {
-    // SAFETY: plain kill(2) on a process group we started.
-    unsafe { libc::kill(-pgid, signal) };
-}
-
 /// Runs commands for real and captures their output.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RealRunner;
@@ -315,20 +374,13 @@ impl Runner for RealRunner {
             .envs(cmd.env.iter().cloned())
             .stdin(Stdio::null())
             .stdout(file.try_clone()?)
-            .stderr(file)
-            .process_group(0);
+            .stderr(file);
         if let Some(dir) = &cmd.cwd {
             command.current_dir(dir);
         }
-        let child = command
-            .spawn()
-            .with_context(|| format!("failed to start `{cmd}`"))?;
-        let pgid = libc::pid_t::try_from(child.id())?;
-        Ok(Box::new(ProcessGroup {
-            child,
-            pgid,
-            stopped: false,
-        }))
+        let child =
+            OwnChild::spawn(&mut command).with_context(|| format!("failed to start `{cmd}`"))?;
+        Ok(Box::new(ProcessGroup { child: Some(child) }))
     }
     fn run(&self, cmd: &Command) -> Result<Output> {
         let mut command = std::process::Command::new(&cmd.program);
@@ -367,50 +419,42 @@ impl Runner for RealRunner {
             .envs(cmd.env.iter().cloned())
             .stdin(Stdio::null())
             .stdout(file.try_clone()?)
-            .stderr(file)
-            .process_group(0);
+            .stderr(file);
         if let Some(dir) = &cmd.cwd {
             command.current_dir(dir);
         }
-        let mut child = command
-            .spawn()
-            .with_context(|| format!("failed to start `{cmd}`"))?;
-        let pgid = libc::pid_t::try_from(child.id())?;
-        notify_spawn(Spawn::Started(child.id()));
+        let child = spawn(&mut command).with_context(|| format!("failed to start `{cmd}`"))?;
         let deadline = cmd.timeout.map(|t| Instant::now() + t);
         let mut terminated_at: Option<Instant> = None;
         let mut interrupted = None;
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
+        while !child.has_exited()? {
             if let (None, Some(signal)) = (interrupted, stop_signal().filter(|_| !cmd.cleanup)) {
                 interrupted = Some(signal);
-                kill_group(pgid, signal);
+                child.signal_group(signal);
                 terminated_at = Some(Instant::now());
             }
             match terminated_at {
                 None if deadline.is_some_and(|d| Instant::now() >= d) => {
-                    kill_group(
-                        pgid,
-                        if cmd.cleanup {
-                            libc::SIGKILL
-                        } else {
-                            libc::SIGTERM
-                        },
-                    );
+                    child.signal_group(if cmd.cleanup {
+                        libc::SIGKILL
+                    } else {
+                        libc::SIGTERM
+                    });
                     terminated_at = Some(Instant::now());
                 }
-                Some(at) if at.elapsed() >= KILL_GRACE => kill_group(pgid, libc::SIGKILL),
+                Some(at) if at.elapsed() >= KILL_GRACE => child.signal_group(libc::SIGKILL),
                 _ => {}
             }
             std::thread::sleep(Duration::from_millis(50));
-        };
-        notify_spawn(Spawn::Finished(child.id()));
-        // Whatever the command left behind in its group goes too.
-        if terminated_at.is_some() || interrupted.is_some() {
-            kill_group(pgid, libc::SIGKILL);
         }
+        // Whatever the command left behind in its group goes too, before the leader is reaped
+        // and the group's ID can go to others.
+        if terminated_at.is_some() || interrupted.is_some() {
+            child.signal_group(libc::SIGKILL);
+        }
+        let pid = child.id();
+        let status = child.reap()?;
+        notify_spawn(Spawn::Finished(pid));
         if let Some(signal) = interrupted {
             return Err(interrupted_err(cmd, signal, Some(log)));
         }
@@ -474,6 +518,10 @@ pub struct Recording {
     /// else must happen first. Recording does not set it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<PathBuf>,
+    /// A replay of this call also runs this shell command, as a real call runs its own, and
+    /// waits for it: for tests of what goes on when kr is killed. Recording does not set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub really: Option<String>,
     /// Files the command leaves, which a replay writes. Recording does not see them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub writes: Vec<Written>,
@@ -582,9 +630,14 @@ impl Runner for ReplayRunner {
             let out = rec.output();
             let duration = rec.duration_ms.map(Duration::from_millis);
             let until = rec.until.clone();
+            let really = rec.really.clone();
             self.calls.lock().unwrap().push(cmd.to_string());
             self.used.lock().unwrap().push(rec);
             // Like a real command, a replayed one ends early on a stop signal.
+            if let Some(script) = &really {
+                let sh = Command::new("sh").args(["-c", script]);
+                RealRunner.run_logged(&sh, Path::new("/dev/null"))?;
+            }
             let started = Instant::now();
             let duration = duration.unwrap_or_default();
             while started.elapsed() < duration || until.as_ref().is_some_and(|f| !f.exists()) {
@@ -652,6 +705,7 @@ impl Sanitizer {
             panics: rec.panics,
             repeats: rec.repeats,
             until: rec.until,
+            really: rec.really,
             writes: rec.writes,
         }
     }
@@ -715,6 +769,7 @@ impl<R: Runner> RecordingRunner<R> {
             panics: false,
             repeats: false,
             until: None,
+            really: None,
             writes: Vec::new(),
         });
         std::fs::create_dir_all(&self.dir)?;

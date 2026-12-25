@@ -57,6 +57,29 @@ fn a_logged_run_past_its_timeout_kills_the_whole_process_group() {
 }
 
 #[test]
+fn what_a_timed_out_command_leaves_in_its_group_goes_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid = dir.path().join("pid");
+    // The command minds SIGTERM, and the one it started does not.
+    let script = format!(
+        "sh -c 'trap \"\" TERM; echo $$ > {0}; while :; do sleep 0.1; done' & while [ ! -s {0} ]; do sleep 0.01; done; wait",
+        pid.display()
+    );
+    let command = Command::new("sh").args(["-c", &script]);
+    let command = command.timeout(Duration::from_millis(700));
+    let begun = Instant::now();
+    let out = RealRunner.run_logged(&command, &dir.path().join("t.log"));
+    assert!(out.unwrap().timed_out);
+    assert!(begun.elapsed() < Duration::from_secs(4), "it had ended");
+    let pid = std::fs::read_to_string(pid).unwrap();
+    let pid: u32 = pid.trim().parse().unwrap();
+    while kr_process::start_time(pid).is_some() {
+        assert!(begun.elapsed() < Duration::from_secs(4), "{pid} goes on");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
 fn a_replayed_logged_run_writes_the_recorded_output_to_the_log() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("r.log");
@@ -71,6 +94,7 @@ fn a_replayed_logged_run_writes_the_recorded_output_to_the_log() {
         panics: false,
         repeats: false,
         until: None,
+        really: None,
         writes: Vec::new(),
     }]);
 

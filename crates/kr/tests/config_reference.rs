@@ -69,7 +69,7 @@ fn the_embedded_config_reference_documents_every_configuration_field() {
                 "HoldLimits" => "hold.<resource>.",
                 "MachineOverride" => "machines.<host>.",
                 "Resources" => "resources.",
-                "Platform" | "Destination" | "Interval" => continue,
+                "Platform" | "Destination" | "Interval" | "Limit" => continue,
                 other => panic!("add a config reference mapping for new type {other}"),
             };
             for field in fields.into_iter().flat_map(|fields| fields.into_iter()) {

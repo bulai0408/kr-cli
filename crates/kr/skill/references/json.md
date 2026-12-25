@@ -29,6 +29,10 @@
 - `kr queue`: each holder has `held_seconds`, `stall_after_seconds`,
   `max_hold_seconds` (null when off), `no_progress_seconds` (null before kr sampled
   it) and `suspected_stall` (no CPU progress for 2 minutes, or half its stall limit).
+  An `orphan` (its kr was killed, the command still runs) also has `end_command`, a shell
+  command that ends it, and `not_ended`, true if kr itself could not. A waiter that finds one
+  it cannot end prints `{"not_ended": {slot, task, reason, end_command, retry_seconds}}` on
+  stderr.
   `device_waiters` are the tasks waiting for a pool device: {project, task, pid, kind,
   device, waited_seconds}; `device` is null when any device of the kind will do. They
   hold no slot, are not in `waiters`, and have waited since they joined the queue.
