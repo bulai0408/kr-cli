@@ -898,7 +898,9 @@ fn light_candidates(runs: &[RunEvents], summaries: &[Run]) -> LightCandidates {
         .iter()
         .flat_map(|r| {
             r.of(EventKind::SlotAcquired).filter_map(move |e| {
+                // Without the wait for a device, during which a slot was free.
                 let ms = e.fields["waited_ms"].as_u64()?;
+                let ms = ms.saturating_sub(device_wait_ms(e).unwrap_or(0));
                 let res = e.fields["resource"].as_str()?;
                 Some((
                     res,

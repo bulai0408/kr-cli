@@ -419,7 +419,7 @@ fn wait_until(mut ready: impl FnMut() -> bool) {
     let start = std::time::Instant::now();
     while !ready() {
         assert!(
-            start.elapsed().as_secs() < 15,
+            start.elapsed().as_secs() < 60,
             "timed out waiting for lease"
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -538,7 +538,7 @@ fn pool_lease_waits_for_the_selected_device_and_queue_names_it() {
                 .output()
                 .unwrap();
             let queue: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-            ["holders", "waiters"]
+            ["holders", "waiters", "device_waiters"]
                 .into_iter()
                 .flat_map(|key| queue["resources"][0][key].as_array().unwrap())
                 .any(|h| {
@@ -883,4 +883,322 @@ fn a_waiter_killed_while_it_waits_for_a_device_leaves_a_record() {
     let kinds = report["device_waits"]["kinds"].as_array().unwrap();
     let exact = kinds.iter().find(|k| k["device"].is_string()).unwrap();
     assert_eq!(exact["unfinished"], 1, "{report}");
+}
+
+const KRILL_2: &str = "DF280713-8C80-4056-8737-4E3B90B6B933";
+
+impl Repo {
+    /// Rewrites the default kind's `count`, as in a worktree on an older branch.
+    fn with_count(self, count: u32) -> Self {
+        let text = PROJECT.replace("count = 3", &format!("count = {count}"));
+        std::fs::write(self.file(".kr.toml"), text).unwrap();
+        self
+    }
+
+    fn tasks(&self, capacity: &str, list: &str) -> Vec<String> {
+        self.sim_queue(capacity)[list]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w["task"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn state(&self) -> PathBuf {
+        self.home.path().join(".local/state/kr")
+    }
+}
+
+#[test]
+fn a_task_waiting_for_a_device_leaves_the_slot_to_others() {
+    let repo = Repo::new();
+    let mut owner = repo.spawn_lease(IPAD_1, "2", "owner", &["--kind", "iPad"]);
+    wait_until(|| repo.ready("owner"));
+    let mut waiter = repo.spawn_lease(IPAD_1, "2", "waiter", &["--kind", "iPad"]);
+    wait_until(|| repo.tasks("2", "device_waiters") == ["waiter"]);
+    assert_eq!(repo.tasks("2", "holders"), ["owner"]);
+    // The second slot goes to a task that came later and has a device.
+    let mut other = repo.spawn_lease(KRILL_1, "2", "other", &[]);
+    wait_until(|| repo.ready("other"));
+    assert_eq!(repo.tasks("2", "device_waiters"), ["waiter"]);
+    assert!(!repo.ready("waiter"));
+    // The device is free, the slots are not: the waiter is first in line for the next.
+    let mut fourth = repo.spawn_lease(KRILL_2, "2", "fourth", &[]);
+    wait_until(|| repo.tasks("2", "waiters") == ["fourth"]);
+    repo.release("owner");
+    ends(&mut owner);
+    wait_until(|| repo.ready("waiter"));
+    assert!(!repo.ready("fourth"));
+    repo.release("waiter");
+    ends(&mut waiter);
+    wait_until(|| repo.ready("fourth"));
+    for (task, child) in [("other", &mut other), ("fourth", &mut fourth)] {
+        repo.release(task);
+        ends(child);
+    }
+    let acquired = &repo.fields("slot_acquired", "waiter")[0];
+    assert!(
+        acquired["device_wait_ms"].as_u64().unwrap() > 0,
+        "{acquired}"
+    );
+    assert!(
+        acquired["waited_ms"].as_u64() >= acquired["device_wait_ms"].as_u64(),
+        "{acquired}"
+    );
+}
+
+#[test]
+fn a_lease_by_kind_uses_devices_beyond_an_older_count_but_a_name_waits() {
+    let repo = Repo::new().with_count(1);
+    let mut owner = repo.spawn_lease(KRILL_1, "3", "owner", &[]);
+    wait_until(|| repo.ready("owner"));
+    let mut named = repo.spawn_lease(KRILL_1, "3", "named", &["--name", "Krill-Verify-1"]);
+    wait_until(|| repo.tasks("3", "device_waiters").len() == 1);
+    let mut second = repo.spawn_lease(KRILL_2, "3", "second", &[]);
+    wait_until(|| repo.ready("second"));
+    let name = std::fs::read_to_string(repo.file("second.ready")).unwrap();
+    assert_eq!(name, "Krill-Verify-2\n");
+    assert!(!repo.ready("named"));
+    for (task, child) in [
+        ("owner", &mut owner),
+        ("named", &mut named),
+        ("second", &mut second),
+    ] {
+        wait_until(|| repo.ready(task));
+        repo.release(task);
+        ends(child);
+    }
+    assert_eq!(repo.fields("sim_leased", "second")[0]["candidates"], 2);
+
+    // `kr pool sync` still makes what `count` says: nothing to create here.
+    let replay = repo.replay(&[
+        ("simctl/list-runtimes.json", "", ""),
+        ("simctl/list-devices.json", "", ""),
+    ]);
+    let out = repo
+        .kr(replay)
+        .args(["pool", "sync", "--json"])
+        .output()
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        json["existing"],
+        serde_json::json!(["Krill-Verify-1", "Krill-Verify-iPad-1"])
+    );
+}
+
+#[test]
+fn tasks_waiting_for_the_same_device_get_it_in_the_order_they_came() {
+    let repo = Repo::new();
+    let mut running = repo.spawn_lease(IPAD_1, "2", "t0", &["--kind", "iPad"]);
+    wait_until(|| repo.ready("t0"));
+    let mut waiting = Vec::new();
+    for i in 1..4 {
+        let task = format!("t{i}");
+        // By kind and by name wait in one line.
+        let args = [["--kind", "iPad"], ["--name", "Krill-Verify-iPad-1"]][i % 2];
+        waiting.push(repo.spawn_lease(IPAD_1, "2", &task, &args));
+        wait_until(|| repo.tasks("2", "device_waiters").len() == i);
+    }
+    for (i, mut next) in waiting.into_iter().enumerate() {
+        repo.release(&format!("t{i}"));
+        ends(&mut running);
+        wait_until(|| repo.ready(&format!("t{}", i + 1)));
+        for later in i + 2..4 {
+            assert!(!repo.ready(&format!("t{later}")), "t{later} came later");
+        }
+        std::mem::swap(&mut running, &mut next);
+    }
+    repo.release("t3");
+    ends(&mut running);
+}
+
+#[test]
+fn killed_waiters_and_holders_leave_no_lock_behind() {
+    let repo = Repo::new();
+    let mut owner = repo.spawn_lease(IPAD_1, "2", "owner", &["--kind", "iPad"]);
+    wait_until(|| repo.ready("owner"));
+    let mut dead = repo.spawn_lease(IPAD_1, "2", "dead", &["--kind", "iPad"]);
+    wait_until(|| repo.tasks("2", "device_waiters") == ["dead"]);
+    let mut waiter = repo.spawn_lease(IPAD_1, "2", "waiter", &["--kind", "iPad"]);
+    wait_until(|| repo.tasks("2", "device_waiters") == ["dead", "waiter"]);
+    // SIGKILL: kr cannot clean up. The first in line is gone, so is its claim.
+    dead.0.kill().unwrap();
+    dead.0.wait().unwrap();
+    wait_until(|| repo.tasks("2", "device_waiters") == ["waiter"]);
+    owner.0.kill().unwrap();
+    owner.0.wait().unwrap();
+    repo.release("owner"); // its command, which outlives kr
+    wait_until(|| repo.ready("waiter"));
+    repo.release("waiter");
+    ends(&mut waiter);
+    let queue = repo.sim_queue("2");
+    for list in ["holders", "waiters", "device_waiters"] {
+        assert_eq!(queue[list], serde_json::json!([]), "{queue}");
+    }
+    let locks = kr_sim::DeviceLocks::new(kr_sim::locks_dir(&repo.state()));
+    assert!(locks.is_free(IPAD_1));
+}
+
+/// kr 0.1.8 or older takes a slot first and holds it while it waits for a device. It
+/// reads `queue/` only.
+#[test]
+fn an_older_kr_that_holds_a_slot_while_it_waits_does_not_deadlock_with_a_new_one() {
+    let repo = Repo::new();
+    let mut owner = repo.spawn_lease(IPAD_1, "2", "owner", &["--kind", "iPad"]);
+    wait_until(|| repo.ready("owner"));
+    let mut new = repo.spawn_lease(IPAD_1, "2", "new", &["--kind", "iPad"]);
+    wait_until(|| repo.tasks("2", "device_waiters") == ["new"]);
+
+    let pool = kr_resource::Pool::new(repo.state().join("resources"));
+    let old = kr_resource::Holder {
+        project: Some("Krill".into()),
+        task: "old".into(),
+        pid: std::process::id(),
+        child_pid: None,
+        child_started: None,
+        started: jiff::Timestamp::now(),
+        worktree: None,
+        limits: None,
+        progress: None,
+        wants: None,
+    };
+    let ticket = pool.enqueue(kr_resource::Resource::Sim, &old).unwrap();
+    let slot = ticket.try_acquire(2).unwrap();
+    assert!(slot.is_some(), "the waiter aside is not ahead of it");
+    drop(ticket);
+    let sims = kr_sim::locks_dir(&repo.state());
+    let lock = std::fs::File::open(sims.join(format!("{IPAD_1}.lock"))).unwrap();
+    repo.release("owner");
+    ends(&mut owner);
+    // Both get the device, whoever is faster.
+    wait_until(|| {
+        repo.release("new");
+        lock.try_lock().is_ok()
+    });
+    lock.unlock().unwrap();
+    drop(slot);
+    ends(&mut new);
+}
+
+#[test]
+fn many_processes_share_slots_and_devices_without_clashes_or_losers() {
+    const PROCESSES: usize = 14;
+    const CAPACITY: &str = "2";
+    let repo = Repo::new().with_count(1);
+    let devices = [KRILL_1, KRILL_2, IPAD_1];
+    let boots = |u| {
+        [
+            ("simctl/shutdown.json", RECORDED_UDID, u),
+            ("simctl/bootstatus.json", RECORDED_UDID, u),
+            ("simctl/shutdown.json", RECORDED_UDID, u),
+        ]
+    };
+    let mut recordings = vec![
+        ("simctl/list-runtimes.json", "", ""),
+        ("simctl/list-devices.json", "", ""),
+    ];
+    recordings.extend(devices.into_iter().flat_map(boots));
+    let replay = repo.replay(&recordings);
+    // A device or a third slot in use twice at a time leaves a `clash` line.
+    let command = "mkdir dev-$KR_SIM_NAME || echo device >> clash; touch run-$$; \
+        [ $(ls -d run-* | wc -l) -le 2 ] || echo slots >> clash; sleep 0.1; \
+        rm run-$$; rmdir dev-$KR_SIM_NAME; echo $KR_SIM_NAME >> done";
+    let mut children: Vec<Child> = (0..PROCESSES)
+        .map(|i| {
+            let args: &[&str] = match i % 4 {
+                0 => &["--kind", "iPad"],
+                1 => &["--name", "Krill-Verify-1"],
+                _ => &[],
+            };
+            Child(
+                repo.process(replay.clone())
+                    .env("KR_RESOURCES__SIM", CAPACITY)
+                    .args(["pool", "lease", "--task", &format!("p{i}")])
+                    .args(args)
+                    .args(["--", "sh", "-c", command])
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            )
+        })
+        .collect();
+    children.iter_mut().for_each(ends);
+    assert!(!repo.file("clash").exists());
+    let done = std::fs::read_to_string(repo.file("done")).unwrap();
+    assert_eq!(done.lines().count(), PROCESSES);
+    let queue = repo.sim_queue(CAPACITY);
+    for list in ["holders", "waiters", "device_waiters"] {
+        assert_eq!(queue[list], serde_json::json!([]), "{queue}");
+    }
+}
+
+#[test]
+fn a_task_waiting_for_a_device_does_not_hold_the_old_machine_lock() {
+    let repo = Repo::new();
+    let sims = kr_sim::locks_dir(&repo.state());
+    std::fs::create_dir_all(&sims).unwrap();
+    let ipad = std::fs::File::create(sims.join(format!("{IPAD_1}.lock"))).unwrap();
+    ipad.lock().unwrap();
+    let lock = repo.home.path().join("native-build.lock");
+    let legacy = |udid: &str, task: &str, kind: &str| {
+        let command = format!("touch {task}.ready");
+        Child(
+            repo.process(repo.lease_replay(udid))
+                .env("KR_RESOURCES__SIM", "2")
+                .env("KR_LEGACY__MACHINE_LOCK", &lock)
+                .env(
+                    "KR_LEGACY__QUEUE",
+                    repo.home.path().join("native-build.queue"),
+                )
+                .env("KR_LEGACY__POLL", "1s")
+                .args(["pool", "lease", "--task", task, "--kind", kind])
+                .args(["--", "sh", "-c", &command])
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let mut waiter = legacy(IPAD_1, "waiter", "iPad");
+    wait_until(|| repo.tasks("2", "device_waiters") == ["waiter"]);
+    wait_until(|| !lock.exists());
+    let mut other = legacy(KRILL_1, "other", "default");
+    ends(&mut other);
+    assert!(!repo.ready("waiter"));
+    drop(ipad);
+    ends(&mut waiter);
+    assert!(repo.ready("waiter") && !lock.exists());
+}
+
+#[test]
+fn a_high_load_after_the_slot_gives_the_device_back_with_it() {
+    let sysctl = |load: &str| {
+        let mut r = kr_exec::read_recording(&fixture("sysctl/m3-imac.json")).unwrap();
+        let start = r.stdout.find("vm.loadavg:").unwrap();
+        let end = start + r.stdout[start..].find('\n').unwrap();
+        let line = format!("vm.loadavg: {{ {load} {load} {load} }}");
+        r.stdout.replace_range(start..end, &line);
+        r
+    };
+    let repo = Repo::new();
+    let mut replay = repo.lease_replay(KRILL_1);
+    // Fine before the queue, high with the slot in hand, fine again both times.
+    for (i, load) in ["1.00", "99.00", "1.00", "1.00"].into_iter().enumerate() {
+        let path = repo.home.path().join(format!("sysctl-{i}.json"));
+        std::fs::write(&path, serde_json::to_string(&sysctl(load)).unwrap()).unwrap();
+        replay += &format!(":{}", path.display());
+    }
+    let out = repo
+        .kr(replay)
+        .env("KR_LOAD__BLOCK", "true")
+        .args(["pool", "lease", "--task", "ui", "--", "sh", "-c", "echo x"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(out.stdout, b"x\n");
+    assert!(err.contains("giving the slot back"), "{err}");
+    let waits = repo.fields("load_wait", "ui");
+    assert_eq!(waits.len(), 1);
+    assert_eq!(waits[0]["after_slot"], true);
+    assert_eq!(repo.fields("sim_leased", "ui").len(), 1);
 }

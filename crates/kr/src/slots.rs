@@ -8,10 +8,12 @@ use jiff::Timestamp;
 use kr_events::{Event, EventKind, RunId};
 use kr_exec::Runner;
 use kr_resource::legacy::{LegacyGuard, LegacyLock};
-use kr_resource::{Holder, Resource, Slot};
+use kr_resource::{Holder, Resource, Slot, Ticket, Turn};
+use kr_sim::HeldDevice;
 use serde_json::json;
 
 use crate::commands::{human_duration, queue};
+use crate::lease::{Granted, Request, Unneeded};
 use crate::{Ctx, Loaded};
 
 const POLL: Duration = Duration::from_millis(500);
@@ -50,7 +52,35 @@ pub fn take(
         res,
         capacity,
         task,
+        None,
     )
+    .map(|(taken, _)| taken)
+}
+
+/// Queues for a `sim` slot and a pool device that `request` would do with, and takes both
+/// at once. While no such device is to be had, the task holds nothing and nobody waits
+/// behind it; it keeps its place in the queue (ADR 0034).
+pub fn take_with_device(
+    ctx: &Ctx,
+    loaded: &Loaded,
+    runner: &dyn Runner,
+    run_id: RunId,
+    task: &str,
+    request: &mut Request<'_>,
+) -> Result<(Taken, Granted)> {
+    let capacity = loaded.capacity(Resource::Sim, runner)?;
+    let (taken, device) = take_in(
+        ctx,
+        loaded,
+        runner,
+        run_id,
+        &loaded.pool(),
+        Resource::Sim,
+        capacity,
+        task,
+        Some(request),
+    )?;
+    Ok((taken, device.expect("a request gets its device")))
 }
 
 /// Queues for the one slot of the real device `udid`, like [`take`]: a test run on a
@@ -73,7 +103,64 @@ pub fn take_device(
         Resource::Device,
         1,
         task,
+        None,
     )
+    .map(|(taken, _)| taken)
+}
+
+/// What [`try_take`] got.
+enum Got {
+    All(Box<(Slot, Option<HeldDevice>)>),
+    /// It is the task's turn, but none of the devices that would do is to be had.
+    NoDevice,
+    NotYet,
+}
+
+/// Takes a slot, and with a `request` a device too, or nothing at all. Never waits.
+fn try_take(
+    pool: &kr_resource::Pool,
+    ticket: &Ticket,
+    capacity: u32,
+    holder: &Holder,
+    request: Option<&Request<'_>>,
+) -> Result<Got> {
+    let Some(request) = request else {
+        return Ok(ticket
+            .try_acquire(capacity)?
+            .map_or(Got::NotYet, |slot| Got::All(Box::new((slot, None)))));
+    };
+    let udid = match ticket.turn(capacity, |udid| request.is_free(udid))? {
+        Turn::Take(udid) => udid,
+        Turn::NothingFree => return Ok(Got::NoDevice),
+        Turn::NotYet => return Ok(Got::NotYet),
+    };
+    let Some(device) = request.try_hold(&udid, holder.project.as_deref(), &holder.task)? else {
+        return Ok(Got::NotYet); // taken a moment ago; look again
+    };
+    Ok(match pool.try_acquire(Resource::Sim, capacity, holder)? {
+        Some(slot) => Got::All(Box::new((slot, Some(device)))),
+        None => Got::NotYet, // `device` is freed here
+    })
+}
+
+/// Why a waiter should leave the queue: a stop signal, or its work is done. Only commands
+/// that catch stop signals (see kr_exec) see one here. The usual sender is an agent's tool
+/// timeout, and the agent asks again soon, so the place stays reserved.
+fn check_still_waiting(
+    ticket: &mut Option<Ticket>,
+    res: Resource,
+    request: Option<&Request<'_>>,
+) -> Result<()> {
+    if let Some(signal) = kr_exec::stop_signal() {
+        if let Some(ticket) = ticket.take() {
+            ticket.leave_reservation();
+        }
+        anyhow::bail!("stopped by signal {signal} while waiting for {res}");
+    }
+    if request.is_some_and(Request::is_unneeded) {
+        return Err(Unneeded.into());
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -86,7 +173,8 @@ fn take_in(
     res: Resource,
     capacity: u32,
     task: &str,
-) -> Result<Taken> {
+    mut request: Option<&mut Request<'_>>,
+) -> Result<(Taken, Option<Granted>)> {
     let log = loaded.events();
     let project = loaded.project();
     let holder = Holder {
@@ -105,6 +193,7 @@ fn take_in(
         ),
         limits: None,
         progress: None,
+        wants: request.as_deref().map(Request::wants),
     };
     log.append(&Event::now(
         run_id,
@@ -117,35 +206,43 @@ fn take_in(
     let policy = &loaded.config.machine.load;
     let max_wait = kr_config::parse_timeout(&policy.max_wait).unwrap_or(kr_config::DEFAULT_TIMEOUT);
     let mut resumed = false;
-    let (slot, legacy, sample) = loop {
+    let mut announced = false;
+    let mut orphans_checked: Option<Instant> = None;
+    let mut device_wait = Duration::ZERO;
+    // Kept, with its place, while the task waits for a device.
+    let mut ticket: Option<Ticket> = None;
+    let (slot, device, legacy, sample) = loop {
         // Old scripts enter kr while holding the machine lock. Never occupy a slot
-        // while waiting for that lock, or their nested kr can wait for our slot.
+        // while waiting for that lock, or their nested kr can wait for our slot. Nor
+        // claim a device then: the nested kr can need that too.
         let legacy = if heavy {
-            wait_for_load(ctx, loaded, runner, run_id, res, task)?;
-            machine_lock(ctx, loaded, run_id, task)?
+            let mut held_up = || {
+                if let Some(Err(e)) = ticket.as_mut().map(Ticket::stop_claiming) {
+                    tracing::warn!("cannot give up the claim to a device: {e:#}");
+                }
+            };
+            wait_for_load(ctx, loaded, runner, run_id, res, task, &mut held_up)?;
+            machine_lock(ctx, loaded, run_id, task, &mut held_up)?
         } else {
             None
         };
-        let ticket = pool.enqueue(res, &holder)?;
-        resumed |= ticket.resumed();
-        let mut announced = false;
-        let mut orphans_checked: Option<Instant> = None;
-        let slot = loop {
-            // Only commands that catch stop signals (see kr_exec) see one here. The
-            // usual sender is an agent's tool timeout, and the agent asks again soon.
-            if let Some(signal) = kr_exec::stop_signal() {
-                ticket.leave_reservation();
-                anyhow::bail!("stopped by signal {signal} while waiting for {res}");
-            }
-            if let Some(slot) = ticket.try_acquire(capacity)? {
-                break slot;
+        let place = match &mut ticket {
+            Some(place) => place,
+            none => none.insert(pool.enqueue(res, &holder)?),
+        };
+        place.rejoin()?;
+        resumed |= place.resumed();
+        let got = loop {
+            check_still_waiting(&mut ticket, res, request.as_deref())?;
+            let place = ticket.as_ref().expect("still waiting");
+            match try_take(pool, place, capacity, &holder, request.as_deref())? {
+                Got::NotYet => {}
+                got => break got,
             }
             if orphans_checked.is_none_or(|t| t.elapsed() >= ORPHAN_CHECK) {
                 orphans_checked = Some(Instant::now());
                 reclaim_orphans(ctx, loaded, run_id, pool, res)?;
-                if let Some(slot) = ticket.try_acquire(capacity)? {
-                    break slot;
-                }
+                continue;
             }
             if !announced {
                 announced = true;
@@ -153,14 +250,36 @@ fn take_in(
             }
             std::thread::sleep(POLL);
         };
-        drop(ticket);
+        let Got::All(taken) = got else {
+            // Hold nothing while waiting for the device: neither the slot nor the old
+            // lock, so whoever has the device can always finish.
+            drop(legacy);
+            let since = Instant::now();
+            let request = request
+                .as_deref_mut()
+                .expect("only a request needs a device");
+            ticket.as_mut().expect("still waiting").step_aside()?;
+            request.waits(ctx, loaded, run_id, task)?;
+            loop {
+                check_still_waiting(&mut ticket, res, Some(request))?;
+                let place = ticket.as_ref().expect("still waiting");
+                if place.pick(|udid| request.is_free(udid))?.is_some() {
+                    break;
+                }
+                std::thread::sleep(POLL);
+            }
+            device_wait += since.elapsed();
+            continue;
+        };
+        ticket = None;
+        let (slot, device) = *taken;
         if !heavy {
-            break (slot, legacy, None);
+            break (slot, device, legacy, None);
         }
         // The load can rise while the task waits in the queue. Read it again now and
         // keep the reading this decision used, so a refusal can be checked later.
         let Ok(hw) = kr_machine::read_hardware(runner) else {
-            break (slot, legacy, None);
+            break (slot, device, legacy, None);
         };
         let sample = json!({
             "load": hw.load,
@@ -168,11 +287,11 @@ fn take_in(
             "threshold": hw.load_threshold(policy.per_core),
         });
         let Some(reason) = hw.must_wait(policy.block, policy.per_core) else {
-            break (slot, legacy, Some(sample));
+            break (slot, device, legacy, Some(sample));
         };
         if queued.elapsed() >= max_wait {
             eprintln!("{reason} after the wait for {res}; going ahead");
-            break (slot, legacy, Some(sample));
+            break (slot, device, legacy, Some(sample));
         }
         // Give the slot back instead of holding it while the load falls, then queue again.
         log.append(&Event::now(
@@ -194,21 +313,30 @@ fn take_in(
             eprintln!("{reason} after the wait for {res}; giving the slot back and queueing again");
         }
         suggest_remote(ctx, loaded);
+        drop(device);
         drop(slot);
         drop(legacy);
     };
+    let mut fields = json!({ "resource": res, "slot": slot.index(), "task": task, "waited_ms": queued.elapsed().as_millis() as u64, "load_sample": sample, "resumed_place": resumed });
+    let granted = request
+        .zip(device)
+        .map(|(request, held)| request.granted(held, device_wait));
+    if granted.is_some() {
+        fields["device_wait_ms"] = json!(device_wait.as_millis() as u64);
+    }
     log.append(&Event::now(
         run_id,
         project,
         EventKind::SlotAcquired,
-        json!({ "resource": res, "slot": slot.index(), "task": task, "waited_ms": queued.elapsed().as_millis() as u64, "load_sample": sample, "resumed_place": resumed }),
+        fields,
     ))?;
-    Ok(Taken {
+    let taken = Taken {
         slot,
         task: task.to_owned(),
         started: Instant::now(),
         legacy,
-    })
+    };
+    Ok((taken, granted))
 }
 
 /// Takes slots back from orphaned commands over their limits (ADR 0030). Only waiters
@@ -297,12 +425,14 @@ pub fn concurrency(loaded: &Loaded) -> serde_json::Value {
     })
 }
 
-/// Takes the old machine-wide lock too, if the bridge is configured (ADR 0009).
+/// Takes the old machine-wide lock too, if the bridge is configured (ADR 0009). Calls
+/// `held_up` if it has to wait for it.
 fn machine_lock(
     ctx: &Ctx,
     loaded: &Loaded,
     run_id: RunId,
     task: &str,
+    held_up: &mut dyn FnMut(),
 ) -> Result<Option<LegacyGuard>> {
     let legacy = &loaded.config.machine.legacy;
     let (Some(lock), Some(queue)) = (&legacy.machine_lock, &legacy.queue) else {
@@ -321,6 +451,7 @@ fn machine_lock(
     let guard = bridge.acquire_interruptible(
         &format!("kr-{task}"),
         |owner| {
+            held_up();
             let who = owner.map_or_else(
                 || "unknown".to_owned(),
                 |o| format!("{} (pid {}, since {})", o.task, o.pid, o.started),
@@ -355,7 +486,9 @@ fn machine_lock(
     Ok(Some(guard))
 }
 
-/// Waits before taking locks while the machine is overloaded, and records it.
+/// Waits before taking locks while the machine is overloaded, and records it. Calls
+/// `held_up` if it has to wait.
+#[allow(clippy::too_many_arguments)]
 fn wait_for_load(
     ctx: &Ctx,
     loaded: &Loaded,
@@ -363,6 +496,7 @@ fn wait_for_load(
     run_id: RunId,
     res: Resource,
     task: &str,
+    held_up: &mut dyn FnMut(),
 ) -> Result<()> {
     let log = loaded.events();
     let project = loaded.project();
@@ -382,6 +516,7 @@ fn wait_for_load(
                 return;
             }
             first = false;
+            held_up();
             let reason = hw.must_wait(policy.block, per_core).unwrap_or_default();
             let _ = log.append(&Event::now(
                 run_id,

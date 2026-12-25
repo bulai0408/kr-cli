@@ -4,8 +4,6 @@
 //! `KR_INTEGRATION=1 kr lock sim -- cargo test -p kr-sim --test integration`
 //! (or under the machine's existing heavy-work lock).
 
-use std::time::Duration;
-
 use kr_config::ProjectConfig;
 use kr_exec::{Command, RealRunner, Runner};
 use kr_sim::{DeviceLocks, LeaseHolder, Simctl, plan, sync};
@@ -87,16 +85,9 @@ fn real_pool_sync_lease_and_release() {
         pid: std::process::id(),
         started: jiff::Timestamp::now(),
     };
-    let lease = kr_sim::lease(
-        &simctl,
-        &DeviceLocks::new(dir.path()),
-        &devices,
-        "default",
-        &holder,
-        Duration::from_secs(1),
-        Some(Duration::ZERO),
-    )
-    .unwrap();
+    let locks = DeviceLocks::new(dir.path());
+    let held = locks.try_hold(&devices[0], &holder).unwrap().unwrap();
+    let lease = held.boot(&simctl).unwrap();
     let udid = lease.udid().to_owned();
     assert_eq!(state_of(&simctl, &udid), "Booted");
 

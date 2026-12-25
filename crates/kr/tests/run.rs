@@ -654,6 +654,7 @@ fn holder() -> kr_resource::Holder {
         worktree: None,
         limits: None,
         progress: None,
+        wants: None,
     }
 }
 
@@ -2888,4 +2889,102 @@ fn changed_runs_keep_selection_and_quarantine_decisions_in_one_namespace() {
             1
         );
     }
+}
+
+// --- Waiting for a pool device (#110, ADR 0034) ---
+
+/// Leases the device `udid` for this test, as another task would.
+fn hold_device(s: &Sample, udid: &str) -> std::fs::File {
+    let sims = kr_sim::locks_dir(&s.state());
+    std::fs::create_dir_all(&sims).unwrap();
+    let file = std::fs::File::create(sims.join(format!("{udid}.lock"))).unwrap();
+    file.lock().unwrap();
+    file
+}
+
+/// The recordings, with everything on the first simulator recorded on the second too.
+fn on_both_devices() -> Vec<Recording> {
+    let gate = recordings("gate-default");
+    let mut recs = gate.clone();
+    recs.extend(
+        gate.iter()
+            .filter(|r| r.args.iter().any(|a| a.contains(UDID_1)))
+            .map(|r| {
+                let mut r = r.clone();
+                r.args = r.args.iter().map(|a| a.replace(UDID_1, UDID_2)).collect();
+                r
+            }),
+    );
+    recs
+}
+
+#[test]
+fn an_ipad_lane_that_waits_for_its_device_leaves_the_only_slot_to_the_iphone_lane() {
+    let s = Sample::new();
+    let recs = with_an_ipad(&s);
+    let ipad = hold_device(&s, UDID_2);
+    let child = s.spawn(&recs, &["run", "launch", "settings"]);
+    // `sim` is 1: this item could not run if the iPad lane kept the slot.
+    s.wait_for_event(0, |e| {
+        e["type"] == "item_end" && e["fields"]["item"] == "launch"
+    });
+    let waits: Vec<serde_json::Value> = s
+        .events()
+        .into_iter()
+        .filter(|e| e["type"] == "device_wait")
+        .collect();
+    assert_eq!(waits.len(), 1);
+    assert_eq!(waits[0]["fields"]["kind"], "iPad");
+    drop(ipad);
+    let (code, out) = wait_with_output(child);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("run: 2/2 PASS"), "{out}");
+}
+
+#[test]
+fn a_run_ends_without_waiting_for_a_device_it_no_longer_needs() {
+    let s = Sample::new();
+    // Never given back while the run goes on.
+    let _second = hold_device(&s, UDID_2);
+    let (code, out) = s.kr_env(
+        &on_both_devices(),
+        &["run", "launch", "settings"],
+        &[("KR_RESOURCES__SIM", "2")],
+    );
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("run: 2/2 PASS"), "{out}");
+    let events = s.events();
+    let leases = events.iter().filter(|e| e["type"] == "sim_leased").count();
+    assert_eq!(leases, 1);
+    for list in [
+        s.pool().aside(kr_resource::Resource::Sim).unwrap(),
+        s.pool()
+            .status(kr_resource::Resource::Sim, 2)
+            .unwrap()
+            .waiters,
+    ] {
+        assert!(list.is_empty(), "{list:?}");
+    }
+}
+
+#[test]
+fn a_run_uses_pool_devices_beyond_the_count_of_its_worktree() {
+    let s = Sample::new();
+    let config = s.home.path().join("repo/.kr.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("count = 2"));
+    std::fs::write(&config, text.replace("count = 2", "count = 1")).unwrap();
+    let _first = hold_device(&s, UDID_1);
+    let (code, out) = s.kr(&on_both_devices(), &["run", "settings"]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(
+        out.contains("PASS: settings (1 tests, KrSample-Verify-2, "),
+        "{out}"
+    );
+    let events = s.events();
+    let end = events.iter().find(|e| e["type"] == "item_end").unwrap();
+    assert_eq!(
+        end["fields"]["identity"]["device_type"], "iPhone 16 Pro",
+        "{end}"
+    );
 }

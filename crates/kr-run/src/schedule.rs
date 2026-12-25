@@ -75,15 +75,16 @@ pub fn lanes<I>(
 /// What the scheduler asks the executor to do. Each action ends with one [`Done`].
 #[derive(Debug)]
 pub enum Action<I> {
-    /// Queue for a `sim` slot.
+    /// Queue for a `sim` slot, and where devices are shared with others, for a device of
+    /// the lane's kind with it (ADR 0034).
     Take(LaneId),
-    /// Lease and boot a device of the lane's kind (the lane holds a slot).
+    /// Boot a device of the lane's kind (the lane holds a slot).
     Lease(LaneId),
     /// Run an item on the lane's device.
     Run(LaneId, I),
     /// Shut the device down and give it and the slot back; `ok` is false after an error.
     Release(LaneId, bool),
-    /// Give the slot back without having leased a device: nothing was left to do.
+    /// Give the slot back without having booted a device: nothing was left to do.
     GiveBack(LaneId),
 }
 
@@ -91,6 +92,11 @@ pub enum Action<I> {
 #[derive(Debug)]
 pub enum Done<O> {
     Taken(LaneId),
+    /// Not an end: the lane's `Take` goes on, but it waits for a device now and not for a
+    /// slot, so the next lane may queue.
+    SteppedAside(LaneId),
+    /// `Take` ended with nothing, after [`Executor::unneeded`].
+    GaveUp(LaneId),
     Leased(LaneId),
     /// An item ran; `None` when a stop signal ended it midway.
     Ran(LaneId, Option<O>),
@@ -112,6 +118,9 @@ pub trait Executor {
     /// The scheduler is about to run `item` on `lane`; `queue` is its kind's queue before
     /// the pick, `item` first. For the record only (ADR 0010).
     fn chose(&mut self, _lane: LaneId, _queue: &VecDeque<Self::Item>) {}
+    /// Nothing is left for `lane`, which still queues. Its `Take` may end with
+    /// [`Done::GaveUp`] now, or as before. May be called again until it ends.
+    fn unneeded(&mut self, _lane: LaneId) {}
 }
 
 pub trait Clock {
@@ -209,7 +218,10 @@ pub struct Outcome<I, O> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
+    /// For a slot.
     Waiting,
+    /// For a device; the next lane has queued.
+    Aside,
     Leasing,
     Running(Duration),
     Releasing,
@@ -254,6 +266,7 @@ pub fn drive<E: Executor>(
         match event {
             Done::Taken(lane) => {
                 d.timeline.lanes[lane].granted = Some(now);
+                let was_next = d.state[lane] == State::Waiting;
                 // Other lanes may have finished the work while this one waited.
                 if !d.has_work(lane) || d.exec.stopped() {
                     d.state[lane] = State::Releasing;
@@ -262,8 +275,17 @@ pub fn drive<E: Executor>(
                     d.state[lane] = State::Leasing;
                     d.exec.start(Action::Lease(lane));
                 }
-                d.queue_next();
+                if was_next {
+                    d.queue_next();
+                }
             }
+            Done::SteppedAside(lane) => {
+                if d.state[lane] == State::Waiting {
+                    d.state[lane] = State::Aside;
+                    d.queue_next();
+                }
+            }
+            Done::GaveUp(lane) => d.stop_queueing(lane),
             Done::Leased(lane) => d.next_item(lane),
             Done::Ran(lane, output) => {
                 if let State::Running(start) = d.state[lane] {
@@ -285,11 +307,7 @@ pub fn drive<E: Executor>(
                         d.state[lane] = State::Releasing;
                         d.exec.start(Action::Release(lane, false));
                     }
-                    State::Waiting => {
-                        d.state[lane] = State::Over;
-                        d.in_flight -= 1;
-                        d.queue_next();
-                    }
+                    State::Waiting | State::Aside => d.stop_queueing(lane),
                     State::Leasing | State::Releasing | State::Over => d.end(lane, now),
                 }
             }
@@ -362,6 +380,15 @@ impl<E: Executor> Driver<'_, E> {
             }
             queue.and_then(VecDeque::pop_front)
         };
+        if !self.has_work(lane) {
+            for other in 0..self.order.len() {
+                if self.order[other] == self.order[lane]
+                    && matches!(self.state[other], State::Waiting | State::Aside)
+                {
+                    self.exec.unneeded(other);
+                }
+            }
+        }
         match item {
             Some(item) => {
                 self.state[lane] = State::Running(self.clock.now());
@@ -371,6 +398,16 @@ impl<E: Executor> Driver<'_, E> {
                 self.state[lane] = State::Releasing;
                 self.exec.start(Action::Release(lane, true));
             }
+        }
+    }
+
+    /// Ends a lane that got nothing.
+    fn stop_queueing(&mut self, lane: LaneId) {
+        let was_next = self.state[lane] == State::Waiting;
+        self.state[lane] = State::Over;
+        self.in_flight -= 1;
+        if was_next {
+            self.queue_next();
         }
     }
 
@@ -573,6 +610,85 @@ mod tests {
         assert!(outcome.left.is_empty());
         assert_eq!(outcome.errors.len(), 1);
         assert_eq!(outcome.timeline.makespan(), Some(secs(15)));
+    }
+
+    /// Lane 0 finds no device for a long time: `Take` steps aside, and ends when the
+    /// device comes at `at`, or when the lane is not needed any more.
+    struct LateDevice {
+        inner: Virtual<u64>,
+        at: Duration,
+        gave_up: bool,
+    }
+
+    impl Executor for LateDevice {
+        type Item = u64;
+        type Output = u64;
+        fn start(&mut self, action: Action<u64>) {
+            match action {
+                Action::Take(0) => {
+                    self.inner.at(Duration::ZERO, Done::SteppedAside(0));
+                    self.inner.free -= 1;
+                    self.inner.at(self.at, Done::Taken(0));
+                }
+                a => self.inner.start(a),
+            }
+        }
+        fn wait(&mut self) -> Done<u64> {
+            self.inner.wait()
+        }
+        fn stopped(&self) -> bool {
+            false
+        }
+        fn unneeded(&mut self, lane: LaneId) {
+            assert_eq!(lane, 0);
+            if std::mem::replace(&mut self.gave_up, true) {
+                return;
+            }
+            self.inner
+                .pending
+                .retain(|(_, _, e)| !matches!(e, Done::Taken(0)));
+            self.inner.at(Duration::ZERO, Done::GaveUp(0));
+        }
+    }
+
+    fn with_late_device(
+        order: [&str; 3],
+        items: &[(&str, &[u64])],
+        at: u64,
+    ) -> (Outcome<u64, u64>, bool) {
+        let clock = VirtualClock::default();
+        let mut exec = LateDevice {
+            inner: Virtual::new(clock.clone(), 3, secs(0), |s| secs(*s)),
+            at: secs(at),
+            gave_up: false,
+        };
+        let lanes = Lanes {
+            order: order.map(str::to_owned).to_vec(),
+            queues: items
+                .iter()
+                .map(|(k, i)| (k.to_string(), i.iter().copied().collect()))
+                .collect(),
+        };
+        let outcome = drive(lanes, &mut exec, &clock);
+        (outcome, exec.gave_up)
+    }
+
+    #[test]
+    fn a_lane_that_waits_for_a_device_does_not_hold_up_the_next_lanes() {
+        let items: [(&str, &[u64]); 2] = [("iPad", &[7]), ("default", &[5, 5])];
+        let (outcome, _) = with_late_device(["iPad", "default", "default"], &items, 100);
+        assert_eq!(outcome.done, [5, 5, 7]);
+        assert_eq!(outcome.timeline.lanes[2].granted, Some(secs(0)));
+        assert_eq!(outcome.timeline.lanes[0].granted, Some(secs(100)));
+    }
+
+    #[test]
+    fn a_lane_still_waiting_when_nothing_is_left_for_it_gives_up() {
+        let (outcome, gave_up) = with_late_device(["default"; 3], &[("default", &[5, 5, 5])], 1000);
+        assert!(gave_up);
+        assert_eq!(outcome.done.len(), 3);
+        assert!(outcome.left.is_empty() && outcome.errors.is_empty());
+        assert_eq!(outcome.timeline.makespan(), Some(secs(10)));
     }
 
     #[test]

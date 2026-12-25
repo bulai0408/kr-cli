@@ -7,7 +7,7 @@ use clap::Args;
 use jiff::Timestamp;
 use kr_events::{Event, EventKind, EventLog};
 use kr_resource::hold::{Probe, SystemProbe, no_progress_for};
-use kr_resource::{Resource, Status, estimate_waits};
+use kr_resource::{Holder, Resource, Status, estimate_waits};
 use serde_json::{Value, json};
 
 use super::{human_duration, resource_parser};
@@ -37,7 +37,6 @@ pub fn run(ctx: &Ctx, args: QueueArgs) -> Result<ExitCode> {
     let runner = ctx.runner()?;
     let events = log.read_since(Timestamp::UNIX_EPOCH)?;
     let load_waits = load_waits(&events);
-    let device_waits = device_waits(&events);
     let hardware = if load_waits.iter().any(|e| {
         resources
             .iter()
@@ -51,11 +50,11 @@ pub fn run(ctx: &Ctx, args: QueueArgs) -> Result<ExitCode> {
     for res in resources {
         let status = pool.status(res, loaded.capacity(res, runner.as_ref())?)?;
         let mut v = view(&status, avg_hold(&log, res), now);
-        v["device_waiters"] = if res == Resource::Sim {
-            device_waits.iter().map(|e| device_waiter(e, now)).collect()
-        } else {
-            json!([])
-        };
+        v["device_waiters"] = pool
+            .aside(res)?
+            .iter()
+            .map(|w| device_waiter(&w.holder, now))
+            .collect();
         v["load_waiters"] = json!(
             load_waits
                 .iter()
@@ -120,44 +119,16 @@ fn load_waits(events: &[Event]) -> Vec<&Event> {
     waits
 }
 
-/// The waits for a pool device that still go on: each `device_wait` until the lease or the
-/// end of its task. Lanes of one run share a task name, so waits are counted off.
-fn device_waits(events: &[Event]) -> Vec<&Event> {
-    let mut pending: BTreeMap<_, Vec<&Event>> = BTreeMap::new();
-    for event in events {
-        let fields = &event.fields;
-        let key = (event.run_id, fields["task"].as_str().unwrap_or_default());
-        let ended = match event.kind {
-            EventKind::DeviceWait => {
-                pending.entry(key).or_default().push(event);
-                continue;
-            }
-            EventKind::SimLeased => fields["device_wait_ms"].as_u64() > Some(0),
-            // Given back without having run anything: the lease failed.
-            EventKind::SlotReleased => fields["resource"] == "sim" && fields["exit_code"].is_null(),
-            _ => false,
-        };
-        if ended && let Some(waits) = pending.get_mut(&key).filter(|w| !w.is_empty()) {
-            waits.remove(0);
-        }
-    }
-    let mut waits: Vec<&Event> = pending
-        .into_values()
-        .flatten()
-        .filter(|e| alive(e))
-        .collect();
-    waits.sort_by_key(|e| e.ts);
-    waits
-}
-
-fn device_waiter(wait: &Event, now: Timestamp) -> Value {
+/// A task that waits for a device and no longer for a slot (ADR 0034).
+fn device_waiter(holder: &Holder, now: Timestamp) -> Value {
+    let wants = holder.wants.as_ref();
     json!({
-        "project": wait.project,
-        "task": wait.fields["task"],
-        "pid": wait.fields["pid"],
-        "kind": wait.fields["kind"],
-        "device": wait.fields["device"],
-        "waited_seconds": since(now, wait.ts).as_secs(),
+        "project": holder.project,
+        "task": holder.task,
+        "pid": holder.pid,
+        "kind": wants.map(|w| &w.kind),
+        "device": wants.and_then(|w| w.only.as_ref()),
+        "waited_seconds": since(now, holder.started).as_secs(),
     })
 }
 

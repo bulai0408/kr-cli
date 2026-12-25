@@ -1,150 +1,254 @@
-//! Leasing a pool simulator for `kr pool lease` and the lanes of `kr run`: the wait for
-//! a free device, told to the user and recorded apart from the boot (#108).
+//! Leasing a pool simulator for `kr pool lease` and the lanes of `kr run`: what is asked
+//! of the pool, the wait for a free device (told to the user and recorded apart from the
+//! boot, #108), and the boot. [`crate::slots::take_with_device`] gets the device together
+//! with its `sim` slot (ADR 0034).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use jiff::Timestamp;
 use kr_events::{Event, EventKind, RunId};
-use kr_sim::{Busy, DeviceLocks, Lease, LeaseHolder, PoolDevice, Simctl};
+use kr_resource::Wants;
+use kr_sim::{DeviceLocks, HeldDevice, Lease, LeaseHolder, PoolDevice, Simctl};
 use serde_json::{Value, json};
 
-use crate::slots::Taken;
 use crate::{Ctx, Loaded};
 
-const POLL: Duration = Duration::from_secs(2);
+/// The task no longer needs the device it queues for (see [`Request::unneeded`]).
+#[derive(Debug)]
+pub struct Unneeded;
+
+impl std::fmt::Display for Unneeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the work was done before a simulator was free")
+    }
+}
+
+impl std::error::Error for Unneeded {}
 
 /// What a task asks of the pool: any device of a kind, or one device.
 pub struct Request<'a> {
-    pub kind: &'a str,
+    kind: &'a str,
     /// `{by, value}` as `kr pool lease` was called; `None` for a lane of `kr run`.
-    pub selection: Option<Value>,
+    selection: Option<Value>,
+    locks: &'a DeviceLocks,
+    candidates: Vec<&'a PoolDevice>,
+    /// Called when the task starts to wait for a device, and so no longer for a slot.
+    pub on_wait: Option<Box<dyn Fn() + Send + 'a>>,
+    /// Set from outside when the task should stop queueing; it then ends with
+    /// [`Unneeded`].
+    pub unneeded: Option<&'a AtomicBool>,
     announced: bool,
+    recorded: bool,
 }
 
 impl<'a> Request<'a> {
-    pub fn new(kind: &'a str, selection: Option<Value>) -> Self {
-        Self {
+    /// Fails if `pool` has no device that would do.
+    pub fn new(
+        kind: &'a str,
+        selection: Option<Value>,
+        pool: &'a [PoolDevice],
+        locks: &'a DeviceLocks,
+    ) -> Result<Self> {
+        let candidates = kr_sim::candidates(pool, kind);
+        if candidates.is_empty() {
+            bail!("the pool has no usable {kind} simulator; run `kr pool sync` and `kr doctor`");
+        }
+        Ok(Self {
             kind,
             selection,
+            locks,
+            candidates,
+            on_wait: None,
+            unneeded: None,
             announced: false,
+            recorded: false,
+        })
+    }
+
+    /// The one device that will do, if it was given by name or UDID.
+    fn exact(&self) -> Option<&'a PoolDevice> {
+        let by_kind = self.selection.as_ref().is_none_or(|s| s["by"] == "kind");
+        self.candidates.first().copied().filter(|_| !by_kind)
+    }
+
+    pub fn wants(&self) -> Wants {
+        Wants {
+            any_of: self
+                .candidates
+                .iter()
+                .filter_map(|d| d.udid.clone())
+                .collect(),
+            kind: self.kind.to_owned(),
+            only: self.exact().map(|d| d.name.clone()),
         }
     }
 
-    /// True if only one device, given by name or UDID, will do.
-    fn is_exact(&self) -> bool {
-        self.selection.as_ref().is_some_and(|s| s["by"] != "kind")
+    pub fn is_free(&self, udid: &str) -> bool {
+        self.locks.is_free(udid)
     }
 
-    /// Says once that every device that would do is taken, and by whom.
-    pub fn announce(&mut self, ctx: &Ctx, busy: &[Busy]) {
+    pub fn is_unneeded(&self) -> bool {
+        self.unneeded.is_some_and(|u| u.load(Ordering::Relaxed))
+    }
+
+    /// Reserves the device `udid`, one of the candidates, for `task` if it is free.
+    pub fn try_hold(
+        &self,
+        udid: &str,
+        project: Option<&str>,
+        task: &str,
+    ) -> Result<Option<HeldDevice>> {
+        let holder = LeaseHolder {
+            project: project.map(str::to_owned),
+            task: task.to_owned(),
+            pid: std::process::id(),
+            started: Timestamp::now(),
+        };
+        let device = self
+            .candidates
+            .iter()
+            .find(|d| d.udid.as_deref() == Some(udid));
+        match device {
+            Some(device) => self.locks.try_hold(device, &holder),
+            None => Ok(None),
+        }
+    }
+
+    /// The device `held` for this request after waiting `waited` for it.
+    pub fn granted(&self, held: HeldDevice, waited: Duration) -> Granted {
+        Granted {
+            held,
+            waited,
+            kind: self.kind.to_owned(),
+            candidates: self.candidates.len(),
+            selection: self.selection.clone(),
+        }
+    }
+
+    /// Tells the user and the event log, once each, that the task waits for a device
+    /// while a slot is free.
+    pub fn waits(&mut self, ctx: &Ctx, loaded: &Loaded, run_id: RunId, task: &str) -> Result<()> {
+        if self.recorded {
+            return Ok(());
+        }
+        self.recorded = true;
+        self.announce(ctx);
+        if let Some(on_wait) = &self.on_wait {
+            on_wait();
+        }
+        loaded.events().append(&Event::now(
+            run_id,
+            loaded.project(),
+            EventKind::DeviceWait,
+            json!({
+                "resource": "sim", "task": task, "pid": std::process::id(),
+                "kind": self.kind, "device": self.exact().map(|d| &d.name),
+                "candidates": self.candidates.len(),
+            }),
+        ))
+    }
+
+    /// Says at once that the one device asked for is taken, before the task queues.
+    pub fn announce_if_exact_is_taken(&mut self, ctx: &Ctx) {
+        let taken = |d: &PoolDevice| d.udid.as_deref().is_some_and(|u| !self.locks.is_free(u));
+        if self.exact().is_some_and(taken) {
+            self.announce(ctx);
+        }
+    }
+
+    /// Says once that no device that would do can be had now, and who has them.
+    fn announce(&mut self, ctx: &Ctx) {
         if self.announced {
             return;
         }
         self.announced = true;
-        let udid = |d: &PoolDevice| d.udid.clone().unwrap_or_else(|| "missing".to_owned());
-        let held_by = |h: &Option<LeaseHolder>| {
-            h.as_ref()
-                .map_or("unknown".to_owned(), |h| h.task.to_owned())
+        let udid = |d: &PoolDevice| d.udid.clone().unwrap_or_default();
+        let holder = |d: &PoolDevice| self.locks.holder(&udid(d));
+        // Free but not to be had: an earlier waiter takes it with the next slot.
+        let who = |d: &PoolDevice| {
+            holder(d).map_or_else(
+                || "an earlier waiter".to_owned(),
+                |h: LeaseHolder| h.task.clone(),
+            )
         };
         if ctx.json {
             let mut notice = json!({
                 "waiting": "pool_device", "kind": self.kind, "selection": self.selection,
             });
-            if let (true, [(device, holder)]) = (self.is_exact(), busy) {
-                notice["device"] = json!(device.name);
-                notice["udid"] = json!(udid(device));
-                notice["holder"] = json!(holder);
+            if let Some(d) = self.exact() {
+                notice["device"] = json!(d.name);
+                notice["udid"] = json!(udid(d));
+                notice["holder"] = json!(holder(d));
             } else {
-                notice["devices"] = busy
+                notice["devices"] = self
+                    .candidates
                     .iter()
-                    .map(|(d, h)| json!({ "device": d.name, "udid": udid(d), "holder": h }))
+                    .map(|d| json!({ "device": d.name, "udid": udid(d), "holder": holder(d) }))
                     .collect();
             }
             eprintln!("{notice}");
-        } else if let (true, [(device, holder)]) = (self.is_exact(), busy) {
+        } else if let Some(d) = self.exact() {
             eprintln!(
                 "waiting for pool device {} ({}): held by {}; only this device was requested (see `kr queue sim`)",
-                device.name,
-                udid(device),
-                held_by(holder)
+                d.name,
+                udid(d),
+                who(d)
             );
         } else {
-            let who: Vec<String> = busy
+            let taken: Vec<String> = self
+                .candidates
                 .iter()
-                .map(|(d, h)| format!("{} by {}", d.name, held_by(h)))
+                .map(|d| format!("{} by {}", d.name, who(d)))
                 .collect();
             eprintln!(
                 "waiting for a `{}` pool device: all {} are taken ({}) (see `kr queue sim`)",
                 self.kind,
-                busy.len(),
-                who.join("; ")
+                taken.len(),
+                taken.join("; ")
             );
         }
     }
 }
 
-/// Leases and boots a device of `pool` for the task that holds `taken`. A wait for the
-/// device is announced and written as `device_wait` when it starts; `sim_leased` has
-/// how long it took, next to the boot.
-#[allow(clippy::too_many_arguments)]
-pub fn lease<'a>(
-    ctx: &Ctx,
-    loaded: &Loaded,
-    run_id: RunId,
-    simctl: &'a Simctl<'a>,
-    locks: &DeviceLocks,
-    pool: &[PoolDevice],
-    mut request: Request,
-    taken: &Taken,
-) -> Result<Lease<'a>> {
-    let holder = LeaseHolder {
-        project: loaded.project().map(str::to_owned),
-        task: taken.task.clone(),
-        pid: std::process::id(),
-        started: Timestamp::now(),
-    };
-    let log = loaded.events();
-    let slot = taken.slot.index();
-    let candidates = kr_sim::candidates(pool, request.kind).len();
-    let mut waiting = false;
-    let kind = request.kind;
-    let lease =
-        kr_sim::lease_with_wait_notice(simctl, locks, pool, kind, &holder, POLL, None, |busy| {
-            if waiting {
-                return;
-            }
-            waiting = true;
-            request.announce(ctx, busy);
-            let device = busy.first().filter(|_| request.is_exact());
-            let event = Event::now(
-                run_id,
-                loaded.project(),
-                EventKind::DeviceWait,
-                json!({
-                    "resource": "sim", "task": taken.task, "pid": holder.pid,
-                    "kind": kind, "device": device.map(|(d, _)| &d.name),
-                    "candidates": candidates,
-                }),
-            );
-            if let Err(e) = log.append(&event) {
-                tracing::warn!("cannot record the wait for a device: {e:#}");
-            }
-        })?;
-    let mut fields = json!({
-        "device": lease.name(), "udid": lease.udid(), "kind": kind, "task": taken.task,
-        "slot": slot, "candidates": candidates,
-        "device_wait_ms": lease.waited().as_millis() as u64,
-        "boot_ms": lease.boot().as_millis() as u64,
-    });
-    if let Some(selection) = &request.selection {
-        fields["selection"] = selection.clone();
+/// A device reserved together with a `sim` slot, not booted yet. Dropping it frees the
+/// device untouched.
+#[derive(Debug)]
+pub struct Granted {
+    held: HeldDevice,
+    waited: Duration,
+    kind: String,
+    candidates: usize,
+    selection: Option<Value>,
+}
+
+impl Granted {
+    /// Boots the device for `task` in `slot` and records the lease.
+    pub fn boot<'s>(
+        self,
+        loaded: &Loaded,
+        run_id: RunId,
+        simctl: &'s Simctl<'s>,
+        task: &str,
+        slot: u32,
+    ) -> Result<Lease<'s>> {
+        let lease = self.held.boot(simctl)?;
+        let mut fields = json!({
+            "device": lease.name(), "udid": lease.udid(), "kind": self.kind, "task": task,
+            "slot": slot, "candidates": self.candidates,
+            "device_wait_ms": self.waited.as_millis() as u64,
+            "boot_ms": lease.boot().as_millis() as u64,
+        });
+        if let Some(selection) = self.selection {
+            fields["selection"] = selection;
+        }
+        loaded.events().append(&Event::now(
+            run_id,
+            loaded.project(),
+            EventKind::SimLeased,
+            fields,
+        ))?;
+        Ok(lease)
     }
-    log.append(&Event::now(
-        run_id,
-        loaded.project(),
-        EventKind::SimLeased,
-        fields,
-    ))?;
-    Ok(lease)
 }

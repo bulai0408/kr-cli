@@ -162,6 +162,71 @@ pub fn plan(
     Ok(out)
 }
 
+/// [`plan`] plus the pool devices beyond `count` that already exist and are what the
+/// project wants: same name pattern, runtime and device type. Another worktree with a
+/// higher `count` made them, and a lease may use them too (ADR 0034). `count` only says
+/// how many [`sync`] creates.
+pub fn existing_and_planned(
+    project: &ProjectConfig,
+    runtimes: &[Runtime],
+    devices: &SimDevices,
+) -> Result<Vec<PoolDevice>> {
+    let mut out = plan(project, runtimes, devices)?;
+    for (kind_name, kind) in &project.simulators.devices {
+        // The runtime and its ID as planned; `count` is at least 1.
+        let Some((runtime, rt)) = out
+            .iter()
+            .find(|d| d.kind == *kind_name)
+            .map(|d| (d.runtime.clone(), d.runtime_id.clone()))
+            .and_then(|(name, id)| {
+                Some((
+                    name,
+                    runtimes
+                        .iter()
+                        .find(|r| Some(&r.identifier) == id.as_ref())?,
+                ))
+            })
+        else {
+            continue;
+        };
+        let mut more: Vec<(u32, PoolDevice)> = devices
+            .devices
+            .get(&rt.identifier)
+            .into_iter()
+            .flatten()
+            .filter(|d| d.is_available)
+            .filter(|d| {
+                rt.supported_device_types.iter().any(|t| {
+                    t.identifier == d.device_type_identifier && t.matches(&kind.device_type)
+                })
+            })
+            .filter_map(|d| {
+                let n = project.device_number(kind_name, &d.name)?;
+                (n > kind.count).then(|| {
+                    let device = PoolDevice {
+                        kind: kind_name.clone(),
+                        name: d.name.clone(),
+                        device_type: kind.device_type.clone(),
+                        runtime: runtime.clone(),
+                        runtime_id: Some(rt.identifier.clone()),
+                        udid: Some(d.udid.clone()),
+                        state: Some(d.state.clone()),
+                        issue: None,
+                    };
+                    (n, device)
+                })
+            })
+            .collect();
+        more.sort_by_key(|(n, _)| *n);
+        let after = out
+            .iter()
+            .rposition(|d| d.kind == *kind_name)
+            .map_or(0, |i| i + 1);
+        out.splice(after..after, more.into_iter().map(|(_, d)| d));
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct SyncReport {
     pub created: Vec<String>,
@@ -223,6 +288,31 @@ impl DeviceLocks {
         self.dir.join(format!("{udid}.lock"))
     }
 
+    /// Reserves `device`, which must exist, if nobody else has it. Never waits.
+    pub fn try_hold(
+        &self,
+        device: &PoolDevice,
+        holder: &LeaseHolder,
+    ) -> Result<Option<HeldDevice>> {
+        let udid = device
+            .udid
+            .clone()
+            .with_context(|| format!("{} does not exist; run `kr pool sync`", device.name))?;
+        Ok(self.try_lock(&udid, holder)?.map(|lock| HeldDevice {
+            device: device.clone(),
+            udid,
+            lock: Some(lock),
+        }))
+    }
+
+    /// True if nobody has the device now.
+    pub fn is_free(&self, udid: &str) -> bool {
+        // Shared, so that waiters looking at the same time do not see each other.
+        File::open(self.path(udid)).map_or(true, |f| {
+            !matches!(f.try_lock_shared(), Err(TryLockError::WouldBlock))
+        })
+    }
+
     fn try_lock(&self, udid: &str, holder: &LeaseHolder) -> Result<Option<File>> {
         std::fs::create_dir_all(&self.dir)?;
         let path = self.path(udid);
@@ -249,11 +339,45 @@ impl DeviceLocks {
     /// The current holder of a device, if it is leased.
     pub fn holder(&self, udid: &str) -> Option<LeaseHolder> {
         let path = self.path(udid);
-        let file = File::open(&path).ok()?;
-        if !matches!(file.try_lock(), Err(TryLockError::WouldBlock)) {
+        if self.is_free(udid) {
             return None;
         }
         serde_json::from_slice(&std::fs::read(&path).ok()?).ok()
+    }
+}
+
+/// A pool device reserved for one task and not touched yet. Dropping it frees the device.
+#[derive(Debug)]
+pub struct HeldDevice {
+    device: PoolDevice,
+    udid: String,
+    lock: Option<File>,
+}
+
+impl HeldDevice {
+    /// Shuts the device down (a crashed holder may have left it running), then boots it.
+    /// If that fails, the device is shut down and freed.
+    pub fn boot<'a>(mut self, simctl: &'a Simctl<'a>) -> Result<Lease<'a>> {
+        let booting = Instant::now();
+        let mut lease = Lease {
+            simctl,
+            device: self.device.clone(),
+            udid: self.udid.clone(),
+            lock: self.lock.take(),
+            boot: Duration::ZERO,
+        };
+        simctl.shutdown(&lease.udid)?;
+        simctl.boot(&lease.udid)?;
+        lease.boot = booting.elapsed();
+        Ok(lease)
+    }
+}
+
+impl Drop for HeldDevice {
+    fn drop(&mut self) {
+        if let Some(lock) = self.lock.take() {
+            let _ = lock.set_len(0);
+        }
     }
 }
 
@@ -263,18 +387,11 @@ pub struct Lease<'a> {
     device: PoolDevice,
     udid: String,
     lock: Option<File>,
-    waited: Duration,
     boot: Duration,
 }
 
 impl Lease<'_> {
-    /// How long every candidate was taken before this one was free; zero if one was
-    /// free at once.
-    pub fn waited(&self) -> Duration {
-        self.waited
-    }
-
-    /// How long the shutdown and the boot took, without the wait for the device.
+    /// How long the shutdown and the boot took, without any wait.
     pub fn boot(&self) -> Duration {
         self.boot
     }
@@ -310,83 +427,11 @@ impl Drop for Lease<'_> {
     }
 }
 
-/// Leases a device of `kind` from `pool`: the first one whose lock is free. Shuts it
-/// down first (a crashed holder may have left it running), then boots it. Polls every
-/// `poll` while all are taken; gives up after `wait` if given.
-pub fn lease<'a>(
-    simctl: &'a Simctl<'a>,
-    locks: &DeviceLocks,
-    pool: &[PoolDevice],
-    kind: &str,
-    holder: &LeaseHolder,
-    poll: Duration,
-    wait: Option<Duration>,
-) -> Result<Lease<'a>> {
-    lease_with_wait_notice(simctl, locks, pool, kind, holder, poll, wait, |_| {})
-}
-
-/// A candidate someone else leases, and who (if its lock file says).
-pub type Busy<'p> = (&'p PoolDevice, Option<LeaseHolder>);
-
 /// The devices of `pool` a lease of `kind` can take.
 pub fn candidates<'p>(pool: &'p [PoolDevice], kind: &str) -> Vec<&'p PoolDevice> {
     pool.iter()
         .filter(|d| d.kind == kind && d.udid.is_some() && d.issue.is_none())
         .collect()
-}
-
-/// Like [`lease`]. Calls `notice` with all candidates each time it finds them all taken.
-#[allow(clippy::too_many_arguments)]
-pub fn lease_with_wait_notice<'a>(
-    simctl: &'a Simctl<'a>,
-    locks: &DeviceLocks,
-    pool: &[PoolDevice],
-    kind: &str,
-    holder: &LeaseHolder,
-    poll: Duration,
-    wait: Option<Duration>,
-    mut notice: impl FnMut(&[Busy<'_>]),
-) -> Result<Lease<'a>> {
-    let candidates = candidates(pool, kind);
-    if candidates.is_empty() {
-        bail!("the pool has no usable {kind} simulator; run `kr pool sync` and `kr doctor`");
-    }
-    let start = Instant::now();
-    let mut waited = Duration::ZERO;
-    loop {
-        for device in &candidates {
-            let udid = device.udid.as_deref().expect("filtered above");
-            if let Some(lock) = locks.try_lock(udid, holder)? {
-                let booting = Instant::now();
-                let mut lease = Lease {
-                    simctl,
-                    device: (*device).clone(),
-                    udid: udid.to_owned(),
-                    lock: Some(lock),
-                    waited,
-                    boot: Duration::ZERO,
-                };
-                simctl.shutdown(udid)?;
-                simctl.boot(udid)?;
-                lease.boot = booting.elapsed();
-                return Ok(lease);
-            }
-        }
-        let busy: Vec<Busy> = candidates
-            .iter()
-            .map(|d| (*d, d.udid.as_deref().and_then(|u| locks.holder(u))))
-            .collect();
-        notice(&busy);
-        if wait.is_some_and(|w| start.elapsed() >= w) {
-            bail!(
-                "no free {kind} simulator after {:?}; all {} are leased",
-                start.elapsed(),
-                candidates.len()
-            );
-        }
-        std::thread::sleep(poll);
-        waited = start.elapsed();
-    }
 }
 
 /// `<state>/sims`.
