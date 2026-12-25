@@ -126,6 +126,17 @@ impl Machine {
         serde_json::from_slice(&out.stdout).unwrap()
     }
 
+    /// The holder of resource number `res` in `kr queue`, once kr has recorded its command.
+    /// The command itself can be a little ahead of that (#116).
+    fn running(&self, res: usize) -> serde_json::Value {
+        let mut held = serde_json::Value::Null;
+        wait_until(Duration::from_secs(10), || {
+            held = self.queue_json()["resources"][res]["holders"][0].clone();
+            held["child_pid"].is_i64()
+        });
+        held
+    }
+
     fn events(&self) -> Vec<serde_json::Value> {
         let dir = self.dir.path().join("state/events");
         let mut all = Vec::new();
@@ -356,9 +367,7 @@ fn slot_is_free_once_a_killed_holder_and_its_command_are_gone() {
     let m = Machine::new();
     let holder = m.lock("build", 1, "echo started >> \"$LOG\"; sleep 30");
     m.wait_for_line("started");
-    let pgid = m.queue_json()["resources"][0]["holders"][0]["child_pid"]
-        .as_i64()
-        .unwrap();
+    let pgid = m.running(0)["child_pid"].as_i64().unwrap();
 
     kill9(holder);
     kill_group(pgid);
@@ -380,9 +389,7 @@ fn slot_stays_held_while_a_killed_holders_command_still_runs() {
     let m = Machine::new();
     let holder = m.lock("build", 1, "echo started >> \"$LOG\"; sleep 30");
     m.wait_for_line("started");
-    let pgid = m.queue_json()["resources"][0]["holders"][0]["child_pid"]
-        .as_i64()
-        .unwrap();
+    let pgid = m.running(0)["child_pid"].as_i64().unwrap();
     kill9(holder);
 
     let mut next = m.lock("build", 1, "echo next >> \"$LOG\"");
@@ -407,6 +414,123 @@ fn nested_lock_in_the_holders_command_runs_without_queueing() {
     let outer = m.lock("build", 1, &inner);
     assert_eq!(finish(outer, Duration::from_secs(10)), 0);
     assert_eq!(m.lines(), ["inner"]);
+}
+
+#[test]
+fn a_nested_lock_knows_its_ancestor_whatever_is_in_the_lock_file() {
+    // #150: the record was in the lock file, which was emptied before each rewrite. A
+    // nested kr that looked just then queued behind its own ancestor and waited for good.
+    let m = Machine::new();
+    let kr = env!("CARGO_BIN_EXE_kr");
+    let outer = lock_with(
+        &m,
+        "build",
+        "outer",
+        &["--max-hold", "10s"],
+        &format!(
+            ": > \"$KR_STATE_DIR/resources/build/slot-1.lock\"; {kr} lock build -- sh -c 'echo inner >> \"$LOG\"'"
+        ),
+    );
+    let (code, stderr) = finish_with_stderr(outer, Duration::from_secs(30));
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(m.lines(), ["inner"]);
+    assert!(m.events().iter().all(|e| e["type"] != "reentry_denied"));
+}
+
+#[test]
+fn a_nested_lock_that_cannot_read_who_holds_its_slot_fails_and_does_not_queue() {
+    // Here this test is the ancestor that holds the slot.
+    let m = Machine::new();
+    let resources = m.dir.path().join("state/resources");
+    let pool = kr_resource::Pool::new(&resources);
+    let holder = kr_resource::Holder {
+        project: None,
+        task: "outer".into(),
+        pid: std::process::id(),
+        child_pid: None,
+        child_started: None,
+        started: jiff::Timestamp::now(),
+        worktree: None,
+        limits: None,
+        progress: None,
+        wants: None,
+    };
+    let slot = pool.try_acquire(kr_resource::Resource::Build, 1, &holder);
+    let _slot = slot.unwrap().unwrap();
+    let nested = || {
+        let child = m
+            .kr()
+            .args(["lock", "build", "--", "true"])
+            .env("KR_HELD", "build:1")
+            .env("KR_RESOURCES__BUILD", "1")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        finish_with_stderr(child, Duration::from_secs(20))
+    };
+    let (code, stderr) = nested();
+    assert_eq!(code, 0, "{stderr}");
+
+    let record = resources.join("build/slot-1.json");
+    std::fs::remove_file(&record).unwrap();
+    std::fs::create_dir(&record).unwrap();
+    let (code, stderr) = nested();
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("slot-1.json"), "{stderr}");
+}
+
+#[test]
+fn a_damaged_record_that_nobody_holds_does_not_stop_the_next_command() {
+    let m = Machine::new();
+    let build = m.dir.path().join("state/resources/build");
+    std::fs::create_dir_all(&build).unwrap();
+    std::fs::write(build.join("slot-1.lock"), "").unwrap();
+    std::fs::write(build.join("slot-1.json"), "").unwrap();
+    let queue = m.queue_json();
+    assert_eq!(queue["resources"][0]["holders"], serde_json::json!([]));
+    let next = m.lock("build", 1, "echo next >> \"$LOG\"");
+    assert_eq!(finish(next, Duration::from_secs(20)), 0);
+    assert_eq!(m.lines(), ["next"]);
+}
+
+#[test]
+fn a_record_that_cannot_be_written_does_not_make_kr_leave_its_command() {
+    // On a full disk kr failed and gave the slot to the next one while its command ran.
+    let m = Machine::new();
+    // Its processes come and go, so kr writes its progress every 5 s. It ends after 60 s
+    // should this test fail.
+    let mut holder = lock_with(
+        &m,
+        "light",
+        "busy",
+        &[],
+        "n=0; while [ ! -e \"$LOG.go\" ] && [ $n -lt 300 ]; do sleep 0.2; n=$((n+1)); done; exit 7",
+    );
+    let command = m.running(2)["child_pid"].clone();
+    let light = m.dir.path().join("state/resources/light");
+    let record = || std::fs::read_to_string(light.join("slot-1.json")).unwrap();
+    // Where kr writes a new record is something that cannot be written to.
+    let in_the_way = light.join("slot-1.json.tmp");
+    wait_until(Duration::from_secs(5), || {
+        std::fs::create_dir(&in_the_way).is_ok()
+    });
+    let old = record();
+    let mut next = m.lock("light", 1, "echo next >> \"$LOG\"");
+    std::thread::sleep(Duration::from_secs(12));
+    assert!(holder.try_wait().unwrap().is_none(), "kr left its command");
+    assert!(next.try_wait().unwrap().is_none(), "two have the slot");
+    assert_eq!(m.running(2)["child_pid"], command);
+    assert_eq!(record(), old);
+
+    std::fs::remove_dir(&in_the_way).unwrap();
+    wait_until(Duration::from_secs(15), || record() != old);
+    m.release();
+    let (code, stderr) = finish_with_stderr(holder, Duration::from_secs(20));
+    assert_eq!(code, 7, "{stderr}");
+    assert_eq!(stderr.matches("warning: ").count(), 1, "{stderr}");
+    assert!(stderr.contains("slot-1.json.tmp"), "{stderr}");
+    assert_eq!(finish(next, Duration::from_secs(20)), 0);
+    assert_eq!(m.lines(), ["next"]);
 }
 
 #[test]
@@ -719,9 +843,7 @@ fn with_the_bridge_on_a_killed_kr_leaves_a_stale_lock_the_next_kr_takes_over() {
     let m = Machine::new();
     let holder = bridged(&m, "build", "echo started >> \"$LOG\"; sleep 30");
     m.wait_for_line("started");
-    let pgid = m.queue_json()["resources"][0]["holders"][0]["child_pid"]
-        .as_i64()
-        .unwrap();
+    let pgid = m.running(0)["child_pid"].as_i64().unwrap();
     kill9(holder);
     kill_group(pgid);
     assert!(
@@ -768,9 +890,7 @@ fn with_the_bridge_on_the_owner_names_the_running_command_so_a_killed_kr_is_not_
     let lock = m.dir.path().join("native-build.lock");
     let holder = bridged(&m, "build", "echo started >> \"$LOG\"; sleep 30");
     m.wait_for_line("started");
-    let pgid = m.queue_json()["resources"][0]["holders"][0]["child_pid"]
-        .as_i64()
-        .unwrap();
+    let pgid = m.running(0)["child_pid"].as_i64().unwrap();
     let owner_pid = |lock: &std::path::Path| -> i64 {
         std::fs::read_to_string(lock.join("owner"))
             .unwrap()
@@ -1136,7 +1256,7 @@ fn a_holder_whose_processes_use_no_cpu_is_ended_after_the_configured_stall_limit
         .spawn()
         .unwrap();
     m.wait_for_line("started");
-    let held = m.queue_json()["resources"][2]["holders"][0].clone();
+    let held = m.running(2);
     let pgid = held["child_pid"].as_i64().unwrap();
     assert_eq!(held["max_hold_seconds"], 90 * 60, "light's default: {held}");
     let waiter = m.lock("light", 1, "echo next >> \"$LOG\"");
@@ -1350,7 +1470,7 @@ fn a_waiter_ends_a_stuck_orphan_whose_kr_is_gone_and_takes_the_slot() {
         "echo started >> \"$LOG\"; sleep 60",
     );
     m.wait_for_line("started");
-    let held = m.queue_json()["resources"][0]["holders"][0].clone();
+    let held = m.running(0);
     let pgid = held["child_pid"].as_i64().unwrap();
     kill9(holder);
     assert!(group_alive(pgid));
@@ -1454,9 +1574,7 @@ fn a_waiter_leaves_alone_a_group_that_got_the_id_of_a_dead_orphan() {
     );
     m.wait_for_line("started");
     std::thread::sleep(Duration::from_millis(300));
-    let pgid = m.queue_json()["resources"][2]["holders"][0]["child_pid"]
-        .as_i64()
-        .unwrap();
+    let pgid = m.running(2)["child_pid"].as_i64().unwrap();
     kill9(holder);
     kill_group(pgid);
     let mut unrelated = Command::new("sleep")
@@ -1465,7 +1583,7 @@ fn a_waiter_leaves_alone_a_group_that_got_the_id_of_a_dead_orphan() {
         .spawn()
         .unwrap();
     std::thread::sleep(Duration::from_millis(200));
-    let slot = m.dir.path().join("state/resources/light/slot-1.lock");
+    let slot = m.dir.path().join("state/resources/light/slot-1.json");
     let mut record: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&slot).unwrap()).unwrap();
     assert!(record["child_started"].is_u64(), "{record}");

@@ -955,7 +955,7 @@ fn a_sigterm_stops_the_run_like_sigint_and_starts_no_new_item() {
             .iter()
             .any(|e| e["type"] == "slot_released" && e["fields"]["resource"] == "sim")
     );
-    assert!(!s.pool().is_held(kr_resource::Resource::Sim, 1));
+    assert!(!s.pool().is_held(kr_resource::Resource::Sim, 1).unwrap());
 }
 
 /// Runs `kr run settings` with a cached build while this test holds the only sim
@@ -2576,7 +2576,7 @@ fn preparation_interruption_cleans_up_and_returns_unverified() {
         let out: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(out["items"][0]["tests"]["unverified"], 1);
         assert_eq!(out["items"][0]["preparation"][0]["cleanup"], "passed");
-        assert!(!s.pool().is_held(kr_resource::Resource::Sim, 1));
+        assert!(!s.pool().is_held(kr_resource::Resource::Sim, 1).unwrap());
     }
 }
 
@@ -3495,7 +3495,7 @@ fn an_item_whose_lane_panics_fails_the_run_instead_of_vanishing() {
     assert_eq!(end["fields"]["passed"], 1);
     assert_eq!(end["fields"]["total"], 2);
     assert!(!events.iter().any(|e| e["type"] == "decision_point"));
-    assert!(!s.pool().is_held(kr_resource::Resource::Sim, 1));
+    assert!(!s.pool().is_held(kr_resource::Resource::Sim, 1).unwrap());
 }
 
 #[test]
