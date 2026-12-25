@@ -1,5 +1,5 @@
 #!/bin/bash
-# 提交前的检查：
+# 提交前的检查。本机和 CI 都跑这一份：
 #   scripts/check.sh                                  依次跑 fmt、clippy、test
 #   scripts/check.sh fmt | clippy | test              只跑一项
 #   scripts/check.sh test -p kr --test lock <用例名>  test 后面的参数原样交给 cargo test
