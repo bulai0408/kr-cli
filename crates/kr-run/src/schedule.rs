@@ -280,8 +280,10 @@ pub struct Run<I, O> {
     next: LaneId,
     /// Lanes that have not ended.
     in_flight: usize,
-    /// Lanes the run may use at once.
+    /// Slots the run may have at once.
     most: usize,
+    /// Slots the run has: taken and not given back, whatever their lanes do.
+    slots: usize,
     /// Set after a lane failed: what failed on one device may fail on the next one too, so
     /// no more lanes are added.
     failed: bool,
@@ -310,6 +312,7 @@ impl<I: Clone, O> Run<I, O> {
             next: 0,
             in_flight: 0,
             most: 0,
+            slots: 0,
             failed: false,
             owed: 0,
             done: Vec::new(),
@@ -346,6 +349,7 @@ impl<I: Clone, O> Run<I, O> {
     ) {
         match event {
             Done::Taken(lane) => {
+                self.slots += 1;
                 self.timeline.lanes[lane].granted = Some(now);
                 let was_next = self.state[lane] == State::Waiting;
                 // What it looked for may be what just failed another lane.
@@ -452,37 +456,36 @@ impl<I: Clone, O> Run<I, O> {
     /// Adds a lane if the run may have more and there is work for it, and sees to it that
     /// what is left does not depend on extra lanes alone.
     fn spread(&mut self, exec: &mut impl Executor<Item = I, Output = O>, now: Duration) {
-        let holds = |s: &State| matches!(s, State::Leasing | State::Running(_));
-        let queues = |s: &State| matches!(s, State::Waiting | State::Aside);
+        let has = |of: fn(&State) -> bool| self.state.iter().any(of);
+        let going = has(|s| matches!(s, State::Leasing | State::Running(_)));
+        let queues = has(|s| matches!(s, State::Waiting | State::Aside));
         let looks = self.state.iter().position(|s| *s == State::Looking);
-        let holding = self.state.iter().filter(|s| holds(s)).count();
         let leasing = self.state.iter().filter(|s| **s == State::Leasing);
-        let leasing = leasing.count();
-        let may_grow = holding < self.most && !self.failed;
-        // Extra lanes are for the kind of the lane that found the work.
+        // Those that boot take one item each. Extra lanes are for the kind of the lane that
+        // found the work.
         let work = self.order.first().and_then(|kind| self.queues.get(kind));
-        let work = work.map_or(0, VecDeque::len);
-        // Those that boot take one item each.
-        if work <= leasing || exec.stopped() || (looks.is_some() && !may_grow && self.owed == 0) {
-            if let Some(lane) = looks {
+        let work = work.map_or(0, VecDeque::len) > leasing.count() && !exec.stopped();
+        if work && !going && !queues && self.owed > 0 && self.has_room() {
+            // Whoever waited has had its turn: queue again, as at the start.
+            self.owed -= 1;
+            let lane = self.add_lane(State::Waiting);
+            self.timeline.lanes[lane].requested = Some(now);
+            exec.start(Action::Take(lane));
+        } else if let Some(lane) = looks {
+            if !work || !going || self.failed {
                 exec.unneeded(lane);
             }
-            return;
-        }
-        if holding == 0 && !self.state.iter().any(queues) {
-            if self.owed > 0 {
-                // Whoever waited has had its turn: queue again, as at the start.
-                self.owed -= 1;
-                let lane = self.add_lane(State::Waiting);
-                self.timeline.lanes[lane].requested = Some(now);
-                exec.start(Action::Take(lane));
-            } else if let Some(lane) = looks {
-                exec.unneeded(lane);
-            }
-        } else if looks.is_none() && holding > 0 && may_grow {
+        } else if work && going && !self.failed && self.has_room() {
             let lane = self.add_lane(State::Looking);
             exec.start(Action::TakeSpare(lane));
         }
+    }
+
+    /// Whether one more lane may ask for a slot: with it and with all that may get one before
+    /// it, the run has no more slots than it may use. A slot counts until it is given back.
+    fn has_room(&self) -> bool {
+        let asks = |s: &&State| matches!(s, State::Waiting | State::Aside | State::Looking);
+        self.slots + self.state.iter().filter(asks).count() < self.most
     }
 
     fn add_lane(&mut self, state: State) -> LaneId {
@@ -571,7 +574,9 @@ impl<I: Clone, O> Run<I, O> {
         }
     }
 
+    /// Ends a lane that has given its slot back.
     fn end(&mut self, lane: LaneId, now: Duration) {
+        self.slots -= 1;
         self.timeline.lanes[lane].ended = Some(now);
         self.state[lane] = State::Over;
         self.in_flight -= 1;
@@ -1095,6 +1100,45 @@ mod tests {
     }
 
     #[test]
+    fn a_lane_does_not_yield_while_the_others_only_boot() {
+        // Lane 1 takes 100 s to boot; lane 0 ends its first item at 25.
+        struct SlowBoot(Spread);
+        impl Executor for SlowBoot {
+            type Item = u64;
+            type Output = u64;
+            fn start(&mut self, action: Action<u64>) {
+                match action {
+                    Action::Lease(1) => self.0.inner.at(secs(100), Done::Leased(1)),
+                    action => self.0.start(action),
+                }
+            }
+            fn wait(&mut self) -> Done<u64, u64> {
+                self.0.wait()
+            }
+            fn stopped(&self) -> bool {
+                false
+            }
+            fn unneeded(&mut self, lane: LaneId) {
+                self.0.unneeded(lane);
+            }
+            fn wanted(&mut self, lane: LaneId) -> bool {
+                self.0.wanted(lane)
+            }
+        }
+        let mut exec = SlowBoot(spread(2, &[20, 30, 60, 5], 2));
+        exec.0.wanted_from = Some(10);
+        let lanes = Lanes {
+            order: vec!["default".into()],
+            queues: BTreeMap::from([("default".to_owned(), VecDeque::from([0]))]),
+        };
+        let clock = exec.0.inner.clock.clone();
+        let outcome = drive(lanes, &mut exec, &clock);
+        // At 25 and 55 lane 1 may still fail to boot; at 115 it runs.
+        assert_eq!(exec.0.yields, []);
+        assert_eq!(outcome.done, [20, 30, 5, 60]);
+    }
+
+    #[test]
     fn a_lane_with_nothing_left_to_do_ends_without_yielding() {
         let mut exec = spread(2, &[20, 60], 2);
         exec.wanted_from = Some(0);
@@ -1188,5 +1232,168 @@ mod tests {
         assert_eq!(exec.0.takes.len(), 2, "it queues again");
         assert_eq!(outcome.done, [20, 5, 5]);
         assert!(outcome.left.is_empty());
+    }
+
+    /// Does everything the scheduler asks for in any order, and lets anything fail.
+    struct Chaos {
+        dice: u64,
+        /// Asked for a slot and not got one yet.
+        asks: Vec<LaneId>,
+        /// Actions under way that end some time.
+        doing: Vec<Action<u64>>,
+        /// Ends nobody has heard of yet.
+        ends: VecDeque<Done<u64, u64>>,
+        /// Slots taken and not given back, as whoever counts lock files sees it.
+        held: usize,
+        most: usize,
+        failing: bool,
+        failed: usize,
+        takes: usize,
+        yields: usize,
+        stopped: bool,
+        steps: usize,
+    }
+
+    impl Chaos {
+        fn below(&mut self, n: usize) -> usize {
+            // SplitMix64.
+            self.dice = self.dice.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.dice;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) % n as u64) as usize
+        }
+
+        fn fails(&mut self) -> bool {
+            let fails = self.failing && self.below(6) == 0;
+            self.failed += usize::from(fails);
+            fails
+        }
+
+        /// Something happens: a lane gets its slot, or an action ends.
+        fn happen(&mut self) {
+            let n = self.below(self.asks.len() + self.doing.len());
+            if n < self.asks.len() {
+                let lane = self.asks.swap_remove(n);
+                self.held += 1;
+                assert!(
+                    self.held <= self.most,
+                    "{} of {} slots",
+                    self.held,
+                    self.most
+                );
+                self.ends.push_back(Done::Taken(lane));
+                return;
+            }
+            let action = self.doing.swap_remove(n - self.asks.len());
+            let lost = |lane| Done::Failed(lane, anyhow::anyhow!("chaos"));
+            let end = match action {
+                Action::Lease(lane) if self.fails() => {
+                    self.held -= 1;
+                    lost(lane)
+                }
+                Action::Lease(lane) => Done::Leased(lane),
+                Action::Run(lane, 0) => Done::Found {
+                    lane,
+                    items: (1..=9).collect(),
+                    lanes: self.most,
+                },
+                Action::Run(lane, _) if self.fails() => lost(lane),
+                Action::Run(lane, item) => Done::Ran(lane, Some(item)),
+                Action::Release(lane, _) | Action::Yield(lane) | Action::GiveBack(lane) => {
+                    self.held -= 1;
+                    Done::Released(lane)
+                }
+                Action::Take(_) | Action::TakeSpare(_) => unreachable!("they ask"),
+            };
+            self.ends.push_back(end);
+        }
+    }
+
+    impl Executor for Chaos {
+        type Item = u64;
+        type Output = u64;
+        fn start(&mut self, action: Action<u64>) {
+            match action {
+                Action::Take(lane) => {
+                    self.takes += 1;
+                    self.asks.push(lane);
+                }
+                Action::TakeSpare(lane) => self.asks.push(lane),
+                Action::Yield(_) => {
+                    self.yields += 1;
+                    self.doing.push(action);
+                }
+                action => self.doing.push(action),
+            }
+        }
+        fn wait(&mut self) -> Done<u64, u64> {
+            self.steps += 1;
+            assert!(self.steps < 1000, "it never ends");
+            if self.failing && self.below(200) == 0 {
+                self.stopped = true;
+            }
+            // What happens is heard of now or later.
+            while self.ends.is_empty() || (self.below(2) == 0 && !self.doing.is_empty()) {
+                self.happen();
+            }
+            self.ends.pop_front().unwrap()
+        }
+        fn stopped(&self) -> bool {
+            self.stopped
+        }
+        fn unneeded(&mut self, lane: LaneId) {
+            // Or it gets something first.
+            if let Some(at) = self.asks.iter().position(|l| *l == lane)
+                && self.below(2) == 0
+            {
+                self.asks.swap_remove(at);
+                self.ends.push_back(Done::GaveUp(lane));
+            }
+        }
+        fn wanted(&mut self, _: LaneId) -> bool {
+            self.below(3) == 0
+        }
+    }
+
+    #[test]
+    fn a_run_never_has_more_slots_than_it_may_use_whatever_happens() {
+        let (mut yields, mut again) = (0, 0);
+        for seed in 0..20_000 {
+            let mut exec = Chaos {
+                dice: seed,
+                asks: Vec::new(),
+                doing: Vec::new(),
+                ends: VecDeque::new(),
+                held: 0,
+                most: 1 + seed as usize % 5,
+                failing: seed % 3 != 0,
+                failed: 0,
+                takes: 0,
+                yields: 0,
+                stopped: false,
+                steps: 0,
+            };
+            let lanes = Lanes {
+                order: vec!["default".into()],
+                queues: BTreeMap::from([("default".to_owned(), VecDeque::from([0]))]),
+            };
+            let clock = VirtualClock::default();
+            let mut outcome = drive(lanes, &mut exec, &clock);
+            assert_eq!(exec.held, 0, "seed {seed}");
+            // One that queues again does so for one that yielded.
+            assert!(exec.takes <= 1 + exec.yields, "seed {seed}");
+            if exec.failed == 0 && !exec.stopped {
+                outcome.done.sort_unstable();
+                assert_eq!(outcome.done, (1..=9).collect::<Vec<_>>(), "seed {seed}");
+                assert!(outcome.left.is_empty(), "seed {seed}");
+            }
+            yields += exec.yields;
+            again += exec.takes - 1;
+        }
+        assert!(
+            yields > 1000 && again > 100,
+            "{yields} yields, {again} queued again"
+        );
     }
 }

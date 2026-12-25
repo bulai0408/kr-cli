@@ -239,7 +239,7 @@ fn an_item_without_the_result_of_a_test_says_why() {
         end("ipad-layout", serde_json::json!({ "not_run": why })),
         end(
             "launch",
-            serde_json::json!({ "not_run": "timed out", "tests": nothing }),
+            serde_json::json!({ "not_run": "xcodebuild exited 70\nand more", "tests": nothing }),
         ),
         end(
             "search",
@@ -249,8 +249,11 @@ fn an_item_without_the_result_of_a_test_says_why() {
     home.add_events("2026-12-25", &events);
     let (code, out) = home.kr(&[], &["deliver"]);
     assert_eq!(code, Some(0), "{out}");
-    for (item, why) in [("ipad-layout", why), ("launch", "timed out")] {
-        let says = format!("- FAIL {item} (scenario, did not run)\n  {why}\n");
+    for (item, how, why) in [
+        ("ipad-layout", "did not run", why),
+        ("launch", "no test result", "xcodebuild exited 70"),
+    ] {
+        let says = format!("- FAIL {item} (scenario, {how})\n  {why}\n- FAIL");
         assert!(out.contains(&says), "{out}");
     }
     // And one that kr itself lost.

@@ -50,6 +50,7 @@ fn main() -> Result<()> {
         duration_ms: None,
         panics: false,
         repeats: false,
+        until: None,
         writes: Vec::new(),
     };
     let home = std::env::var("HOME").unwrap_or_default();

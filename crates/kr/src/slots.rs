@@ -121,7 +121,7 @@ pub fn take_spare(
     };
     let project = loaded.project();
     let holder = holder(ctx, loaded, task);
-    let Some((slot, device)) = grab_spare(&pool, capacity, &holder, request, || {})? else {
+    let Some((slot, device)) = grab_spare(&pool, capacity, &holder, request, |_| {})? else {
         return Ok(None);
     };
     loaded.events().append(&Event::now(
@@ -174,6 +174,13 @@ fn spare_device(
     Ok(None)
 }
 
+/// What [`grab_spare`] has got; others can come in between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    HasDevice,
+    HasBoth,
+}
+
 /// Whether nobody queues for a slot, and nobody who waits for a device would do with this one.
 fn is_unclaimed(pool: &kr_resource::Pool, capacity: u32, udid: &str) -> Result<bool> {
     let claims = |w: &kr_resource::Waiter| {
@@ -184,13 +191,13 @@ fn is_unclaimed(pool: &kr_resource::Pool, capacity: u32, udid: &str) -> Result<b
         && !pool.aside(Resource::Sim)?.iter().any(claims))
 }
 
-/// Takes a spare device and a slot, or neither. `meanwhile` happens once it has both.
+/// Takes a spare device and a slot, or neither. `at` hears of each step.
 fn grab_spare(
     pool: &kr_resource::Pool,
     capacity: u32,
     holder: &Holder,
     request: &Request<'_>,
-    meanwhile: impl FnOnce(),
+    mut at: impl FnMut(Step),
 ) -> Result<Option<(Slot, HeldDevice)>> {
     let Some(udid) = spare_device(pool, capacity, request)? else {
         return Ok(None);
@@ -198,32 +205,13 @@ fn grab_spare(
     let Some(device) = request.try_hold(&udid, holder.project.as_deref(), &holder.task)? else {
         return Ok(None);
     };
+    at(Step::HasDevice);
     let Some(slot) = pool.try_acquire(Resource::Sim, capacity, holder)? else {
         return Ok(None); // `device` is freed here
     };
-    meanwhile();
+    at(Step::HasBoth);
     // Whoever came since found less than there is, and waits: it goes first.
     Ok(is_unclaimed(pool, capacity, &udid)?.then_some((slot, device)))
-}
-
-/// Whether somebody waits for what a lane on the device `udid` holds: for a slot, when none
-/// is free, or for this device, when no other one will do for them.
-pub fn is_wanted(
-    pool: &kr_resource::Pool,
-    capacity: u32,
-    udid: &str,
-    is_free: impl Fn(&str) -> bool,
-) -> Result<bool> {
-    let status = pool.status(Resource::Sim, capacity)?;
-    if status.holders.len() >= capacity as usize && !status.waiters.is_empty() {
-        return Ok(true);
-    }
-    Ok(pool.aside(Resource::Sim)?.iter().any(|w| {
-        w.holder.wants.as_ref().is_some_and(|wants| {
-            let this = wants.any_of.iter().any(|u| u == udid);
-            this && !wants.any_of.iter().any(|u| is_free(u))
-        })
-    }))
 }
 
 /// Who asks for a slot for `task`.
@@ -857,11 +845,12 @@ mod tests {
     }
 
     /// Two devices and `capacity` slots. Says which device is grabbed while `others` do what
-    /// they do, before and after both are taken.
+    /// they do: before, and `meanwhile` at the step `when`.
     fn grabbed(
         capacity: u32,
         before: impl FnOnce(&Pool, &DeviceLocks) -> Box<dyn std::any::Any>,
-        meanwhile: impl FnOnce(&Pool) -> Box<dyn std::any::Any>,
+        when: Step,
+        meanwhile: impl Fn(&Pool) -> Box<dyn std::any::Any>,
     ) -> Option<String> {
         let dir = tempfile::tempdir().unwrap();
         let pool = Pool::new(dir.path().join("resources"));
@@ -871,8 +860,10 @@ mod tests {
         let request = Request::new("default", None, &devices, &locks).unwrap();
         let mut late = None;
         let me = holder("run (extra lane 2)", &[]);
-        let got = grab_spare(&pool, capacity, &me, &request, || {
-            late = Some(meanwhile(&pool))
+        let got = grab_spare(&pool, capacity, &me, &request, |step| {
+            if step == when {
+                late = Some(meanwhile(&pool));
+            }
         });
         let devices = ["udid-1", "udid-2"].into_iter();
         let got = got.unwrap().map(|_held| {
@@ -887,6 +878,8 @@ mod tests {
             let mine = pool.status(Resource::Sim, capacity).unwrap().holders;
             let mine = mine.iter().filter_map(|h| h.holder.as_ref());
             assert!(!mine.into_iter().any(|h| h.task == me.task));
+            let holders = devices.clone().filter_map(|u| locks.holder(u));
+            assert!(!holders.into_iter().any(|h| h.task == me.task));
         }
         got
     }
@@ -899,7 +892,10 @@ mod tests {
     fn an_extra_lane_takes_only_what_nobody_wants() {
         let sim = Resource::Sim;
         let first = |pool: &Pool, _: &DeviceLocks| nobody(pool);
-        assert_eq!(grabbed(2, first, nobody).as_deref(), Some("udid-1"));
+        assert_eq!(
+            grabbed(2, first, Step::HasBoth, nobody).as_deref(),
+            Some("udid-1")
+        );
         // A device in use is not free, and one that somebody waits for is not spare.
         let taken = |_: &Pool, locks: &DeviceLocks| -> Box<dyn std::any::Any> {
             let who = kr_sim::LeaseHolder {
@@ -910,7 +906,10 @@ mod tests {
             };
             Box::new(locks.try_hold(&device(1), &who).unwrap().unwrap())
         };
-        assert_eq!(grabbed(2, taken, nobody).as_deref(), Some("udid-2"));
+        assert_eq!(
+            grabbed(2, taken, Step::HasBoth, nobody).as_deref(),
+            Some("udid-2")
+        );
         let claimed = |any_of: &'static [&'static str]| {
             move |pool: &Pool, _: &DeviceLocks| -> Box<dyn std::any::Any> {
                 let mut ticket = pool.enqueue(sim, &holder("waits", any_of)).unwrap();
@@ -919,46 +918,61 @@ mod tests {
             }
         };
         assert_eq!(
-            grabbed(2, claimed(&["udid-1"]), nobody).as_deref(),
+            grabbed(2, claimed(&["udid-1"]), Step::HasBoth, nobody).as_deref(),
             Some("udid-2")
         );
-        assert_eq!(grabbed(2, claimed(&["udid-1", "udid-2"]), nobody), None);
+        assert_eq!(
+            grabbed(2, claimed(&["udid-1", "udid-2"]), Step::HasBoth, nobody),
+            None
+        );
         // Somebody queues for a slot, though one is free; or none is.
         let queues = |pool: &Pool, _: &DeviceLocks| -> Box<dyn std::any::Any> {
             Box::new(pool.enqueue(sim, &holder("queues", &[])).unwrap())
         };
-        assert_eq!(grabbed(2, queues, nobody), None);
+        assert_eq!(grabbed(2, queues, Step::HasBoth, nobody), None);
         let full = |pool: &Pool, _: &DeviceLocks| -> Box<dyn std::any::Any> {
             Box::new(pool.try_acquire(sim, 1, &holder("other", &[])).unwrap())
         };
-        assert_eq!(grabbed(1, full, nobody), None);
+        assert_eq!(grabbed(1, full, Step::HasBoth, nobody), None);
     }
 
     #[test]
-    fn a_lane_is_wanted_for_its_slot_or_for_its_device() {
+    fn a_lane_is_wanted_until_enough_is_being_given_back() {
         let dir = tempfile::tempdir().unwrap();
         let pool = Pool::new(dir.path());
         let sim = Resource::Sim;
-        let _mine = pool
-            .try_acquire(sim, 2, &holder("run", &[]))
-            .unwrap()
-            .unwrap();
-        let wanted = |capacity, free: &[&str]| {
-            is_wanted(&pool, capacity, "udid-1", |u| free.contains(&u)).unwrap()
+        let lanes: Vec<Slot> = (0..3)
+            .map(|_| {
+                let slot = pool.try_acquire(sim, 3, &holder("run", &[]));
+                slot.unwrap().unwrap()
+            })
+            .collect();
+        let wanted = |capacity, coming: &[&str], free: &[&str]| {
+            let coming: Vec<String> = coming.iter().map(|u| (*u).to_owned()).collect();
+            let is_free = |u: &str| free.contains(&u);
+            let wanted = pool.is_wanted(sim, capacity, "udid-1", &coming, is_free);
+            wanted.unwrap()
         };
-        assert!(!wanted(1, &[]), "nobody waits");
+        assert!(!wanted(3, &[], &[]), "nobody waits");
         let ticket = pool.enqueue(sim, &holder("queues", &[])).unwrap();
-        assert!(wanted(1, &[]), "no slot is free");
-        assert!(!wanted(2, &[]), "it takes the other slot");
-        drop(ticket);
+        assert!(wanted(3, &[], &[]), "no slot is free");
+        assert!(!wanted(4, &[], &[]), "it takes the other slot");
+        assert!(!wanted(3, &["udid-2"], &[]), "one is on its way");
+        let second = pool.enqueue(sim, &holder("queues too", &[])).unwrap();
+        assert!(wanted(3, &["udid-2"], &[]), "not for both");
+        drop((ticket, second));
+        // One that waits for a device, though slots are free.
         let mut ticket = pool
             .enqueue(sim, &holder("waits", &["udid-1", "udid-2"]))
             .unwrap();
         ticket.step_aside().unwrap();
-        assert!(wanted(2, &[]));
-        assert!(!wanted(2, &["udid-2"]), "it takes the other device");
+        assert!(wanted(8, &[], &[]));
+        assert!(!wanted(8, &[], &["udid-2"]), "it takes the other device");
+        assert!(!wanted(8, &["udid-2"], &[]), "it is on its way");
+        assert!(wanted(8, &["udid-3"], &[]), "that is of no use to it");
         ticket.stop_claiming().unwrap();
-        assert!(!wanted(2, &[]), "something else holds it up");
+        assert!(!wanted(8, &[], &[]), "something else holds it up");
+        drop(lanes);
     }
 
     #[test]
@@ -986,7 +1000,7 @@ mod tests {
         let queues = |pool: &Pool| -> Box<dyn std::any::Any> {
             Box::new(pool.enqueue(Resource::Sim, &holder("came", &[])).unwrap())
         };
-        assert_eq!(grabbed(1, first, queues), None);
+        assert_eq!(grabbed(1, first, Step::HasBoth, queues), None);
         let claims = |pool: &Pool| -> Box<dyn std::any::Any> {
             let mut ticket = pool
                 .enqueue(Resource::Sim, &holder("came", &["udid-1"]))
@@ -994,6 +1008,12 @@ mod tests {
             ticket.step_aside().unwrap();
             Box::new(ticket)
         };
-        assert_eq!(grabbed(2, first, claims), None);
+        assert_eq!(grabbed(2, first, Step::HasBoth, claims), None);
+        // The last slot goes to somebody else once it has the device.
+        let takes = |pool: &Pool| -> Box<dyn std::any::Any> {
+            let slot = pool.try_acquire(Resource::Sim, 1, &holder("other", &[]));
+            Box::new(slot.unwrap().unwrap())
+        };
+        assert_eq!(grabbed(1, first, Step::HasDevice, takes), None);
     }
 }

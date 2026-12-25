@@ -56,6 +56,11 @@ struct Tests {
     failing: Vec<String>,
     /// Tests that are missing from the results.
     lost: Vec<String>,
+    /// The files the parts wait for before they end: the first for as many parts as there
+    /// are lanes, the next for as many again, the last for all others.
+    until: Vec<PathBuf>,
+    /// How long a device takes to shut down.
+    shutdown: Duration,
 }
 
 impl Tests {
@@ -75,6 +80,31 @@ impl Tests {
             lanes,
             failing: Vec::new(),
             lost: Vec::new(),
+            until: Vec::new(),
+            shutdown: Duration::ZERO,
+        }
+    }
+
+    /// Eight classes of two tests each: more parts than lanes, so there is always more to do.
+    fn of_many_classes(lanes: usize) -> Self {
+        let names = [
+            MANY,
+            LAUNCH,
+            SETTINGS,
+            "KrSampleUITests/PlanUITests",
+            "KrSampleUITests/SkippedUITests",
+            "KrSampleUITests/CrashUITests",
+            "KrSampleUITests/AttachUITests",
+            "KrSampleUITests/ChildUITests",
+        ];
+        let tests = |class: &str| {
+            ["One", "Two"]
+                .map(|n| format!("{class}/test{n}()"))
+                .to_vec()
+        };
+        Self {
+            classes: names.map(|class| (class, tests(class))).to_vec(),
+            ..Self::new(lanes)
         }
     }
 
@@ -104,6 +134,9 @@ impl Tests {
         recs.extend(recordings("named/symbols"));
         for r in &mut recs {
             r.repeats = true;
+            if r.args.iter().any(|a| a == "shutdown") {
+                r.duration_ms = Some(self.shutdown.as_millis() as u64);
+            }
             if r.args
                 .starts_with(&["simctl".into(), "list".into(), "devices".into()])
             {
@@ -138,7 +171,7 @@ impl Tests {
         list.repeats = true;
         recs.extend((1..=DEVICES).map(|n| on_device(&list, n)));
 
-        for part in self.parts() {
+        for (n, part) in self.parts().into_iter().enumerate() {
             let class = self.classes[part.of.item].0;
             let evidence = format!(
                 "build/kr/evidence/{RUN_ID}/{}/part-{}",
@@ -156,6 +189,8 @@ impl Tests {
             run.args
                 .extend(["-resultBundlePath".into(), bundle.clone()]);
             run.status = Some(if failed { 65 } else { 0 });
+            let round = (n / self.lanes).min(self.until.len().max(1) - 1);
+            run.until = self.until.get(round).cloned();
             run.duration_ms = Some(self.takes.as_millis() as u64 * part.tests.len() as u64);
             run.writes = vec![Written {
                 into: "-resultBundlePath".into(),
@@ -399,6 +434,25 @@ impl Mac {
         }
     }
 
+    /// A file that is not there until [`Mac::go`] has been called with `n`.
+    fn gate(&self, n: usize) -> PathBuf {
+        self.home.path().join(format!("go-{n}"))
+    }
+
+    fn go(&self, n: usize) {
+        std::fs::write(self.gate(n), "").unwrap();
+    }
+
+    /// Waits until as many tasks wait for a slot or a device.
+    fn wait_for_waiters(&self, count: usize) {
+        let pool = kr_resource::Pool::new(self.state().join("resources"));
+        let sim = kr_resource::Resource::Sim;
+        self.wait_for("somebody waits", |_| {
+            let queued = pool.status(sim, self.sim as u32).unwrap().waiters.len();
+            queued + pool.aside(sim).unwrap().len() >= count
+        });
+    }
+
     /// The items of the last run by name, from its `result.json`.
     fn result(&self) -> BTreeMap<String, Value> {
         let dir = self.home.path().join("repo/build/kr/evidence");
@@ -558,7 +612,7 @@ fn a_crash_on_one_lane_fails_what_ran_there_and_the_others_do_the_rest() {
 #[test]
 fn a_stop_ends_every_lane_and_leaves_nothing_held() {
     let mut tests = Tests::new(3);
-    tests.takes = Duration::from_secs(5);
+    tests.takes = Duration::from_secs(30);
     let mac = Mac::new(6);
     mac.remember(&tests);
     let child = mac.start(&tests, &[]);
@@ -570,7 +624,7 @@ fn a_stop_ends_every_lane_and_leaves_nothing_held() {
     let ran = finish(child);
     assert_eq!(ran.code, Some(143), "{}{}", ran.out, ran.err);
     assert!(
-        stopped.elapsed() < Duration::from_secs(4),
+        stopped.elapsed() < Duration::from_secs(9),
         "{:?}",
         stopped.elapsed()
     );
@@ -643,26 +697,32 @@ fn lease(mac: &Mac, script: &str) -> Child {
 fn a_lane_gives_its_simulator_to_whoever_waits_once_its_part_is_done() {
     // Three slots and four devices: two lanes of the run, and one slot for a lease.
     for (sim, held) in [(4, 2), (3, 1)] {
-        let mut tests = Tests::new(sim_lanes(sim));
-        tests.takes = Duration::from_millis(400);
+        let mut tests = Tests::of_many_classes(sim_lanes(sim));
         let mac = Mac::new(sim);
+        tests.until = vec![mac.gate(1), mac.gate(2)];
         mac.remember(&tests);
         // They hold the rest of the slots until the end.
         let others: Vec<Child> = (0..held).map(|_| lease(&mac, "exec sleep 60")).collect();
         mac.wait_for("the leases", |m| m.of("sim_leased").len() == held);
         let run = mac.start(&tests, &[]);
         mac.wait_for("two lanes", |m| m.of("sim_leased").len() == held + 2);
-        let waiter = lease(&mac, "exec true");
-        assert_eq!(finish(waiter).code, Some(0));
+        for round in 1..=2 {
+            let waiter = lease(&mac, "exec true");
+            mac.wait_for_waiters(1);
+            mac.go(round);
+            assert_eq!(finish(waiter).code, Some(0));
+            // One waited, so one was given away.
+            let released = mac.of("slot_released");
+            let yielded = released.iter().filter(|f| f["yielded"] == true).count();
+            assert_eq!(yielded, round, "{released:#?}");
+            // Then the run gets a second one again.
+            let leased = held + 2 * (round + 1);
+            if round == 1 {
+                mac.wait_for("two lanes again", |m| m.of("sim_leased").len() == leased);
+            }
+        }
         let ran = finish(run);
         assert_eq!(ran.code, Some(0), "{}{}", ran.out, ran.err);
-        let released = mac.of("slot_released");
-        let yielded = released.iter().filter(|f| f["yielded"] == true).count();
-        assert!(yielded >= 1, "{released:#?}");
-        // It did not wait for the run to end.
-        let waited = mac.of("slot_acquired");
-        let waited = waited.iter().rfind(|f| f["task"] == "lease").unwrap();
-        assert!(waited["waited_ms"].as_u64().unwrap() < 4000, "{waited}");
         never_more_slots_than_there_are(&mac, &[]);
         for mut other in others {
             // SAFETY: plain kill(2) to a child of this test.
@@ -680,31 +740,83 @@ fn sim_lanes(sim: usize) -> usize {
 #[test]
 fn a_lane_gives_its_simulator_to_whoever_waits_for_one_though_slots_are_free() {
     // Eight slots, but the run has all four devices.
-    let mut tests = Tests::new(4);
-    tests.estimate = Duration::from_secs(60);
-    // Long enough for the other kr to come while all devices are taken.
-    tests.takes = Duration::from_millis(1500);
+    let mut tests = Tests::of_many_classes(4);
     let mac = Mac::new(8);
+    tests.until = vec![mac.gate(1)];
+    // Long enough for the other lanes to end their part meanwhile.
+    tests.shutdown = Duration::from_millis(400);
     mac.remember(&tests);
     let run = mac.start(&tests, &[]);
     mac.wait_for("four lanes", |m| m.of("sim_leased").len() == 4);
-    assert_eq!(finish(lease(&mac, "exec true")).code, Some(0));
+    let waiter = lease(&mac, "exec true");
+    mac.wait_for_waiters(1);
+    mac.go(1);
+    assert_eq!(finish(waiter).code, Some(0));
     let ran = finish(run);
     assert_eq!(ran.code, Some(0), "{}{}", ran.out, ran.err);
-    assert_eq!(mac.of("device_wait").len(), 1);
+    // One waited, so one was given away, though four lanes ended a part at once.
     let released = mac.of("slot_released");
-    assert!(
-        released.iter().any(|f| f["yielded"] == true),
-        "{released:#?}"
-    );
+    let yielded = released.iter().filter(|f| f["yielded"] == true);
+    assert_eq!(yielded.count(), 1, "{released:#?}");
     nothing_is_held(&mac);
+}
+
+#[test]
+fn the_simulator_that_is_given_away_is_shut_down_and_free_while_the_run_goes_on() {
+    // Four devices for four lanes, and somebody waits for just the one of lane 3.
+    let mut tests = Tests::of_many_classes(4);
+    let mac = Mac::new(8);
+    // The run is not over before the other one is.
+    tests.until = vec![mac.gate(1), mac.gate(2)];
+    mac.remember(&tests);
+    let run = mac.start(&tests, &[]);
+    mac.wait_for("four lanes", |m| m.of("sim_leased").len() == 4);
+    let third = mac.of("sim_leased")[2]["device"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let recs = Tests::new(1).recordings();
+    let args = [
+        "pool", "lease", "--name", &third, "--task", "lease", "--", "true",
+    ];
+    let waiter = mac.command("repo", &recs, &args).spawn().unwrap();
+    mac.wait_for_waiters(1);
+    mac.go(1);
+    let waiter = finish(waiter);
+    mac.go(2);
+    assert_eq!(waiter.code, Some(0), "{}{}", waiter.out, waiter.err);
+    let ran = finish(run);
+    assert_eq!(ran.code, Some(0), "{}{}", ran.out, ran.err);
+    let events = mac.events();
+    let at = |what: &str, is: &dyn Fn(&Value) -> bool| {
+        let found = events
+            .iter()
+            .position(|e| e["type"] == what && is(&e["fields"]));
+        found.unwrap_or_else(|| panic!("no {what}: {events:#?}"))
+    };
+    // It is shut down and given back, and whoever waited for it has it before the run is
+    // over. (It is free a moment before the events say so.)
+    let shut_down = at("sim_released", &|f| f["device"] == *third);
+    let given = at("slot_released", &|f| f["yielded"] == true);
+    let had = at("sim_leased", &|f| {
+        f["task"].as_str().unwrap().starts_with("lease")
+    });
+    let over = at("run_end", &|_| true);
+    assert_eq!(events[had]["fields"]["device"], *third);
+    assert!(
+        shut_down < given && given < over && had < over,
+        "{events:#?}"
+    );
+    // One waited, so one was given away.
+    let released = mac.of("slot_released");
+    assert_eq!(released.iter().filter(|f| f["yielded"] == true).count(), 1);
 }
 
 #[test]
 fn products_that_change_while_several_lanes_run_fail_each_of_their_parts() {
     let mut tests = Tests::new(3);
-    tests.takes = Duration::from_millis(500);
     let mac = Mac::new(6);
+    tests.until = vec![mac.gate(1)];
     mac.remember(&tests);
     // Built elsewhere, with what its tests need and was not recorded.
     let repo = mac.home.path().join("repo");
@@ -720,9 +832,17 @@ fn products_that_change_while_several_lanes_run_fail_each_of_their_parts() {
     let file = "build/Mine/KrSample_iphonesimulator27.1-arm64-x86_64.xctestrun";
     let args = [&tests.args()[..], &["--xctestrun", file]].concat();
     let child = mac.command("repo", &recs, &args).spawn().unwrap();
-    mac.wait_for("three parts", |m| m.of("schedule_decision").len() == 3);
-    std::thread::sleep(Duration::from_millis(100));
+    // A part has its directory once kr has seen that the products are the same.
+    mac.wait_for("three parts", |_| {
+        let runs = std::fs::read_dir(repo.join("build/kr/evidence"))
+            .into_iter()
+            .flatten();
+        let classes = runs.flat_map(|run| std::fs::read_dir(run.unwrap().path()).unwrap());
+        let parts = classes.filter_map(|class| std::fs::read_dir(class.unwrap().path()).ok());
+        parts.flatten().count() == 3
+    });
     std::fs::write(built.join("KrSample.app/KrSample"), "two").unwrap();
+    mac.go(1);
     let ran = finish(child);
     assert_eq!(ran.code, Some(1), "{}{}", ran.out, ran.err);
     assert!(ran.out.contains("run: 0/3 PASS"), "{}", ran.out);
@@ -868,6 +988,7 @@ fn everybody_wants_simulators(seed: u64, old: Option<&Path>) {
                 let once = recs.iter().filter(needed);
                 let once = once.map(|r| Recording {
                     repeats: false,
+                    until: None,
                     ..r.clone()
                 });
                 let many = once

@@ -1409,6 +1409,7 @@ fn run_work(s: &Shared<'_>, work: Vec<Work>) -> Result<Vec<ItemResult>> {
             unneeded: lanes.order.iter().map(|_| Arc::default()).collect(),
             capacity: capacity as u32,
             held: lanes.order.iter().map(|_| Held::default()).collect(),
+            yielding: BTreeMap::new(),
             tx,
             rx,
         };
@@ -1544,6 +1545,8 @@ struct RealLanes<'scope, 'env, 'data> {
     /// Of `sim`.
     capacity: u32,
     held: Vec<Held<'env>>,
+    /// The devices lanes are giving back because somebody waits.
+    yielding: BTreeMap<LaneId, String>,
     tx: mpsc::Sender<Report<'env>>,
     rx: mpsc::Receiver<Report<'env>>,
 }
@@ -1723,6 +1726,11 @@ impl<'scope, 'env, 'data> Executor for RealLanes<'scope, 'env, 'data> {
             }
             Action::Yield(lane) => {
                 let held = std::mem::take(&mut self.held[lane]);
+                let device = held
+                    .lease
+                    .as_ref()
+                    .map(|(lease, _)| lease.udid().to_owned());
+                self.yielding.extend(device.map(|udid| (lane, udid)));
                 self.spawn(lane, move || {
                     Report::done(release(s, lane, held, End::Yielded))
                 });
@@ -1750,6 +1758,9 @@ impl<'scope, 'env, 'data> Executor for RealLanes<'scope, 'env, 'data> {
             Done::Leased(l) | Done::Ran(l, _) | Done::Released(l) => *l,
             Done::Found { lane, .. } | Done::Failed(lane, _) => *lane,
         };
+        if matches!(report.done, Done::Released(_) | Done::Failed(..)) {
+            self.yielding.remove(&lane);
+        }
         let items = std::mem::take(&mut self.held[lane].items);
         if let Done::Failed(_, e) = &report.done {
             let mut errors = self.s.lane_errors.lock().unwrap();
@@ -1781,12 +1792,22 @@ impl<'scope, 'env, 'data> Executor for RealLanes<'scope, 'env, 'data> {
         let Some((lease, _)) = &self.held[lane].lease else {
             return false;
         };
-        let is_free = |udid: &str| self.locks.is_free(udid);
+        let coming: Vec<String> = self.yielding.values().cloned().collect();
         let pool = self.s.loaded.pool();
-        slots::is_wanted(&pool, self.capacity, lease.udid(), is_free).unwrap_or_else(|e| {
-            tracing::warn!("cannot tell whether anybody waits for a simulator: {e:#}");
-            false
-        })
+        let look = || {
+            let is_free = |udid: &str| self.locks.is_free(udid);
+            let (sim, capacity) = (Resource::Sim, self.capacity);
+            let wanted = pool.is_wanted(sim, capacity, lease.udid(), &coming, is_free);
+            wanted.unwrap_or_else(|e| {
+                tracing::warn!("cannot tell whether anybody waits for a simulator: {e:#}");
+                false
+            })
+        };
+        // Whoever has just got a device leaves the queue a moment later: look twice.
+        look() && {
+            std::thread::sleep(Duration::from_millis(100));
+            look()
+        }
     }
 
     fn chose(&mut self, lane: LaneId, queue: &VecDeque<Work>) {

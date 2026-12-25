@@ -470,6 +470,10 @@ pub struct Recording {
     /// again, e.g. the load. Recording does not set it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub repeats: bool,
+    /// A replay of this call goes on until this file is there, for tests in which something
+    /// else must happen first. Recording does not set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<PathBuf>,
     /// Files the command leaves, which a replay writes. Recording does not see them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub writes: Vec<Written>,
@@ -577,17 +581,17 @@ impl Runner for ReplayRunner {
             rec.write(cmd)?;
             let out = rec.output();
             let duration = rec.duration_ms.map(Duration::from_millis);
+            let until = rec.until.clone();
             self.calls.lock().unwrap().push(cmd.to_string());
             self.used.lock().unwrap().push(rec);
             // Like a real command, a replayed one ends early on a stop signal.
-            if let Some(duration) = duration {
-                let started = Instant::now();
-                while started.elapsed() < duration {
-                    if let Some(signal) = stop_signal().filter(|_| !cmd.cleanup) {
-                        return Err(interrupted_err(cmd, signal, None));
-                    }
-                    std::thread::sleep(Duration::from_millis(20).min(duration));
+            let started = Instant::now();
+            let duration = duration.unwrap_or_default();
+            while started.elapsed() < duration || until.as_ref().is_some_and(|f| !f.exists()) {
+                if let Some(signal) = stop_signal().filter(|_| !cmd.cleanup) {
+                    return Err(interrupted_err(cmd, signal, None));
                 }
+                std::thread::sleep(Duration::from_millis(20));
             }
             return Ok(out);
         }
@@ -647,6 +651,7 @@ impl Sanitizer {
             duration_ms: rec.duration_ms,
             panics: rec.panics,
             repeats: rec.repeats,
+            until: rec.until,
             writes: rec.writes,
         }
     }
@@ -709,6 +714,7 @@ impl<R: Runner> RecordingRunner<R> {
             duration_ms: None,
             panics: false,
             repeats: false,
+            until: None,
             writes: Vec::new(),
         });
         std::fs::create_dir_all(&self.dir)?;

@@ -11,6 +11,7 @@ fn recording(program: &str, args: &[&str], status: i32, stdout: &str) -> Recordi
         duration_ms: None,
         panics: false,
         repeats: false,
+        until: None,
         writes: Vec::new(),
     }
 }

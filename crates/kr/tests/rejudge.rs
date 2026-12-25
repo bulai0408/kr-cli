@@ -36,6 +36,7 @@ fn read(stdout: String) -> Recording {
         duration_ms: None,
         panics: false,
         repeats: false,
+        until: None,
         writes: Vec::new(),
     }
 }

@@ -1270,6 +1270,7 @@ fn tree() -> Recording {
         duration_ms: None,
         panics: false,
         repeats: false,
+        until: None,
         writes: Vec::new(),
     }
 }
@@ -2289,6 +2290,7 @@ fn shell_recording(script: &str, status: i32) -> Recording {
         duration_ms: None,
         panics: false,
         repeats: false,
+        until: None,
         writes: Vec::new(),
     }
 }
@@ -2767,6 +2769,7 @@ fn changed_run_and_gate_default_efficiency_decisions_continue_and_record_pending
                 duration_ms: None,
                 panics: false,
                 repeats: false,
+                until: None,
                 writes: Vec::new(),
             });
         }
@@ -2819,6 +2822,7 @@ fn selection_defaults_are_recorded_even_when_the_build_fails() {
             duration_ms: None,
             panics: false,
             repeats: false,
+            until: None,
             writes: Vec::new(),
         });
     }
@@ -2888,6 +2892,7 @@ fn selection_review_and_a_failure_decision_have_distinct_ids_and_independent_ver
             duration_ms: None,
             panics: false,
             repeats: false,
+            until: None,
             writes: Vec::new(),
         });
     }
@@ -2949,6 +2954,7 @@ fn changed_runs_keep_selection_and_quarantine_decisions_in_one_namespace() {
             duration_ms: None,
             panics: false,
             repeats: false,
+            until: None,
             writes: Vec::new(),
         });
     }

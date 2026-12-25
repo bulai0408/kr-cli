@@ -668,6 +668,7 @@ fn trial_sign_on_host(stdout: &str) -> Recording {
         duration_ms: None,
         panics: false,
         repeats: false,
+        until: None,
         writes: Vec::new(),
     }
 }
@@ -715,6 +716,7 @@ fn host_run(project: &str, kr_args: &[&str], result: &str, status: i32) -> Recor
         duration_ms: None,
         panics: false,
         repeats: false,
+        until: None,
         writes: Vec::new(),
     }
 }
@@ -816,6 +818,7 @@ fn trial_sign_here(stdout: &str) -> Recording {
         duration_ms: None,
         panics: false,
         repeats: false,
+        until: None,
         writes: Vec::new(),
     }
 }
