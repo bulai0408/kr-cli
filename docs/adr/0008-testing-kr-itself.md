@@ -11,3 +11,4 @@ kr 调用的 xcodebuild、simctl 很慢且依赖本机状态。如果 kr 的测�
 - 锁和队列用多个真实进程互相争抢来测（包括进程被杀后槽位自动释放）。
 - 真正调用 Xcode 的集成测试默认不跑，用环境变量显式打开。
 - CI 只跑 `cargo fmt --check`、`cargo clippy -- -D warnings`、`cargo test`。
+- 2026-12-26 补充：本机和 CI 都经 `scripts/check.sh` 跑。在 macOS 上它把测试放进 `sandbox-exec`，只能给沙箱内的进程发信号；起不了沙箱，或沙箱拦不住，就报错不跑。`sandbox-exec` 的手册写着已弃用，但系统没有给命令行工具的替代；哪天失效，脚本会停下来，不会悄悄不带沙箱跑。

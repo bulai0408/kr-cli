@@ -1,12 +1,20 @@
 //! `scripts/check.sh`, the checks to run before a commit: it takes a `light` slot through
-//! the installed kr, and runs cargo directly where there is no kr (CI). kr and cargo are
-//! stubs here, so nothing queues or compiles.
+//! the installed kr, and runs cargo directly where there is no kr (CI). On macOS the tests
+//! run in a sandbox. kr, cargo and sandbox-exec are stubs here, so nothing queues or
+//! compiles; sandbox.rs has the real sandbox.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const ALL: &str = "cargo fmt --check\ncargo clippy --all-targets -- -D warnings\ncargo test\n";
+#[cfg(target_os = "macos")]
+const SANDBOXED: &str = "sandboxed ";
+#[cfg(not(target_os = "macos"))]
+const SANDBOXED: &str = "";
+
+fn all() -> String {
+    format!("cargo fmt --check\ncargo clippy --all-targets -- -D warnings\n{SANDBOXED}cargo test\n")
+}
 
 struct Stubs {
     dir: tempfile::TempDir,
@@ -20,7 +28,13 @@ impl Stubs {
         };
         s.stub(
             "cargo",
-            r#"echo "cargo $*" >> "$LOG"; [ "$1" != "${FAIL:-}" ] || exit 101"#,
+            r#"echo "${SANDBOXED:-}cargo $*" >> "$LOG"; [ "$1" != "${FAIL:-}" ] || exit 101"#,
+        );
+        // Its first command only tries whether a signal gets out.
+        s.stub(
+            "sandbox-exec",
+            r#"[ "$1" = -p ] || exit 64; shift 2; [ "$1" != /bin/sh ] || exit 0
+SANDBOXED="sandboxed " exec "$@""#,
         );
         s
     }
@@ -66,13 +80,13 @@ impl Stubs {
 #[test]
 fn takes_one_light_slot_for_all_checks() {
     let s = Stubs::new().with_kr();
-    let expected = format!("kr lock light --task kr-cli check --\n{ALL}");
+    let expected = format!("kr lock light --task kr-cli check --\n{}", all());
     assert_eq!(s.check(&[], &[]), (Some(0), expected));
 }
 
 #[test]
 fn without_kr_runs_the_same_checks_directly() {
-    assert_eq!(Stubs::new().check(&[], &[]), (Some(0), ALL.to_owned()));
+    assert_eq!(Stubs::new().check(&[], &[]), (Some(0), all()));
 }
 
 #[test]
@@ -82,8 +96,10 @@ fn a_single_test_queues_too_and_keeps_its_arguments() {
     assert_eq!(code, Some(0));
     assert_eq!(
         log,
-        "kr lock light --task kr-cli check test -p kr --test lock a_name --\n\
-         cargo test -p kr --test lock a_name\n"
+        format!(
+            "kr lock light --task kr-cli check test -p kr --test lock a_name --\n\
+             {SANDBOXED}cargo test -p kr --test lock a_name\n"
+        )
     );
 }
 
@@ -100,5 +116,22 @@ fn unknown_arguments_run_nothing() {
     let s = Stubs::new().with_kr();
     for args in [&["tset"][..], &["fmt", "-p", "kr"]] {
         assert_eq!(s.check(args, &[]), (Some(2), String::new()), "{args:?}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn without_a_sandbox_that_keeps_signals_in_nothing_runs() {
+    for (what, sandbox) in [
+        ("it does not start", "exit 71"),
+        ("it keeps nothing in", r#"shift 2; exec "$@""#),
+    ] {
+        let s = Stubs::new();
+        s.stub("sandbox-exec", sandbox);
+        for args in [&[][..], &["test", "-p", "kr"]] {
+            assert_eq!(s.check(args, &[]), (Some(1), String::new()), "{what}");
+        }
+        // These start no tests.
+        assert_eq!(s.check(&["fmt"], &[]).0, Some(0));
     }
 }
