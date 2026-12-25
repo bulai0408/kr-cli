@@ -3210,3 +3210,47 @@ fn a_lane_stopped_while_it_waits_for_the_old_machine_lock_gets_its_place_back() 
     assert_eq!(acquired["fields"]["resumed_place"], true, "{acquired}");
     assert!(s.aside_files().is_empty());
 }
+
+#[test]
+fn a_lane_held_up_by_the_load_leaves_when_the_work_is_done() {
+    let s = Sample::new();
+    let second = hold_device(&s, UDID_2);
+    // Readings are used up in order. Five are fine: the build before and after it queued,
+    // both lanes before they queued, and the first lane once it had its slot. From its
+    // first item on the load is too high, so also when the second lane sees its device.
+    let mut recs: Vec<Recording> = on_both_devices()
+        .into_iter()
+        .filter(|r| r.program != "sysctl")
+        .map(|mut r| {
+            if r.args.first().is_some_and(|a| a == "test-without-building") {
+                r.duration_ms = Some(1500);
+            }
+            r
+        })
+        .collect();
+    recs.extend(vec![sysctl_with_load(1.0); 5]);
+    recs.extend(vec![sysctl_with_load(99.0); 40]);
+    let mut run = Group::spawn(
+        s.command(&recs)
+            .args(["run", "settings", "unit"])
+            .env("KR_RESOURCES__SIM", "2")
+            .env("KR_LOAD__BLOCK", "true")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()),
+    );
+    let seen = |kind: &str| s.event_count() > 0 && s.events().iter().any(|e| e["type"] == kind);
+    wait_until(|| seen("item_start") && seen("device_wait"));
+    drop(second);
+    wait_until(|| seen("load_wait"));
+    assert_eq!(run.wait(LIMIT), Some(0));
+    let events = s.events();
+    let ts = |kind: &str| -> jiff::Timestamp {
+        let last = events.iter().rfind(|e| e["type"] == kind).unwrap();
+        last["ts"].as_str().unwrap().parse().unwrap()
+    };
+    // The next load reading would be 15 s after the first high one.
+    let lingered = ts("run_end").duration_since(ts("item_end"));
+    assert!(lingered.as_secs() < 5, "{lingered}");
+    let unneeded = events.iter().filter(|e| e["type"] == "device_unneeded");
+    assert_eq!(unneeded.count(), 1);
+}

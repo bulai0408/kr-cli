@@ -1320,3 +1320,35 @@ fn a_waiter_held_up_by_the_load_stays_alive_for_its_reservation() {
     wait_until(|| std::fs::metadata(&ticket).unwrap().modified().unwrap() > long_ago);
     assert!(start.elapsed() < std::time::Duration::from_secs(10));
 }
+
+#[test]
+fn a_waiter_keeps_its_claim_while_it_only_checks_the_load() {
+    let repo = Repo::new();
+    let ipad = hold_ipad(&repo);
+    // The load is fine each time. The second reading, once the device is free, takes a
+    // while, so that a claim given up meanwhile would show.
+    let replay = with_loads(&repo, &["1.00", "1.00", "1.00"]);
+    let slow = repo.home.path().join("load-1.json");
+    let mut reading: Recording = kr_exec::read_recording(&slow).unwrap();
+    reading.duration_ms = Some(3000);
+    std::fs::write(&slow, serde_json::to_string(&reading).unwrap()).unwrap();
+    let command = "touch first.ready; while [ ! -f first.release ]; do sleep 0.05; done";
+    let mut first = Child(
+        repo.process(replay)
+            .args(["pool", "lease", "--task", "first", "--kind", "iPad"])
+            .args(["--", "sh", "-c", command])
+            .spawn()
+            .unwrap(),
+    );
+    wait_until(|| repo.tasks("1", "device_waiters") == ["first"]);
+    let mut second = repo.spawn_lease(IPAD_1, "1", "second", &["--kind", "iPad"]);
+    wait_until(|| repo.tasks("1", "device_waiters") == ["first", "second"]);
+    drop(ipad);
+    wait_until(|| repo.ready("first") || repo.ready("second"));
+    assert!(repo.ready("first"), "the later waiter took its device");
+    repo.release("first");
+    ends(&mut first);
+    wait_until(|| repo.ready("second"));
+    repo.release("second");
+    ends(&mut second);
+}

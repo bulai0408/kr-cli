@@ -355,4 +355,8 @@ fn a_waiter_that_polls_without_a_pause_is_still_asked_whether_to_go_on() {
     script.kill().unwrap();
     script.wait().unwrap();
     assert_eq!(ended.unwrap_err().to_string(), "stopped");
+    // This process lives on, so nobody else would clear a ticket left behind, and it
+    // would hold up every later waiter.
+    let queue = std::fs::read_dir(dir.path().join("native-build.queue")).unwrap();
+    assert_eq!(queue.count(), 0, "the ticket goes with the wait");
 }
