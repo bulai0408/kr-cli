@@ -120,10 +120,12 @@ Krill 该用 `--xctestrun`。让 kr 编出它的签名产物，要补下面这�
 
 - **项目负责产物对不对**：怎么签名、是否过期、缺不缺权限。`verify.sh` 仍在调用 kr 之前拒绝过期的构建，这段判断留着。
 - **kr 负责跑的是同一份产物**：
-  - 开始时算产物的内容指纹，写进 `identity.products_hash`；`input_hash` 为 null。
-  - 每份开始前核对文件大小和修改时间。中途被重编或删掉，这一份不跑，判 FAIL，写明「products changed during the run」。kr 不替项目重编。这条是切份后才需要的：各份开始的时间不同，不核对就可能一半跑旧的、一半跑新的。
+  - 开始时算产物的内容指纹：`.xctestrun` 本身，加上它的 `DependentProductPaths` 等列出的全部文件，按相对路径和内容算，产物搬到别处指纹不变。写进 `identity.products_hash`；`input_hash` 为 null，因为 kr 不知道它是从什么编出来的。开始时缺文件，或正在被写，直接报错，不跑。
+  - 每份开始前核对文件大小和修改时间。对不上时再算一次内容：内容相同就不算变（什么都没改的增量构建也会重写文件）。内容变了或被删掉，这一份不跑，判 FAIL，写明「the test products changed during the run」和是哪个文件。kr 不替项目重编。这条是切份后才需要的：各份开始的时间不同，不核对就可能一半跑旧的、一半跑新的。
+  - 每份跑完再核对一次。这时才变的，不改这一份的结论，只在它下面注明：kr 分不清它跑的是不是开始时那份。
   - `[isolation]` 的检查照做。
-- 输出里写明用的是哪个 `.xctestrun`，不说「build cached」。
+- 输出里写明用的是哪个 `.xctestrun`，不说「build cached」；`--json` 与 `result.json` 的 `build` 里有 `xctestrun` 和 `products_hash`。
+- 这时 `.kr.toml` 不必有 `[project].scheme`。`--xctestrun` 不和 `--remote`、`--device` 一起用；文件不存在或不是 `.xctestrun` 是参数错误，退出 2。
 
 **`TEST_RUNNER_KRILL_REPO` 不用改 kr。** `man xcodebuild` 规定 `TEST_RUNNER_<VAR>` 会去掉前缀传给测试进程，kr 拉起 `xcodebuild` 时继承自己的环境，所以在 `kr run` 前面设上就行。写进 `kr skill`，并加一条测试钉住。`--remote` 不传环境变量，这一点也写明。
 

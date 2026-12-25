@@ -195,3 +195,14 @@ fn a_replay_leaves_the_files_the_command_left() {
     let file = dir.path().join("out/manifest.json");
     assert_eq!(std::fs::read_to_string(file).unwrap(), "[]");
 }
+
+#[test]
+fn a_command_has_the_environment_of_kr() {
+    // How TEST_RUNNER_<VAR> set for `kr run` reaches xcodebuild (ADR 0035).
+    let path = std::env::var("PATH").unwrap();
+    let cmd = Command::new("sh").args(["-c", "printf %s \"$PATH\""]);
+    assert_eq!(RealRunner.run(&cmd).unwrap().stdout, path);
+    let dir = tempfile::tempdir().unwrap();
+    let logged = RealRunner.run_logged(&cmd.env("OTHER", "1"), &dir.path().join("log"));
+    assert_eq!(logged.unwrap().stdout, path);
+}

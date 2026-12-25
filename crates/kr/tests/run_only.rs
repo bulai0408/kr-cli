@@ -935,6 +935,205 @@ fn rejudging_a_named_test_does_not_use_the_quarantine_either() {
     );
 }
 
+/// The products of another build, outside of where kr builds, and their `.xctestrun`.
+fn given_products(s: &Sample) -> (PathBuf, PathBuf) {
+    let repo = s.home.path().join("repo");
+    let dir = repo.join("build/Mine/Products");
+    std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+    std::fs::rename(repo.join("build/kr/DerivedData/Build/Products"), &dir).unwrap();
+    // Not recorded: the executables.
+    std::fs::create_dir_all(dir.join("Debug-iphonesimulator/KrSampleUITests-Runner.app")).unwrap();
+    std::fs::write(app(&dir), "built once").unwrap();
+    let file = dir.join("KrSample_iphonesimulator27.1-arm64-x86_64.xctestrun");
+    (dir, file)
+}
+
+fn app(products: &Path) -> PathBuf {
+    let app = products.join("Debug-iphonesimulator/KrSample.app");
+    std::fs::create_dir_all(&app).unwrap();
+    app.join("KrSample")
+}
+
+const GIVEN: &str = "build/Mine/Products/KrSample_iphonesimulator27.1-arm64-x86_64.xctestrun";
+
+/// `recs` as recorded with the given products, and without anything that builds.
+fn with_given(recs: Vec<Recording>) -> Vec<Recording> {
+    let mut recs = recs;
+    recs.retain(|r| {
+        let builds = r.args.iter().any(|a| a == "build-for-testing");
+        !builds && !r.args.iter().any(|a| a.starts_with("xcodegen"))
+    });
+    for a in recs.iter_mut().flat_map(|r| &mut r.args) {
+        *a = a.replace("build/kr/DerivedData/Build/Products", "build/Mine/Products");
+    }
+    recs
+}
+
+#[test]
+fn given_products_are_run_and_not_built() {
+    let s = Sample::new();
+    given_products(&s);
+    let args = [&["--json"], &PASS[..], &["--xctestrun", GIVEN]].concat();
+    let ran = s.kr(&with_given(named("pass")), &args);
+    assert_eq!(ran.code, Some(0), "{}{}", ran.out, ran.err);
+    // Nothing was built and no build slot asked for.
+    let resources: Vec<Value> = s
+        .of("queue_start")
+        .iter()
+        .map(|f| f["resource"].clone())
+        .collect();
+    assert_eq!(resources, ["sim"]);
+    assert!(s.of("build_cache_hit").is_empty());
+    let build = &ran.json()["build"];
+    assert!(
+        build["xctestrun"].as_str().unwrap().ends_with(GIVEN),
+        "{build}"
+    );
+    let hash = build["products_hash"].as_str().unwrap();
+    assert_eq!(hash.len(), 64);
+    for end in s.of("item_end") {
+        assert_eq!(end["identity"]["products_hash"], hash);
+        assert_eq!(end["identity"]["input_hash"], Value::Null);
+    }
+    // Another run of the same products says so too; a person sees which they were.
+    let ran = s.kr(&with_given(named("pass")), &args[1..]);
+    assert!(
+        ran.out.contains("run: 3/3 PASS · tests of /"),
+        "{}",
+        ran.out
+    );
+    assert_eq!(
+        s.of("item_end").last().unwrap()["identity"]["products_hash"],
+        hash
+    );
+}
+
+#[test]
+fn products_that_change_between_two_parts_fail_the_rest() {
+    type Change = fn(&Path);
+    let ways: [(Change, &str); 2] = [
+        (
+            |dir| std::fs::write(app(dir), "built twice").unwrap(),
+            "KrSample.app/KrSample was written again",
+        ),
+        (
+            |dir| std::fs::remove_dir_all(dir).unwrap(),
+            "changed during the run",
+        ),
+    ];
+    for (change, says) in ways {
+        let s = Sample::new();
+        let (dir, _) = given_products(&s);
+        // The first class takes a moment; meanwhile somebody builds again.
+        let recs = edited(with_given(named("pass")), runs, |r| {
+            r.duration_ms = Some(1500)
+        });
+        let args = [&PASS[..], &["--xctestrun", GIVEN]].concat();
+        let child = s.command(&recs, &args).spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while s.of("item_start").is_empty() {
+            assert!(Instant::now() < deadline, "no item started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        change(&dir);
+        let ran = finish(child);
+        assert_eq!(ran.code, Some(1), "{}{}", ran.out, ran.err);
+        assert!(ran.out.contains("run: 1/3 PASS"), "{}", ran.out);
+        let fails: Vec<&str> = ran
+            .out
+            .lines()
+            .filter(|l| l.starts_with("FAIL: "))
+            .collect();
+        assert_eq!(fails.len(), 2);
+        assert_eq!(
+            ran.out
+                .matches("  the test products changed during the run: ")
+                .count(),
+            2
+        );
+        assert!(ran.out.contains(says), "{says}: {}", ran.out);
+        // The one that was running says that it cannot be sure.
+        assert_eq!(
+            ran.out.matches("That happened while this ran").count(),
+            1,
+            "{}",
+            ran.out
+        );
+        // Nobody rebuilds what is not kr's.
+        assert!(s.of("queue_start").iter().all(|f| f["resource"] == "sim"));
+    }
+}
+
+#[test]
+fn the_command_to_run_again_names_the_given_products() {
+    let s = Sample::new();
+    given_products(&s);
+    let ran = s.kr(
+        &with_given(named("fail")),
+        &[
+            "run",
+            "--only",
+            SETTINGS,
+            "--xctestrun",
+            GIVEN,
+            "--kind",
+            "default",
+        ],
+    );
+    assert_eq!(ran.code, Some(1), "{}{}", ran.out, ran.err);
+    assert_eq!(
+        run_again(&ran),
+        [
+            "run",
+            "--only",
+            "KrSampleUITests/SettingsUITests/testFailsOnRequest()",
+            "--xctestrun",
+            GIVEN,
+            "--kind",
+            "default",
+        ]
+    );
+}
+
+#[test]
+fn given_products_need_no_scheme_and_are_checked_for_isolation() {
+    let s = Sample::new();
+    let (_, _) = given_products(&s);
+    let file = s.home.path().join("repo/.kr.toml");
+    let config = std::fs::read_to_string(&file).unwrap();
+    let ours = "scheme = \"KrSample\"\nconfiguration";
+    assert!(config.contains(ours));
+    let config = config.replace(ours, "configuration");
+    let suite = config.find("[suites.unit]").unwrap();
+    let rest = config[suite..].find("[scenarios.launch]").unwrap() + suite;
+    let config = format!("{}{}", &config[..suite], &config[rest..]);
+    let config = config.replace("suites = [\"unit\"]\n", "");
+    std::fs::write(&file, &config).unwrap();
+    let args = ["run", "--only", SETTINGS, "--xctestrun", GIVEN];
+    let ran = s.kr(&with_given(named("fail")), &args);
+    assert!(ran.out.contains("run: 0/1 PASS"), "{}{}", ran.out, ran.err);
+
+    let ids = "bundle_ids = [\"dev.kr.sample.e2e\"]";
+    assert!(config.contains(ids));
+    std::fs::write(&file, config.replace(ids, "bundle_ids = [\"other.app\"]")).unwrap();
+    let ran = s.kr(&with_given(named("fail")), &args);
+    assert!(
+        ran.out
+            .starts_with("FAIL: run · isolation failed; nothing ran"),
+        "{}",
+        ran.out
+    );
+
+    let wrong = ["run", "--only", "Nope/A", "--xctestrun", GIVEN];
+    let ran = s.kr(&with_given(named("fail")), &wrong);
+    assert!(
+        ran.out.contains("xctestrun does not have (it has "),
+        "{}",
+        ran.out
+    );
+}
+
 #[test]
 fn arguments_that_make_no_sense_together_are_refused() {
     let s = Sample::new();
@@ -953,6 +1152,26 @@ fn arguments_that_make_no_sense_together_are_refused() {
             "cannot be used with",
         ),
         (vec!["launch", "--task", "x"], "--task goes with --only"),
+        (
+            vec!["launch", "--xctestrun", "x.xctestrun"],
+            "--xctestrun goes with --only",
+        ),
+        (
+            vec!["--only", LAUNCH, "--xctestrun", "nope.xctestrun"],
+            "nope.xctestrun is no .xctestrun file",
+        ),
+        (
+            vec!["--only", LAUNCH, "--xctestrun", ".kr.toml"],
+            ".kr.toml is no .xctestrun file",
+        ),
+        (
+            vec!["--only", LAUNCH, "--xctestrun", GIVEN, "--remote", "mini"],
+            "cannot be used with",
+        ),
+        (
+            vec!["--only", LAUNCH, "--xctestrun", GIVEN, "--device", "x"],
+            "cannot be used with",
+        ),
         (
             vec!["launch", "--kind", "default"],
             "--kind goes with --only",

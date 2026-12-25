@@ -183,6 +183,8 @@ pub struct TestTarget {
     /// The app under test (UI tests) or the host app (unit tests), if any.
     pub app: Option<PathBuf>,
     pub ui: bool,
+    /// Everything built that it needs (`DependentProductPaths`).
+    pub needs: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,6 +254,19 @@ impl XcTestRun {
         })
     }
 
+    /// What running the tests uses of the products directory, without what is inside
+    /// something else of it.
+    pub fn products(&self) -> Vec<&Path> {
+        let all: BTreeSet<&Path> = self
+            .targets
+            .iter()
+            .flat_map(|t| t.needs.iter().chain([&t.bundle]).chain(&t.app))
+            .map(PathBuf::as_path)
+            .collect();
+        let inside = |path: &Path| path.ancestors().skip(1).any(|p| all.contains(p));
+        all.iter().copied().filter(|path| !inside(path)).collect()
+    }
+
     pub fn target(&self, name: &str) -> Option<&TestTarget> {
         self.targets.iter().find(|t| t.name == name)
     }
@@ -275,7 +290,16 @@ fn target(entry: &plist::Dictionary) -> Option<TestTarget> {
         Some(app) => Some(resolve(&app)),
         None => host.filter(|h| h.extension().is_some_and(|x| x == "app")),
     };
+    let needs = entry
+        .get("DependentProductPaths")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.as_string())
+        .map(resolve)
+        .collect();
     Some(TestTarget {
+        needs,
         module: text("ProductModuleName").unwrap_or_else(|| name.clone()),
         name,
         bundle,
