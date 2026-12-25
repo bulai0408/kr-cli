@@ -437,6 +437,7 @@ fn a_device_lost_before_an_item_makes_it_unverified() {
         why.starts_with("lost 蔡煜恒的 iPad Mini: ") && why.ends_with("; the item did not start"),
         "{why}"
     );
+    assert_eq!(end["fields"]["not_run"], why, "{end}");
 }
 
 #[test]
@@ -514,6 +515,10 @@ fn a_cable_pulled_mid_run_makes_the_items_unverified_though_wifi_still_reaches_t
                 e["fields"]["tests"]["unverified"].as_u64() >= Some(1),
                 "{e}"
             );
+            // Only the second one never started.
+            let why = e["fields"]["unverified_reason"].as_str().unwrap();
+            let never = why.ends_with("did not start");
+            assert_eq!(e["fields"]["not_run"].is_string(), never, "{e}");
             e["fields"]["unverified_reason"]
                 .as_str()
                 .unwrap()

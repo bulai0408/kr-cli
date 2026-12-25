@@ -296,7 +296,7 @@ fn an_item_the_hosts_kr_failed_on_keeps_that_error_here() {
     let mut run = fixture("run-localhost").remove(0);
     run.stdout = run.stdout.replacen(
         "\"xcresult\": null",
-        "\"kr_error\": \"panicked\", \"xcresult\": null",
+        "\"kr_error\": \"panicked\", \"not_run\": \"no lane\", \"xcresult\": null",
         1,
     );
     assert!(run.stdout.contains("panicked"));
@@ -315,6 +315,7 @@ fn an_item_the_hosts_kr_failed_on_keeps_that_error_here() {
         errors,
         [serde_json::json!("panicked"), serde_json::json!(null)]
     );
+    assert_eq!(r.events_of("item_end")[0]["fields"]["not_run"], "no lane");
 }
 
 #[test]
@@ -1159,6 +1160,9 @@ fn a_host_lost_during_the_run_leaves_every_item_unverified() {
                 .starts_with("lost the connection to localhost during the run: "),
             "{e}"
         );
+        // Nobody knows whether it started, so it is no sample.
+        let event: kr_events::Event = serde_json::from_value(e.clone()).unwrap();
+        assert!(!event.is_item_sample(), "{e}");
     }
     let end = &r.events_of("run_end")[0];
     assert_eq!(end["fields"]["ok"], false);
