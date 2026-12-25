@@ -2,6 +2,7 @@
 //! through `scripts/sandbox.sh` (`.cargo/config.toml`). kr ends processes, and a mutated
 //! check in it once ended nearly all the programs of whoever ran the tests.
 
+#![allow(clippy::disallowed_methods, reason = "only what a test started itself")]
 #![cfg(target_os = "macos")]
 
 use std::os::unix::fs::PermissionsExt;

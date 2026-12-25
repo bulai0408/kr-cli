@@ -294,7 +294,7 @@ fn lease_and_run(
             },
         )?
     };
-    let (taken, device) =
+    let (mut taken, device) =
         slots::take_with_device(ctx, loaded, runner, run_id, &task, &mut request)?;
     let lease = match device.boot(loaded, run_id, simctl, &task, taken.slot.index()) {
         Ok(lease) => lease,
@@ -319,6 +319,10 @@ fn lease_and_run(
     held.retain(|(r, _)| *r != Resource::Sim);
     held.push((Resource::Sim, taken.slot.index()));
     let (name, udid) = (lease.name().to_owned(), lease.udid().to_owned());
+    // Not the command's CPU progress: a UI test does its work in the simulator (ADR 0030).
+    taken.slot.set_limits(limits)?;
+    let records = vec![taken.slot.command_record()?, lease.command_record()];
+    let recording = slots::recording(records);
     let result = run_command(
         &args.command,
         None,
@@ -329,6 +333,7 @@ fn lease_and_run(
         ],
         limits,
     );
+    drop(recording);
     let released = lease.release();
     log.append(&Event::now(
         run_id,

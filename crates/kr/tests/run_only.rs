@@ -2,6 +2,8 @@
 //! `tests/fixtures/run/named` are a real run of the sample project (Xcode 27.3, iOS 18.6),
 //! with the simulator's UDID and the `.xctestrun` name of the other fixtures.
 
+#![allow(clippy::disallowed_methods, reason = "only what a test started itself")]
+
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 

@@ -1,0 +1,114 @@
+//! Which processes belong to a command kr started, and signals to them and to nobody else
+//! (ADR 0030).
+//!
+//! A process or group ID names whoever has it at the moment, and IDs are given out again.
+//! So whoever knows a process only by its ID cannot signal it with kill(2): it may have
+//! another owner by the time the signal goes out, however late it was checked. There are two
+//! ways here, and no other in kr (`clippy.toml` forbids `libc::kill`):
+//!
+//! - [`OwnChild`]: a child this process started and has not reaped. Until then nobody else
+//!   gets its ID, nor that of the group it leads, so the group can be signalled. Reaping
+//!   consumes it.
+//! - [`Member`]: any other process. It is known by the kernel's unique ID, which is never given
+//!   out twice, and belongs to the command for good once that was shown. Each signal reads its
+//!   identity anew and names it to the kernel, which compares and sends in one step.
+//!
+//! Nothing here hands out a target for a signal. Process IDs that others see are to be shown.
+
+mod command;
+#[cfg(any(test, feature = "fake"))]
+pub mod fake;
+mod own;
+mod sys;
+mod tree;
+
+pub use command::RunningCommand;
+pub use own::OwnChild;
+pub use tree::{Ending, Member, Owner, Sample, Tree, tree};
+
+/// Who a process is, from one look of the kernel's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Identity {
+    /// Never given to another process until the system restarts.
+    pub unique: u64,
+    /// That of the process that forked it. 1, launchd, if it became another program (exec)
+    /// after that one was gone.
+    pub parent: u64,
+    /// Changes when the ID gets a new owner, and when the process becomes another program.
+    pub version: i32,
+}
+
+/// What came of a signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sent {
+    Yes,
+    /// Nobody has this ID and version any more.
+    NotThere,
+    /// Another user's process.
+    NotAllowed,
+    /// This system cannot send a signal to an identity (macOS before 14.4).
+    Unsupported,
+}
+
+/// What kr asks the system about processes. There is no way to signal a mere ID.
+pub trait System {
+    /// `None` if no process has the ID, or it only waits for its parent to reap it.
+    fn identity(&self, pid: u32) -> Option<Identity>;
+    /// See [`start_time`].
+    fn start_time(&self, pid: u32) -> Option<u64>;
+    /// Names the time since the system started; the unique IDs begin again with each.
+    fn boot(&self) -> Option<String>;
+    fn group(&self, pgid: u32) -> Vec<u32>;
+    fn children(&self, pid: u32) -> Vec<u32>;
+    /// CPU time in nanoseconds.
+    fn cpu(&self, pid: u32) -> Option<u64>;
+    /// Signals process `pid` if it is still the one with `version`. The system must compare and
+    /// send in one step.
+    fn signal(&self, pid: u32, version: i32, signal: i32) -> Sent;
+}
+
+/// This machine.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Machine;
+
+impl System for Machine {
+    fn identity(&self, pid: u32) -> Option<Identity> {
+        sys::identity(pid)
+    }
+    fn start_time(&self, pid: u32) -> Option<u64> {
+        sys::started(pid)
+    }
+    fn boot(&self) -> Option<String> {
+        sys::boot()
+    }
+    fn group(&self, pgid: u32) -> Vec<u32> {
+        sys::group(pgid)
+    }
+    fn children(&self, pid: u32) -> Vec<u32> {
+        sys::children(pid)
+    }
+    fn cpu(&self, pid: u32) -> Option<u64> {
+        sys::cpu(pid)
+    }
+    fn signal(&self, pid: u32, version: i32, signal: i32) -> Sent {
+        sys::signal(pid, version, signal)
+    }
+}
+
+/// When process `pid`, of any user, started, as the system reports it: microseconds since the
+/// epoch on macOS, clock ticks since boot on Linux. Only compared for equality. `None` if there
+/// is no such process. Also called between fork and exec, as is [`unique_id`]: on macOS both
+/// must stay a plain system call into a buffer on the stack.
+pub fn start_time(pid: u32) -> Option<u64> {
+    sys::started(pid)
+}
+
+/// [`Identity::unique`] of process `pid`, of any user.
+pub fn unique_id(pid: u32) -> Option<u64> {
+    sys::identity(pid).map(|i| i.unique)
+}
+
+/// See [`System::boot`].
+pub fn boot() -> Option<String> {
+    sys::boot()
+}

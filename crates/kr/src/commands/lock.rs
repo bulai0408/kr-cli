@@ -1,4 +1,4 @@
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -8,7 +8,8 @@ use anyhow::{Context, Result};
 use clap::Args;
 use jiff::Timestamp;
 use kr_events::{Event, EventKind, RunId};
-use kr_resource::hold::{self as tree, Limits, Over, Probe, Progress, Sample, SystemProbe};
+use kr_process::{Ending, Machine, Owner, tree};
+use kr_resource::hold::{Limits, Over, Progress, check, observe};
 use kr_resource::{Resource, Slot};
 use serde_json::json;
 
@@ -187,14 +188,11 @@ pub(crate) struct Reclaim {
     pub processes: usize,
 }
 
-/// A limit was reached: what was over, the tree then (each process with its start
-/// time) and how many processes it had, and when SIGTERM went.
-struct Ending {
+/// A limit was reached: what was over, how many processes the tree had, and when SIGTERM went.
+struct TakenBack {
     over: Over,
-    /// The tree when kr sent SIGTERM.
-    term_sample: Sample,
-    snapshot: Vec<(u32, u64)>,
     processes: usize,
+    ending: Ending,
     since: Instant,
 }
 
@@ -230,95 +228,81 @@ pub(crate) fn run_command(
     ] {
         signal_hook::flag::register_usize(signal, Arc::clone(&pending), signal as usize)?;
     }
-    let mut child = std::process::Command::new(program)
+    let mut started = std::process::Command::new(program);
+    started
         .args(args)
         .env(HELD_VAR, format_held(held))
-        .envs(extra_env.iter().copied())
-        .process_group(0)
-        .spawn()
+        .envs(extra_env.iter().copied());
+    let child = kr_exec::spawn(&mut started)
         .with_context(|| format!("failed to start `{}`", command.join(" ")))?;
-    kr_exec::notify_spawn(kr_exec::Spawn::Started(child.id()));
     // Record the command's process group right away, so the slot counts as held
     // ("orphan") if kr dies. The signal handlers above keep SIGINT/TERM/HUP from
     // killing kr in between; only a SIGKILL during the microseconds between spawn and
     // this write leaves the command unrecorded.
     let started = match slot.as_deref_mut() {
         Some(slot) => {
-            slot.set_child_pid(child.id())?;
+            slot.set_command(child.command())?;
             slot.set_limits(limits)?;
             slot.holder().started
         }
         None => Timestamp::now(),
     };
-    let pgid = libc::pid_t::try_from(child.id())?;
-    let probe = SystemProbe;
     let mut progress: Option<Progress> = None;
     let mut sampled = Instant::now();
     let mut recorded: Option<Instant> = None;
     let mut dirty = false;
-    let mut ending: Option<Ending> = None;
+    let mut taken_back: Option<TakenBack> = None;
     let mut killed = false;
     loop {
-        if let Some(status) = child.try_wait()? {
-            kr_exec::notify_spawn(kr_exec::Spawn::Finished(child.id()));
+        if child.has_exited()? {
+            if let Some(t) = &mut taken_back {
+                // End what is left of its tree before the leader is reaped, as long as the
+                // group is certainly its own.
+                t.ending.kill(&Machine, Owner::Child(&child));
+            }
+            let pid = child.id();
+            let status = child.reap()?;
+            kr_exec::notify_spawn(kr_exec::Spawn::Finished(pid));
             let code = status
                 .code()
                 .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
-            let Some(Ending {
-                over,
-                term_sample,
-                snapshot,
-                processes,
-                ..
-            }) = ending
-            else {
-                return Ok(Finished {
+            return Ok(match taken_back {
+                None => Finished {
                     code,
                     reclaimed: None,
-                });
-            };
-            // The leader is gone; end what is left of its tree.
-            tree::kill_rest(&probe, child.id(), &term_sample, &snapshot);
-            return Ok(Finished {
-                code: hold::EXIT_RECLAIMED,
-                reclaimed: Some(Reclaim { over, processes }),
+                },
+                Some(TakenBack {
+                    over, processes, ..
+                }) => Finished {
+                    code: hold::EXIT_RECLAIMED,
+                    reclaimed: Some(Reclaim { over, processes }),
+                },
             });
         }
         let signal = pending.swap(0, Ordering::SeqCst);
         if signal != 0 {
-            // SAFETY: plain kill(2) on the child's process group.
-            unsafe { libc::kill(-pgid, signal as libc::c_int) };
+            child.signal_group(signal as i32);
         }
-        if let Some(Ending {
-            term_sample,
-            snapshot,
-            since,
-            ..
-        }) = &ending
-        {
-            if !killed && since.elapsed() >= hold::GRACE {
+        if let Some(t) = &mut taken_back {
+            if !killed && t.since.elapsed() >= hold::GRACE {
                 killed = true;
-                // Sampled again: a process from the SIGTERM sample may be gone and its
-                // ID given to another.
-                tree::kill_rest(&probe, child.id(), term_sample, snapshot);
+                t.ending.kill(&Machine, Owner::Child(&child));
             }
         } else if progress.is_none() || sampled.elapsed() >= SAMPLE_EVERY {
             sampled = Instant::now();
             let mut moving = false;
-            if let Some(sample) = probe.sample(child.id(), progress.as_ref().map(|p| &p.sample)) {
+            let owner = Owner::Child(&child);
+            if let Some(tree) = tree(&Machine, owner, progress.as_ref().map(|p| &p.sample)) {
                 let now = Timestamp::now();
-                let next = tree::observe(progress.as_ref(), sample, now, limits.min_cpu());
+                let sample = tree.sample.clone();
+                let next = observe(progress.as_ref(), sample, now, limits.min_cpu());
                 moving = progress.as_ref() != Some(&next);
                 dirty |= moving;
-                if let Some(over) = tree::check(&limits, started, &next, now) {
-                    let snapshot = tree::snapshot(&next.sample.pids);
-                    // The leader is kr's own unreaped child, so the group is still ours.
-                    tree::signal_tree(Some(child.id()), &next.sample.pids, libc::SIGTERM);
-                    ending = Some(Ending {
+                if let Some(over) = check(&limits, started, &next, now) {
+                    taken_back = Some(TakenBack {
                         over,
-                        term_sample: next.sample.clone(),
-                        snapshot,
                         processes: next.sample.pids.len(),
+                        ending: Ending::begin(&Machine, owner, tree),
                         since: Instant::now(),
                     });
                 }

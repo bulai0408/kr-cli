@@ -1,0 +1,5 @@
+# 进程号和组号会被系统再分给别人。发信号只走 kr-process，它保证收到的就是那条命令（ADR 0030）。
+disallowed-methods = [
+    { path = "libc::kill", reason = "an ID may have a new owner; signal through kr_process, which proves whose it is (ADR 0030)" },
+    { path = "libc::killpg", reason = "an ID may have a new owner; signal through kr_process, which proves whose it is (ADR 0030)" },
+]

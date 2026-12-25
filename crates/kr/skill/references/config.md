@@ -211,7 +211,7 @@ Do not change an existing legacy bridge until the owner confirms all callers mig
 | `compilation_cache` | Size of each project's shared compilation cache; defaults below. `kr doctor` shows each cache's size and last use. | `[compilation_cache]` |
 | `hold` | When kr takes a slot back from a stuck or overlong holder, per resource (ADR 0030, 0031); defaults below. `kr lock --stall-after/--max-hold` override for one call. | `[hold.light]` |
 | `hold.build` | Limits on `build` holds: stall_after 10m, max_hold off. | `[hold.build]` |
-| `hold.sim` | Limits on `sim` holds: both off; simulator work runs outside kr's process tree. `kr pool lease` uses only max_hold. | `[hold.sim]` |
+| `hold.sim` | Limits on `sim` holds: both off; simulator work runs outside kr's process tree. `kr pool lease` uses only max_hold, and so does what a killed `kr run` left running. | `[hold.sim]` |
 | `hold.light` | Limits on `light` holds: stall_after 10m, max_hold 1h30m. | `[hold.light]` |
 | `hold.<resource>.stall_after` | End the command and give the slot back when its whole process tree made no progress this long (no process started or ended, under 1s of CPU per 10m); a duration or "off". | `"10m"` |
 | `hold.<resource>.max_hold` | End the command and give the slot back after holding it this long; a duration or "off". | `"1h"` |

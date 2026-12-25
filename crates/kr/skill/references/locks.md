@@ -65,6 +65,20 @@ ends the tree (SIGTERM, SIGKILL 5s later), gives the slot back and exits 124 wit
 the task, how long it was still or held, and how to raise the limit (`--json`:
 `{"reclaimed": {...}}` on stderr). If kr itself was killed and its command is
 stuck, the next waiter ends it the same way. kr only ends commands kr started.
+Such a command keeps its slot, and its simulator, while it runs or processes of its group
+do (`ORPHAN` in `kr queue`); both are free by themselves once it ends. Waiters end it only
+at a limit: for `sim` set `[hold.sim] max_hold`. What kr cannot prove to belong to the
+command holds nothing and is never ended: late background processes of a command that
+itself has ended, or records of older kr. If such a process still uses a simulator, end
+it yourself. To end an orphan yourself, use what `kr queue` prints (`end_command` in its
+JSON): `kill -- -<group>`, with the two dashes. It ends the whole group and works when the
+command itself has ended and only its background processes are left; `kill <pid>` does not.
+kr cannot end a command that runs as another user (sudo): it says so, keeps the slot held,
+lets others wait undisturbed and tries again every 10 minutes; use `sudo kill -- -<group>`.
+On macOS before 14.4 kr ends no orphans. A real device has no limit and is not in
+`kr queue`: the group is `child_pid` in
+`<state dir>/resources/devices/<UDID>/device/slot-1.lock`. A simulator stays booted after
+such a command until its next lease.
 A long build or test that computes is never taken for stuck; pass `--stall-after
 off` only for a command that legitimately waits without CPU for that long (e.g. on
 the network). `kr pool lease --max-hold` has no stall limit: the simulator works

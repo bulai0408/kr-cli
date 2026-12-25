@@ -2,6 +2,8 @@
 //! locks and queues. Only the commands they run (simctl, xcodebuild, xcresulttool) are
 //! replayed, made up for each part from the recorded ones.
 
+#![allow(clippy::disallowed_methods, reason = "only what a test started itself")]
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
@@ -61,6 +63,10 @@ struct Tests {
     until: Vec<PathBuf>,
     /// How long a device takes to shut down.
     shutdown: Duration,
+    /// Each device that is shut down is noted here.
+    shut: Option<PathBuf>,
+    /// Each part runs a real command, which notes here when it had which device.
+    notes: Option<PathBuf>,
 }
 
 impl Tests {
@@ -82,6 +88,8 @@ impl Tests {
             lost: Vec::new(),
             until: Vec::new(),
             shutdown: Duration::ZERO,
+            shut: None,
+            notes: None,
         }
     }
 
@@ -136,6 +144,8 @@ impl Tests {
             r.repeats = true;
             if r.args.iter().any(|a| a == "shutdown") {
                 r.duration_ms = Some(self.shutdown.as_millis() as u64);
+                let note = |file: &PathBuf| format!("echo {RECORDED} >> '{}'", file.display());
+                r.really = self.shut.as_ref().map(note);
             }
             if r.args
                 .starts_with(&["simctl".into(), "list".into(), "devices".into()])
@@ -197,7 +207,14 @@ impl Tests {
                 name: "Info.plist".into(),
                 text: String::new(),
             }];
-            recs.extend((1..=DEVICES).map(|n| on_device(&run, n)));
+            recs.extend((1..=DEVICES).map(|n| {
+                let mut run = on_device(&run, n);
+                if let Some(notes) = &self.notes {
+                    let takes = Duration::from_millis(run.duration_ms.take().unwrap());
+                    run.really = Some(noting(notes, &device(n), takes));
+                }
+                run
+            }));
 
             let mut results = kind("get");
             results.args = ["xcresulttool", "get", "test-results", "tests", "--path"]
@@ -257,6 +274,7 @@ fn on_device(r: &Recording, n: usize) -> Recording {
         *a = a.replace(RECORDED, &udid(n));
     }
     r.stdout = r.stdout.replace(&device(1), &device(n));
+    r.really = r.really.map(|script| script.replace(RECORDED, &udid(n)));
     r
 }
 
@@ -633,21 +651,20 @@ fn a_stop_ends_every_lane_and_leaves_nothing_held() {
     let names = |key: &str| aborted[key].as_array().unwrap().len();
     assert_eq!(names("interrupted") + names("not_started"), 3, "{aborted}");
     assert_eq!(mac.of("sim_released").len(), 3);
-    nothing_is_held(&mac);
+    assert!(nothing_is_held(&mac));
 }
 
-/// No slot, device or place in the queue is held any more, also by a kr that is gone.
-fn nothing_is_held(mac: &Mac) {
+/// Whether no slot, device or place in the queue is held any more, also by a kr that is gone
+/// or its command.
+fn nothing_is_held(mac: &Mac) -> bool {
     let pool = kr_resource::Pool::new(mac.state().join("resources"));
     let sim = kr_resource::Resource::Sim;
     let status = pool.status(sim, mac.sim as u32).unwrap();
-    assert!(status.holders.is_empty(), "{:?}", status.holders);
-    assert!(status.waiters.is_empty(), "{:?}", status.waiters);
-    assert!(pool.aside(sim).unwrap().is_empty());
     let locks = kr_sim::DeviceLocks::new(kr_sim::locks_dir(&mac.state()));
-    for n in 1..=DEVICES {
-        assert!(locks.is_free(&udid(n)), "{} is held", device(n));
-    }
+    status.holders.is_empty()
+        && status.waiters.is_empty()
+        && pool.aside(sim).unwrap().is_empty()
+        && (1..=DEVICES).all(|n| locks.is_free(&udid(n)))
 }
 
 /// From the events: never more slots held at once than there are. A slot is noted once it
@@ -729,7 +746,7 @@ fn a_lane_gives_its_simulator_to_whoever_waits_once_its_part_is_done() {
             unsafe { libc::kill(other.id() as libc::pid_t, libc::SIGTERM) };
             other.wait().unwrap();
         }
-        nothing_is_held(&mac);
+        assert!(nothing_is_held(&mac));
     }
 }
 
@@ -758,7 +775,7 @@ fn a_lane_gives_its_simulator_to_whoever_waits_for_one_though_slots_are_free() {
     let released = mac.of("slot_released");
     let yielded = released.iter().filter(|f| f["yielded"] == true);
     assert_eq!(yielded.count(), 1, "{released:#?}");
-    nothing_is_held(&mac);
+    assert!(nothing_is_held(&mac));
 }
 
 #[test]
@@ -768,6 +785,8 @@ fn the_simulator_that_is_given_away_is_shut_down_and_free_while_the_run_goes_on(
     let mac = Mac::new(8);
     // The run is not over before the other one is.
     tests.until = vec![mac.gate(1), mac.gate(2)];
+    let shut = mac.home.path().join("shut.txt");
+    tests.shut = Some(shut.clone());
     mac.remember(&tests);
     let run = mac.start(&tests, &[]);
     mac.wait_for("four lanes", |m| m.of("sim_leased").len() == 4);
@@ -783,8 +802,15 @@ fn the_simulator_that_is_given_away_is_shut_down_and_free_while_the_run_goes_on(
     mac.wait_for_waiters(1);
     mac.go(1);
     let waiter = finish(waiter);
+    // By the run alone: each before it booted, and the one it gave away once more.
+    let shut = std::fs::read_to_string(shut).unwrap();
     mac.go(2);
     assert_eq!(waiter.code, Some(0), "{}{}", waiter.out, waiter.err);
+    for n in 1..=DEVICES {
+        let times = shut.lines().filter(|l| *l == udid(n)).count();
+        let given_away = device(n) == third;
+        assert_eq!(times, 1 + usize::from(given_away), "{}: {shut}", device(n));
+    }
     let ran = finish(run);
     assert_eq!(ran.code, Some(0), "{}{}", ran.out, ran.err);
     let events = mac.events();
@@ -907,7 +933,7 @@ fn a_run_ends_or_stops_without_the_lanes_it_did_not_get() {
         unsafe { libc::kill(other.id() as libc::pid_t, libc::SIGTERM) };
         other.wait().unwrap();
     }
-    nothing_is_held(&mac);
+    assert!(nothing_is_held(&mac));
 }
 
 #[test]
@@ -935,14 +961,65 @@ impl Dice {
     }
 }
 
-/// Notes when it had which device, for as long as it had it.
-fn noting(mac: &Mac, seconds: f64) -> String {
-    let file = mac.home.path().join("leases.txt");
+/// A command that takes a while and then notes in `file` that it had `device`, from when to
+/// when, and for which kr.
+fn noting(file: &Path, device: &str, takes: Duration) -> String {
     let now = "/usr/bin/perl -MTime::HiRes=time -e 'printf qq(%d), time*1000'";
-    format!(
-        "a=$({now}); sleep {seconds}; b=$({now}); echo \"$KR_SIM_NAME $a $b $PPID\" >> '{}'",
-        file.display()
-    )
+    let seconds = takes.as_secs_f64();
+    let file = file.display();
+    format!("a=$({now}); sleep {seconds}; b=$({now}); echo {device} $a $b $PPID >> '{file}'")
+}
+
+/// One command that used a slot, and a device unless that is "-".
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Used {
+    device: String,
+    from: i64,
+    to: i64,
+    /// Its kr; 1 if that was killed before the command could look.
+    pid: u32,
+}
+
+impl Used {
+    fn is_of(&self, killed: &[u32]) -> bool {
+        self.pid == 1 || killed.contains(&self.pid)
+    }
+}
+
+fn noted(file: &Path) -> Vec<Used> {
+    let text = std::fs::read_to_string(file).unwrap_or_default();
+    let mut all: Vec<Used> = text
+        .lines()
+        .map(|line| {
+            let words: Vec<&str> = line.split(' ').collect();
+            Used {
+                device: words[0].to_owned(),
+                from: words[1].parse().unwrap(),
+                to: words[2].parse().unwrap(),
+                pid: words[3].parse().unwrap(),
+            }
+        })
+        .collect();
+    all.sort();
+    all
+}
+
+/// Whoever had a device had it alone, and never did more run than there are slots.
+fn nobody_got_too_much(used: &[Used], slots: usize) {
+    for pair in used.windows(2) {
+        let (one, other) = (&pair[0], &pair[1]);
+        let same = one.device == other.device && one.device != "-";
+        assert!(
+            !same || one.to <= other.from,
+            "at once: {one:?} and {other:?}"
+        );
+    }
+    for one in used {
+        let at_once = used
+            .iter()
+            .filter(|u| u.from <= one.from && one.from < u.to);
+        assert!(at_once.count() <= slots, "too many with {one:?}: {used:#?}");
+    }
 }
 
 /// Several worktrees run named tests while others lease devices and take plain slots; some
@@ -954,6 +1031,8 @@ fn everybody_wants_simulators(seed: u64, old: Option<&Path>) {
     tests.takes = Duration::from_millis(120);
     let mac = Mac::new(SIM);
     mac.remember(&tests);
+    let notes = mac.home.path().join("used.txt");
+    tests.notes = Some(notes.clone());
     let repos = ["repo", "second", "third"];
     for repo in &repos[1..] {
         mac.worktree(repo);
@@ -962,11 +1041,13 @@ fn everybody_wants_simulators(seed: u64, old: Option<&Path>) {
     let of_lease = Tests::new(1).recordings();
     let mut children: Vec<(&str, Child, bool)> = Vec::new();
     let mut killed = Vec::new();
+    let mut of_old = Vec::new();
     for n in 0..18 {
         let repo = repos[n % repos.len()];
         let seconds = 0.2 + dice.below(5) as f64 / 10.0;
-        let script = noting(&mac, seconds);
-        let sleep = format!("{seconds}");
+        let takes = Duration::from_secs_f64(seconds);
+        let script = noting(&notes, "$KR_SIM_NAME", takes);
+        let on_a_slot = noting(&notes, "-", takes);
         let (kind, recs, args): (_, _, Vec<&str>) = match dice.below(3) {
             0 => ("run", &of_run, tests.args()),
             1 => {
@@ -978,10 +1059,13 @@ fn everybody_wants_simulators(seed: u64, old: Option<&Path>) {
             _ => (
                 "lock",
                 &of_lease,
-                vec!["lock", "sim", "--task", "lock", "--", "sleep", &sleep],
+                vec![
+                    "lock", "sim", "--task", "lock", "--", "sh", "-c", &on_a_slot,
+                ],
             ),
         };
-        let mut cmd = match old.filter(|_| kind != "run" && dice.below(2) == 0) {
+        let old = old.filter(|_| kind != "run" && dice.below(2) == 0);
+        let mut cmd = match old {
             // It knows nothing of recordings that repeat.
             Some(old) => {
                 let needed = |r: &&Recording| ["xcrun", "sysctl", "git"].contains(&&*r.program);
@@ -989,6 +1073,7 @@ fn everybody_wants_simulators(seed: u64, old: Option<&Path>) {
                 let once = once.map(|r| Recording {
                     repeats: false,
                     until: None,
+                    really: None,
                     ..r.clone()
                 });
                 let many = once
@@ -1006,7 +1091,11 @@ fn everybody_wants_simulators(seed: u64, old: Option<&Path>) {
             }
             None => mac.command(repo, recs, &args),
         };
-        children.push((kind, cmd.spawn().unwrap(), false));
+        let child = cmd.spawn().unwrap();
+        if old.is_some() {
+            of_old.push(child.id());
+        }
+        children.push((kind, child, false));
         std::thread::sleep(Duration::from_millis(50 + dice.below(250)));
         if dice.below(3) == 0 {
             let victim = dice.below(children.len() as u64) as usize;
@@ -1031,35 +1120,21 @@ fn everybody_wants_simulators(seed: u64, old: Option<&Path>) {
     }
     never_more_slots_than_there_are(&mac, &killed);
 
-    // Whoever had a device had it alone: (device, from, to, its kr).
-    let mut had: Vec<(String, i64, i64, Option<u32>)> = Vec::new();
-    for end in mac.of("item_end") {
-        for (device, (start, end)) in parts(&end) {
-            had.push((device, start.as_millisecond(), end.as_millisecond(), None));
-        }
-    }
-    let leases = std::fs::read_to_string(mac.home.path().join("leases.txt")).unwrap_or_default();
-    for line in leases.lines() {
-        let words: Vec<&str> = line.split(' ').collect();
-        let time = |n: usize| words[n].parse::<i64>().unwrap();
-        had.push((words[0].to_owned(), time(1), time(2), words[3].parse().ok()));
-    }
-    let all = had.len();
-    // The command of a lease goes on for a moment after its kr was killed, without the
-    // device's lock; that is so in every kr since 0.1.
-    had.retain(|h| h.3.is_none_or(|kr| kr != 1 && !killed.contains(&kr)));
+    // The commands of those that were killed end, and nothing is left behind.
+    mac.wait_for("everything is given back", nothing_is_held);
+    let mut used = noted(&notes);
+    let of_killed = used.iter().filter(|u| u.is_of(&killed)).count();
     println!(
-        "seed {seed}: {all} uses of a device, {} by a kr that was not killed",
-        had.len()
+        "seed {seed}: {} commands, {of_killed} of them of a kr that was killed",
+        used.len()
     );
-    had.sort();
-    for pair in had.windows(2) {
-        let (one, other) = (&pair[0], &pair[1]);
-        assert!(
-            one.0 != other.0 || one.2 <= other.1,
-            "at once: {one:?} and {other:?}"
-        );
+    if old.is_some() {
+        // An older kr looks only at the lock of a device, so it takes one that the command
+        // of a killed kr still uses; and it does not record the command of its own lease.
+        // Between kr of this version all is well with them there too.
+        used.retain(|u| !of_old.contains(&u.pid) && !u.is_of(&killed));
     }
+    nobody_got_too_much(&used, SIM);
 
     let slots = mac.of("slot_acquired");
     let extra = slots.iter().filter(|f| f["extra"] == true).count();
@@ -1075,9 +1150,6 @@ fn everybody_wants_simulators(seed: u64, old: Option<&Path>) {
         killed.len(),
     );
 
-    // The commands of those that were killed end, and nothing is left behind.
-    std::thread::sleep(Duration::from_secs(1));
-    nothing_is_held(&mac);
     let ran = finish(mac.start(&tests, &[]));
     assert_eq!(ran.code, Some(0), "{}{}", ran.out, ran.err);
 }
@@ -1103,4 +1175,247 @@ fn an_older_kr_on_the_same_mac_gets_along() {
     for seed in [11, 12] {
         everybody_wants_simulators(seed, Some(Path::new(&old)));
     }
+
+    // It knows the slot of a command whose kr is gone, and not its device (ADR 0030).
+    let mut mac = Mac::new(1);
+    let notes = mac.home.path().join("used.txt");
+    let script = noting(&notes, "-", Duration::from_secs(3));
+    let mut victim = lease(&mac, &script);
+    let file = kr_sim::locks_dir(&mac.state()).join(format!("{}.lock", udid(1)));
+    mac.wait_for("its command", |_| kr_resource::command_is_alive(&file));
+    victim.kill().unwrap();
+    victim.wait().unwrap();
+    mac.kr = old.into();
+    let after = noting(&notes, "-", Duration::ZERO);
+    let args = ["lock", "sim", "--", "sh", "-c", &after];
+    let ran = finish(mac.command("repo", &[], &args).spawn().unwrap());
+    assert_eq!(ran.code, Some(0), "{}{}", ran.out, ran.err);
+    let used = noted(&notes);
+    assert_eq!(used.len(), 2);
+    assert!(used[0].to <= used[1].from, "{used:?}");
+}
+
+#[test]
+fn what_a_killed_kr_left_running_keeps_its_simulator_and_its_slot() {
+    // A run on all four simulators, or four leases; then others want them, by any slot.
+    for of_run in [true, false] {
+        let mac = Mac::new(4);
+        let notes = mac.home.path().join("used.txt");
+        let mut tests = Tests::of_many_classes(2);
+        tests.notes = Some(notes.clone());
+        tests.takes = Duration::from_millis(1000);
+        mac.remember(&tests);
+        let script = noting(&notes, "$KR_SIM_NAME", Duration::from_secs(2));
+        let victims: Vec<Child> = match of_run {
+            true => vec![mac.start(&tests, &[])],
+            false => (0..2).map(|_| lease(&mac, &script)).collect(),
+        };
+        let locks = kr_sim::DeviceLocks::new(kr_sim::locks_dir(&mac.state()));
+        mac.wait_for("two commands", |mac| {
+            let runs = |n: &usize| {
+                let file = kr_sim::locks_dir(&mac.state()).join(format!("{}.lock", udid(*n)));
+                kr_resource::command_is_alive(&file)
+            };
+            (1..=DEVICES).filter(runs).count() == 2
+        });
+        let pids: Vec<u32> = victims.iter().map(Child::id).collect();
+        for mut victim in victims {
+            // The kr process alone, by its PID.
+            victim.kill().unwrap();
+            victim.wait().unwrap();
+        }
+        assert!(!locks.is_free(&udid(1)) && !locks.is_free(&udid(2)));
+        // Two want a simulator, and two only a slot.
+        let slot_only = noting(&notes, "-", Duration::from_secs(2));
+        let args = ["lock", "sim", "--", "sh", "-c", &slot_only];
+        let only_a_slot = || mac.command("repo", &[], &args).spawn().unwrap();
+        let next = [
+            only_a_slot(),
+            only_a_slot(),
+            lease(&mac, &script),
+            lease(&mac, &script),
+        ];
+        for next in next {
+            let ran = finish(next);
+            assert_eq!(ran.code, Some(0), "{}{}", ran.out, ran.err);
+        }
+        let used = noted(&notes);
+        assert_eq!(used.iter().filter(|u| u.is_of(&pids)).count(), 2);
+        assert_eq!(used.len(), 6);
+        nobody_got_too_much(&used, 4);
+        assert!(nothing_is_held(&mac));
+    }
+}
+
+#[test]
+fn what_a_killed_kr_left_running_is_ended_after_the_longest_hold_allowed() {
+    // Each has the only simulator somebody waits for, though slots are free.
+    for of_run in [true, false] {
+        let mac = Mac::new(8);
+        let notes = mac.home.path().join("used.txt");
+        let mut tests = Tests::new(1);
+        tests.notes = Some(notes.clone());
+        tests.takes = Duration::from_secs(8);
+        mac.remember(&tests);
+        let recs = tests.recordings();
+        let forever = noting(&notes, "$KR_SIM_NAME", Duration::from_secs(60));
+        let first = device(1);
+        let args = match of_run {
+            true => [&tests.args()[..], &["--name", &first]].concat(),
+            false => vec![
+                "pool", "lease", "--name", &first, "--", "sh", "-c", &forever,
+            ],
+        };
+        let limited = |args: &[&str], recs: &[Recording]| {
+            let mut cmd = mac.command("repo", recs, args);
+            cmd.env("KR_HOLD__SIM__MAX_HOLD", "3s").spawn().unwrap()
+        };
+        let mut victim = limited(&args, &recs);
+        let file = kr_sim::locks_dir(&mac.state()).join(format!("{}.lock", udid(1)));
+        mac.wait_for("its command", |_| kr_resource::command_is_alive(&file));
+        victim.kill().unwrap();
+        victim.wait().unwrap();
+        let begun = Instant::now();
+        let recs = Tests::new(1).recordings();
+        let next = limited(
+            &["pool", "lease", "--name", &device(1), "--", "true"],
+            &recs,
+        );
+        let ran = finish(next);
+        assert_eq!(ran.code, Some(0), "{}{}", ran.out, ran.err);
+        assert!(
+            begun.elapsed() < Duration::from_secs(25),
+            "{:?}",
+            begun.elapsed()
+        );
+        let reclaimed = mac.of("slot_reclaimed");
+        assert_eq!(reclaimed.len(), 1, "{reclaimed:#?}");
+        assert_eq!(
+            (&reclaimed[0]["by"], &reclaimed[0]["reason"]),
+            (&json!("waiter"), &json!("max_hold"))
+        );
+        assert!(noted(&notes).is_empty(), "it was ended before it was done");
+        assert!(nothing_is_held(&mac));
+    }
+}
+
+#[test]
+fn a_command_on_a_simulator_has_no_stall_limit_for_whoever_finds_it_without_its_kr() {
+    // A UI test works in the simulator, so its command may well do nothing for long.
+    for of_run in [true, false] {
+        let mac = Mac::new(6);
+        let mut tests = Tests::new(3);
+        tests.notes = Some(mac.home.path().join("used.txt"));
+        mac.remember(&tests);
+        let args = match of_run {
+            true => tests.args(),
+            false => vec!["pool", "lease", "--", "sleep", "1"],
+        };
+        let mut cmd = mac.command("repo", &tests.recordings(), &args);
+        cmd.env("KR_HOLD__SIM__STALL_AFTER", "1s")
+            .env("KR_HOLD__SIM__MAX_HOLD", "1h");
+        let child = cmd.spawn().unwrap();
+        let pool = kr_resource::Pool::new(mac.state().join("resources"));
+        let slot = mac.state().join("resources/sim/slot-1.lock");
+        mac.wait_for("its command", |_| kr_resource::command_is_alive(&slot));
+        let limits = pool.holder(kr_resource::Resource::Sim, 1).unwrap().limits;
+        let limits = limits.unwrap();
+        assert_eq!(
+            (limits.stall_after_secs, limits.max_hold_secs),
+            (None, Some(3600))
+        );
+        let ran = finish(child);
+        assert_eq!(ran.code, Some(0), "{}{}", ran.out, ran.err);
+    }
+}
+
+#[test]
+fn what_a_command_left_in_the_background_keeps_its_simulator_until_it_ends_or_is_ended() {
+    // The kr is killed, and then its command ends, but not all it started.
+    for limit in ["3s", "off"] {
+        let mac = Mac::new(8);
+        let notes = mac.home.path().join("used.txt");
+        let takes = Duration::from_secs(if limit == "off" { 5 } else { 60 });
+        let left = noting(&notes, "$KR_SIM_NAME", takes);
+        let script = format!(
+            "({left}) & while [ ! -e '{}' ]; do sleep 0.05; done",
+            mac.gate(1).display()
+        );
+        let first = device(1);
+        let recs = Tests::new(1).recordings();
+        let lease = |script: &str| {
+            let args = ["pool", "lease", "--name", &first, "--", "sh", "-c", script];
+            let mut cmd = mac.command("repo", &recs, &args);
+            cmd.env("KR_HOLD__SIM__MAX_HOLD", limit).spawn().unwrap()
+        };
+        let mut victim = lease(&script);
+        let file = kr_sim::locks_dir(&mac.state()).join(format!("{}.lock", udid(1)));
+        mac.wait_for("its command", |_| kr_resource::command_is_alive(&file));
+        let record: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let leader = record["child_pid"].as_u64().unwrap() as u32;
+        victim.kill().unwrap();
+        victim.wait().unwrap();
+        let mut other = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        mac.go(1);
+        mac.wait_for("its command to end", |_| {
+            kr_process::start_time(leader).is_none()
+        });
+        assert!(kr_resource::command_is_alive(&file));
+        let begun = Instant::now();
+        let ran = finish(lease("true"));
+        assert_eq!(ran.code, Some(0), "{}{}", ran.out, ran.err);
+        assert!(begun.elapsed() < Duration::from_secs(25), "{limit}");
+        let (reclaimed, ended) = (mac.of("slot_reclaimed").len(), noted(&notes).len());
+        let expected = if limit == "off" { (0, 1) } else { (1, 0) };
+        assert_eq!((reclaimed, ended), expected, "{limit}: {}", ran.err);
+        assert!(nothing_is_held(&mac));
+        assert!(
+            other.try_wait().unwrap().is_none(),
+            "it has nothing to do with kr"
+        );
+        other.kill().unwrap();
+        other.wait().unwrap();
+    }
+}
+
+#[test]
+fn a_run_with_a_hold_limit_that_cannot_be_read_does_not_start() {
+    let mac = Mac::new(8);
+    let tests = Tests::new(1);
+    mac.remember(&tests);
+    let mut cmd = mac.command("repo", &tests.recordings(), &tests.args());
+    let ran = finish(cmd.env("KR_HOLD__SIM__MAX_HOLD", "soon").spawn().unwrap());
+    assert_eq!(ran.code, Some(1), "{}{}", ran.out, ran.err);
+    assert!(
+        ran.err.contains("KR_HOLD__SIM__MAX_HOLD") && ran.err.contains("`soon` is not"),
+        "{}",
+        ran.err
+    );
+    assert!(mac.of("sim_leased").is_empty());
+}
+
+#[test]
+fn a_simulator_that_is_free_before_the_waiter_looks_again_was_taken_back_all_the_same() {
+    // Its command takes a moment to end, so the waiter finds the device free first.
+    let mac = Mac::new(8);
+    let first = device(1);
+    let recs = Tests::new(1).recordings();
+    let lease = |script: &str| {
+        let args = ["pool", "lease", "--name", &first, "--", "sh", "-c", script];
+        let mut cmd = mac.command("repo", &recs, &args);
+        cmd.env("KR_HOLD__SIM__MAX_HOLD", "2s").spawn().unwrap()
+    };
+    let mut victim = lease("trap 'sleep 0.2; exit' TERM; while :; do sleep 0.05; done");
+    let file = kr_sim::locks_dir(&mac.state()).join(format!("{}.lock", udid(1)));
+    mac.wait_for("its command", |_| kr_resource::command_is_alive(&file));
+    victim.kill().unwrap();
+    victim.wait().unwrap();
+    let ran = finish(lease("true"));
+    assert_eq!(ran.code, Some(0), "{}{}", ran.out, ran.err);
+    let reclaimed = mac.of("slot_reclaimed");
+    assert_eq!(reclaimed.len(), 1, "{reclaimed:#?}");
+    assert!(nothing_is_held(&mac));
 }

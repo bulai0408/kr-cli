@@ -8,7 +8,7 @@ use jiff::Timestamp;
 use kr_events::{Event, EventKind, RunId};
 use kr_exec::Runner;
 use kr_resource::legacy::{LegacyGuard, LegacyLock};
-use kr_resource::{Holder, Resource, Slot, Ticket, Turn};
+use kr_resource::{CommandRecord, Holder, Orphans, Resource, Slot, Ticket, Turn};
 use kr_sim::HeldDevice;
 use serde_json::json;
 
@@ -220,8 +220,7 @@ fn holder(ctx: &Ctx, loaded: &Loaded, task: &str) -> Holder {
         project: loaded.project().map(str::to_owned),
         task: task.to_owned(),
         pid: std::process::id(),
-        child_pid: None,
-        child_started: None,
+        command: None,
         started: Timestamp::now(),
         worktree: Some(
             loaded
@@ -232,6 +231,7 @@ fn holder(ctx: &Ctx, loaded: &Loaded, task: &str) -> Holder {
         ),
         limits: None,
         progress: None,
+        taking_back: None,
         wants: None,
     }
 }
@@ -353,7 +353,7 @@ fn take_in(
     let max_wait = policy.max_wait.get();
     let mut resumed = false;
     let mut announced = false;
-    let mut orphans_checked: Option<Instant> = None;
+    let mut orphans = OrphanWatch::new(pool, res);
     let mut device_wait = Duration::ZERO;
     // Kept while the task waits for a device.
     let mut place = Place(None);
@@ -383,11 +383,13 @@ fn take_in(
             check_still_waiting(res, request.as_deref())?;
             match try_take(pool, ticket, capacity, &holder, request.as_deref())? {
                 Got::NotYet => {}
-                got => break got,
+                got => {
+                    // What it waited for may be free because a command just ended.
+                    orphans.go_on(ctx, loaded, run_id)?;
+                    break got;
+                }
             }
-            if orphans_checked.is_none_or(|t| t.elapsed() >= ORPHAN_CHECK) {
-                orphans_checked = Some(Instant::now());
-                reclaim_orphans(ctx, loaded, run_id, pool, res)?;
+            if orphans.look(ctx, loaded, run_id)? {
                 continue;
             }
             if !announced {
@@ -411,7 +413,10 @@ fn take_in(
                 if ticket.pick(|udid| request.is_free(udid))?.is_some() {
                     break;
                 }
-                std::thread::sleep(POLL);
+                // What has the device may be a command without its kr, over its limit.
+                if !orphans.look(ctx, loaded, run_id)? {
+                    std::thread::sleep(POLL);
+                }
             }
             // At least what the events can show, so the lease is known to have waited.
             device_wait += since.elapsed().max(Duration::from_millis(1));
@@ -492,29 +497,49 @@ fn take_in(
     Ok((taken, granted))
 }
 
-/// Takes slots back from orphaned commands over their limits (ADR 0030). Only waiters
-/// do this: an orphan nobody waits for holds nobody up.
-fn reclaim_orphans(
-    ctx: &Ctx,
-    loaded: &Loaded,
-    run_id: RunId,
-    pool: &kr_resource::Pool,
-    res: Resource,
-) -> Result<()> {
-    let reclaimed =
-        pool.reclaim_orphans(res, &kr_resource::hold::SystemProbe, crate::hold::GRACE)?;
-    for r in reclaimed {
-        let fields = crate::hold::fields(
-            r.resource,
-            r.slot,
-            &r.holder,
-            &r.over,
-            r.processes,
-            crate::hold::By::Waiter,
-        );
-        crate::hold::report(ctx, loaded, run_id, fields, r.holder.project.as_deref())?;
+/// Takes slots back from orphaned commands over their limits (ADR 0030), a little each time a
+/// waiter looks for its slot. Only waiters do this: an orphan nobody waits for holds nobody up.
+struct OrphanWatch {
+    orphans: Orphans<'static>,
+    checked: Option<Instant>,
+}
+
+impl OrphanWatch {
+    fn new(pool: &kr_resource::Pool, res: Resource) -> Self {
+        Self {
+            orphans: Orphans::new(pool, res, &kr_process::Machine, crate::hold::GRACE),
+            checked: None,
+        }
     }
-    Ok(())
+
+    /// Never waits. Returns whether a slot came back.
+    fn look(&mut self, ctx: &Ctx, loaded: &Loaded, run_id: RunId) -> Result<bool> {
+        if self.checked.is_none_or(|t| t.elapsed() >= ORPHAN_CHECK) {
+            self.checked = Some(Instant::now());
+            self.orphans.check(Timestamp::now())?;
+        }
+        self.go_on(ctx, loaded, run_id)
+    }
+
+    /// Without looking for more. Also when the waiter has what it waited for.
+    fn go_on(&mut self, ctx: &Ctx, loaded: &Loaded, run_id: RunId) -> Result<bool> {
+        let (reclaimed, unended) = self.orphans.step(Timestamp::now())?;
+        for u in &unended {
+            crate::hold::say_unended(ctx, u);
+        }
+        for r in &reclaimed {
+            let fields = crate::hold::fields(
+                r.resource,
+                r.slot,
+                &r.holder,
+                &r.over,
+                r.processes,
+                crate::hold::By::Waiter,
+            );
+            crate::hold::report(ctx, loaded, run_id, fields, r.holder.project.as_deref())?;
+        }
+        Ok(!reclaimed.is_empty())
+    }
 }
 
 /// Gives the slot back and records slot_released.
@@ -786,6 +811,22 @@ fn announce_wait(
     Ok(())
 }
 
+/// Until the returned value is dropped, the commands this thread runs are in `records`: what
+/// they use counts as held while they run, also after this kr was killed (#113).
+pub fn recording(records: Vec<CommandRecord>) -> kr_exec::AroundChildren {
+    let ended = records.clone();
+    let note = move || records.iter().for_each(CommandRecord::note_this_process);
+    let ended = move || {
+        for record in &ended {
+            if let Err(e) = record.note_the_end() {
+                tracing::warn!("cannot write the record of a lock: {e:#}");
+            }
+        }
+    };
+    // SAFETY: `note_this_process` is made for it.
+    unsafe { kr_exec::around_children_here(note, ended) }
+}
+
 /// Keeps the old machine lock's owner pointing at a running child (ADR 0009): the
 /// newest one still running, else kr itself.
 pub fn watch_children() {
@@ -827,12 +868,12 @@ mod tests {
             project: None,
             task: task.into(),
             pid: std::process::id(),
-            child_pid: None,
-            child_started: None,
+            command: None,
             started: Timestamp::now(),
             worktree: None,
             limits: None,
             progress: None,
+            taking_back: None,
             wants: (!any_of.is_empty()).then(|| Wants {
                 any_of,
                 kind: "default".into(),

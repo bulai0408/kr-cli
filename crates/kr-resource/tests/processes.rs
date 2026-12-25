@@ -2,10 +2,12 @@
 //! process forked by one test thread briefly holds copies of another thread's lock
 //! files (with their locks) until it execs.
 
+#![allow(clippy::disallowed_methods, reason = "only what a test started itself")]
+
 use jiff::Timestamp;
 use std::sync::Mutex;
 
-use kr_resource::{Holder, Pool, Resource};
+use kr_resource::{Holder, Orphans, Pool, Resource};
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
@@ -14,12 +16,12 @@ fn holder(task: &str) -> Holder {
         project: Some("krill".into()),
         task: task.into(),
         pid: std::process::id(),
-        child_pid: None,
-        child_started: None,
+        command: None,
         started: Timestamp::now(),
         worktree: None,
         limits: None,
         progress: None,
+        taking_back: None,
         wants: None,
     }
 }
@@ -28,7 +30,7 @@ fn holder(task: &str) -> Holder {
 fn leave_orphan(dir: &std::path::Path, pgid: u32) {
     let mut h = holder("crashed");
     h.pid = 999_999;
-    h.child_pid = Some(pgid);
+    h.command = Some(kr_resource::RunningCommand::of(pgid));
     std::fs::create_dir_all(dir.join("build")).unwrap();
     std::fs::write(
         dir.join("build/slot-1.lock"),
@@ -144,14 +146,17 @@ fn alive(child: &mut std::process::Child) -> bool {
     child.try_wait().unwrap().is_none()
 }
 
+/// What a waiter does until all it ends has come to its end.
 fn reclaim(pool: &Pool) -> usize {
-    pool.reclaim_orphans(
-        Resource::Light,
-        &kr_resource::hold::SystemProbe,
-        std::time::Duration::from_secs(1),
-    )
-    .unwrap()
-    .len()
+    let grace = std::time::Duration::from_secs(1);
+    let mut orphans = Orphans::new(pool, Resource::Light, &kr_process::Machine, grace);
+    orphans.check(Timestamp::now()).unwrap();
+    let mut slots = 0;
+    for _ in 0..40 {
+        slots += orphans.step(Timestamp::now()).unwrap().0.len();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    slots
 }
 
 #[test]
@@ -182,8 +187,9 @@ fn a_waiter_never_ends_a_group_that_reused_the_id_of_a_recorded_command() {
 }
 
 #[test]
-fn a_record_without_the_leaders_start_time_is_never_ended_by_a_waiter() {
-    // Written by kr 0.1.4 or older: the group cannot be told apart from a reused one.
+fn a_record_without_the_leaders_start_time_holds_nothing_and_ends_nobody() {
+    // Written by kr 0.1.4 or older: the group cannot be told apart from a reused one, so
+    // nothing could ever take the slot back from it.
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let pool = Pool::new(dir.path());
@@ -193,11 +199,9 @@ fn a_record_without_the_leaders_start_time_is_never_ended_by_a_waiter() {
     assert_eq!(reclaim(&pool), 0);
     std::thread::sleep(std::time::Duration::from_millis(300));
     assert!(alive(&mut other));
-    // As before this change: held while the group lives, free once it is gone.
-    assert!(pool.is_held(Resource::Light, 1));
+    assert!(!pool.is_held(Resource::Light, 1));
     other.kill().unwrap();
     other.wait().unwrap();
-    assert!(!pool.is_held(Resource::Light, 1));
 }
 
 #[test]
@@ -206,7 +210,7 @@ fn a_waiter_ends_the_recorded_command_when_its_leader_is_the_same_process() {
     let dir = tempfile::tempdir().unwrap();
     let pool = Pool::new(dir.path());
     let mut orphan = unrelated_group();
-    let started = kr_resource::hold::start_time(orphan.id()).unwrap();
+    let started = kr_process::start_time(orphan.id()).unwrap();
     leave_stale_record(
         dir.path(),
         orphan.id(),
@@ -217,4 +221,118 @@ fn a_waiter_ends_the_recorded_command_when_its_leader_is_the_same_process() {
     std::thread::sleep(std::time::Duration::from_millis(300));
     assert!(!alive(&mut orphan));
     assert!(!pool.is_held(Resource::Light, 1));
+}
+
+/// The fields of a record that say which command it was.
+fn fields(command: &kr_resource::RunningCommand) -> serde_json::Value {
+    serde_json::to_value(command).unwrap()
+}
+
+/// A command whose leader is gone while `sleep`s in its group go on: one the leader
+/// started, or one a process started that is gone as well.
+fn left_behind(by_leader: bool) -> (kr_resource::RunningCommand, Vec<u32>) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::process::CommandExt;
+    let script = match by_leader {
+        true => "sleep 30 >&- & echo $!; read go",
+        false => "(sleep 30 >&- & echo $!); read go",
+    };
+    let mut leader = std::process::Command::new("sh")
+        .args(["-c", script])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    let mut out = BufReader::new(leader.stdout.take().unwrap());
+    out.read_line(&mut line).unwrap();
+    let command = kr_resource::RunningCommand::of(leader.id());
+    assert!(command.runs());
+    leader.stdin.take().unwrap().write_all(b"\n").unwrap();
+    leader.wait().unwrap();
+    (command, vec![line.trim().parse().unwrap()])
+}
+
+fn there(pids: &[u32]) -> bool {
+    pids.iter().all(|p| kr_process::start_time(*p).is_some())
+}
+
+fn end(pids: &[u32]) {
+    for pid in pids {
+        // SAFETY: plain kill(2) on a process this test started.
+        unsafe { libc::kill(*pid as libc::pid_t, libc::SIGKILL) };
+    }
+}
+
+#[test]
+fn what_is_left_of_a_command_without_its_leader_holds_the_slot_and_can_be_ended() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for by_leader in [true, false] {
+        for limited in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let pool = Pool::new(dir.path());
+            let mut other = unrelated_group();
+            let (command, left) = left_behind(by_leader);
+            let mut extra = fields(&command);
+            if !limited {
+                extra["limits"] = serde_json::json!({});
+            }
+            leave_stale_record(dir.path(), command.shown_pid(), extra);
+            assert!(pool.is_held(Resource::Light, 1));
+
+            // Held is what can be taken back, and only by its limit.
+            assert_eq!(reclaim(&pool), usize::from(limited));
+            assert_eq!(pool.is_held(Resource::Light, 1), !limited);
+            assert_eq!(there(&left), !limited);
+            end(&left);
+            let begun = std::time::Instant::now();
+            while pool.is_held(Resource::Light, 1) {
+                assert!(begun.elapsed() < std::time::Duration::from_secs(5));
+            }
+            assert!(alive(&mut other), "kr ended a group it never started");
+            other.kill().unwrap();
+            other.wait().unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_group_without_a_leader_that_may_not_be_the_recorded_one_holds_nothing_and_is_left_alone() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::new(dir.path());
+    let (command, left) = left_behind(false);
+    let known = fields(&command);
+    let id = known["child_id"].as_u64().unwrap();
+    let with = |field: &str, value: serde_json::Value| {
+        let mut record = known.clone();
+        record[field] = value;
+        record
+    };
+    for (what, extra) in [
+        (
+            "long after the command",
+            with("child_id", (id - 60_000).into()),
+        ),
+        ("before the command", with("child_id", (id + 60_000).into())),
+        (
+            "another start of the system",
+            with("child_boot", "other".into()),
+        ),
+        (
+            "no such field (0.1.9)",
+            with("child_boot", serde_json::Value::Null),
+        ),
+        (
+            "no such field (0.1.9)",
+            with("child_id", serde_json::Value::Null),
+        ),
+    ] {
+        leave_stale_record(dir.path(), command.shown_pid(), extra);
+        assert!(!pool.is_held(Resource::Light, 1), "{what}");
+        assert_eq!(reclaim(&pool), 0, "{what}");
+        assert!(there(&left), "{what}: kr ended what may not be its own");
+    }
+    end(&left);
 }

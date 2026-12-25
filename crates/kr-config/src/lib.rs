@@ -103,10 +103,10 @@ pub struct HoldLimits {
     /// of this window. Default: "10m" for build and light, "off" for sim (simulator
     /// processes are not in kr's process tree, so a UI test can be busy while the tree
     /// is still).
-    pub stall_after: Option<String>,
+    pub stall_after: Option<Limit>,
     /// Take the slot back after it has been held this long. Default: "1h30m" for
     /// light, "off" for build and sim.
-    pub max_hold: Option<String>,
+    pub max_hold: Option<Limit>,
 }
 
 /// A hold limit: a duration ("90s", "10m", "1h30m"), or "off" for none.
@@ -115,6 +115,41 @@ pub fn parse_limit(text: &str) -> Option<Option<std::time::Duration>> {
         return Some(None);
     }
     parse_timeout(text).map(Some)
+}
+
+/// A hold limit in a configuration file. Anything [`parse_limit`] does not know is an error
+/// where the configuration is read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Limit {
+    text: String,
+    value: Option<std::time::Duration>,
+}
+
+impl Limit {
+    /// `None`: no limit.
+    pub fn get(&self) -> Option<std::time::Duration> {
+        self.value
+    }
+}
+
+impl TryFrom<String> for Limit {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        match parse_limit(&text) {
+            Some(value) => Ok(Self { text, value }),
+            None => Err(format!(
+                "`{text}` is not a duration: write it like \"10m\" or \"1h30m\", or \"off\""
+            )),
+        }
+    }
+}
+
+impl From<Limit> for String {
+    fn from(limit: Limit) -> Self {
+        limit.text
+    }
 }
 
 /// A duration in a configuration file, such as "90s", "15m" or "1h30m". Anything else is an

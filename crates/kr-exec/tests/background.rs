@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods, reason = "only what a test started itself")]
+
 use std::time::{Duration, Instant};
 
 use kr_exec::{Command, RealRunner, Runner};

@@ -6,7 +6,8 @@ use anyhow::Result;
 use clap::Args;
 use jiff::Timestamp;
 use kr_events::{Event, EventKind, EventLog};
-use kr_resource::hold::{Probe, SystemProbe, no_progress_for};
+use kr_process::{Machine, Owner, tree};
+use kr_resource::hold::no_progress_for;
 use kr_resource::{Holder, Resource, Status, estimate_waits};
 use serde_json::{Value, json};
 
@@ -142,8 +143,9 @@ fn alive(event: &Event) -> bool {
         return false;
     };
     // SAFETY: signal 0 only tests existence/permission; it sends no signal.
-    (unsafe { libc::kill(pid, 0) == 0 })
-        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    #[expect(clippy::disallowed_methods, reason = "0 is no signal, it only looks")]
+    let there = unsafe { libc::kill(pid, 0) } == 0;
+    there || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 /// Mean hold time of the last releases of `res` in the past 7 days.
@@ -198,7 +200,7 @@ fn view(status: &Status, avg: Option<Duration>, now: Timestamp) -> Value {
                 v["project"] = json!(holder.project);
                 v["task"] = json!(holder.task);
                 v["pid"] = json!(holder.pid);
-                v["child_pid"] = json!(holder.child_pid);
+                v["child_pid"] = json!(holder.command.as_ref().map(|c| c.shown_pid()));
                 v["started"] = json!(holder.started);
                 v["held_seconds"] = json!(since(now, holder.started).as_secs());
                 let limits = holder.limits.unwrap_or_default();
@@ -207,13 +209,20 @@ fn view(status: &Status, avg: Option<Duration>, now: Timestamp) -> Value {
                 // Judged against a fresh sample: an orphan's record is only updated
                 // while someone waits, and a live holder writes at most every 5 s.
                 let still = holder.progress.as_ref().map(|p| {
-                    let sample = holder
-                        .child_pid
-                        .and_then(|pgid| SystemProbe.sample(pgid, Some(&p.sample)));
+                    let command = holder.command.as_ref();
+                    let tree =
+                        command.and_then(|c| tree(&Machine, Owner::Record(c), Some(&p.sample)));
+                    let sample = tree.map(|t| t.sample);
                     no_progress_for(p, sample.as_ref(), now, limits.min_cpu())
                 });
                 v["no_progress_seconds"] = json!(still.map(|d| d.as_secs()));
                 v["suspected_stall"] = json!(still.is_some_and(|d| suspected(d, &limits)));
+                if let Some(command) = holder.command.as_ref().filter(|_| h.orphan) {
+                    let failed = holder.taking_back.as_ref().is_some_and(|t| t.failed);
+                    let sudo = if failed { "sudo " } else { "" };
+                    v["end_command"] = json!(format!("{sudo}{}", command.how_to_end()));
+                    v["not_ended"] = json!(failed);
+                }
             }
             v
         })
@@ -273,10 +282,14 @@ fn print_human(v: &Value) {
     println!("{line}");
     for h in holders {
         let who = describe(h);
-        let orphan = if h["orphan"] == true {
-            " ORPHAN: kr is gone but its command still runs; kill it if it is stuck"
-        } else {
-            ""
+        let orphan = match h["end_command"].as_str() {
+            Some(how) if h["not_ended"] == true => format!(
+                " ORPHAN: kr is gone but its command still runs, and kr could not end it; end it with `{how}`"
+            ),
+            Some(how) => format!(
+                " ORPHAN: kr is gone but its command still runs; if it is stuck, end it with `{how}`"
+            ),
+            None => String::new(),
         };
         let stall = if h["suspected_stall"] == true {
             let limit = if h["stall_after_seconds"].is_null() {

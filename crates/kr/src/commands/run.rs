@@ -21,7 +21,8 @@ use kr_config::{
 };
 use kr_events::{Event, EventKind, RunId};
 use kr_exec::{Command, Output, Runner};
-use kr_resource::Resource;
+use kr_resource::hold::Limits;
+use kr_resource::{Resource, Slot};
 use kr_run::decision::{Affects, Decision};
 use kr_run::parts::{ItemEnd, OpenItems, PartEnd, PartOf, unaccounted};
 use kr_run::rejudge::{self, Saved};
@@ -540,6 +541,8 @@ struct Shared<'a> {
     given: Option<products::Given>,
     /// The real device the run's items run on (`kr run --device`).
     device: Option<kr_device::Device>,
+    /// `[hold.sim] max_hold`, for what is left running should this kr be killed.
+    max_hold_secs: Option<u64>,
 }
 
 /// Runs, and if a stop signal (SIGINT, SIGTERM, SIGHUP) ends it, records that, reports
@@ -554,6 +557,7 @@ fn execute(
     device: Option<&str>,
 ) -> Result<ExitCode> {
     let quarantine = Quarantine::load(root)?;
+    let limits = crate::hold::limits(loaded, Resource::Sim, &crate::hold::Flags::default())?;
     kr_exec::catch_stop_signals()?;
     let run_id = RunId::new();
     quarantine.observe(loaded, root, run_id)?;
@@ -573,6 +577,7 @@ fn execute(
         run_id,
         device,
         &quarantine,
+        limits.max_hold_secs,
     );
     match (result, kr_exec::stop_signal()) {
         // Stopped before any item ran, e.g. while building.
@@ -825,6 +830,7 @@ fn execute_run(
     run_id: RunId,
     device: Option<&str>,
     quarantine: &Quarantine,
+    max_hold_secs: Option<u64>,
 ) -> Result<ExitCode> {
     let started = Instant::now();
     let runner = ctx.runner()?;
@@ -943,6 +949,7 @@ fn execute_run(
         listed: OnceLock::new(),
         given,
         device,
+        max_hold_secs,
     };
     let mut results: Vec<ItemResult> = Vec::new();
     // Build suites passed when their build did.
@@ -1459,6 +1466,7 @@ fn run_on_device(
         None => format!("run on {}", device.name),
     };
     let taken = slots::take_device(s.ctx, s.loaded, s.runner, s.run_id, udid, &task)?;
+    let recording = slots::recording(vec![taken.slot.command_record()?]);
     let mut ok = true;
     let mut parts = Vec::new();
     for work in work {
@@ -1488,6 +1496,7 @@ fn run_on_device(
             results.push(r);
         }
     }
+    drop(recording);
     slots::give_back(s.loaded, s.run_id, taken, Some(if ok { 0 } else { 1 }))
 }
 
@@ -1700,9 +1709,18 @@ impl<'scope, 'env, 'data> Executor for RealLanes<'scope, 'env, 'data> {
             Action::Run(lane, work) => {
                 let (lease, _) = self.held[lane].lease.as_ref().expect("a lane runs leased");
                 let (name, udid) = (lease.name().to_owned(), lease.udid().to_owned());
+                let slot = self.held[lane].taken.as_ref().map(|t| &t.slot);
+                let slot = slot.map(Slot::command_record).transpose();
+                let device = lease.command_record();
                 let items = work.clone().parts();
                 self.held[lane].items = items.into_iter().map(|p| p.item.name).collect();
                 self.spawn(lane, move || {
+                    let slot = match slot {
+                        Ok(slot) => slot,
+                        Err(e) => return Report::done(Done::Failed(lane, e)),
+                    };
+                    let records = slot.into_iter().chain([device]).collect();
+                    let _recording = slots::recording(records);
                     let device = (name.as_str(), udid.as_str());
                     let done = match &work {
                         Work::List(named) => {
@@ -1850,10 +1868,18 @@ fn boot<'a>(
     s: &Shared<'_>,
     simctl: &'a Simctl<'a>,
     lane: LaneId,
-    taken: slots::Taken,
+    mut taken: slots::Taken,
     device: Granted,
 ) -> Report<'a> {
-    let leased = device.boot(s.loaded, s.run_id, simctl, &taken.task, taken.slot.index());
+    // For whoever waits, should this kr be killed; its own steps have timeouts (ADR 0030).
+    // Not `stall_after`: a UI test works in the simulator.
+    let limits = Limits {
+        stall_after_secs: None,
+        max_hold_secs: s.max_hold_secs,
+    };
+    let limited = taken.slot.set_limits(limits);
+    let leased = limited
+        .and_then(|()| device.boot(s.loaded, s.run_id, simctl, &taken.task, taken.slot.index()));
     match leased {
         Ok(lease) => Report {
             done: Done::Leased(lane),

@@ -1,5 +1,7 @@
 //! Multi-process tests of `kr lock` / `kr queue`: real processes compete for slots.
 
+#![allow(clippy::disallowed_methods, reason = "only what a test started itself")]
+
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -1424,17 +1426,28 @@ fn a_bad_hold_limit_names_the_flag_or_the_config_key() {
         "{stderr}"
     );
 
-    let out = m
-        .kr()
-        .args(["lock", "light", "--", "true"])
-        .env("KR_RESOURCES__LIGHT", "1")
-        .env("KR_HOLD__LIGHT__STALL_AFTER", "ten")
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    // One in the configuration is said to be where it is.
+    let limited = |more: &dyn Fn(&mut Command)| {
+        let mut kr = m.kr();
+        more(kr.args(["lock", "light", "--", "true"]));
+        let out = kr.output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let stderr = limited(&|kr| {
+        kr.env("KR_HOLD__LIGHT__STALL_AFTER", "ten");
+    });
     assert!(
-        stderr.contains("hold.light.stall_after = \"ten\""),
+        stderr.contains("KR_HOLD__LIGHT__STALL_AFTER") && stderr.contains("`ten` is not a dur"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("config.toml"), "{stderr}");
+    let file = m.dir.path().join(".config/kr/config.toml");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "[hold.light]\nmax_hold = \"soon\"\n").unwrap();
+    let stderr = limited(&|_| {});
+    assert!(
+        stderr.contains("config.toml:2:") && stderr.contains("`soon` is not a duration"),
         "{stderr}"
     );
 }
@@ -1471,6 +1484,12 @@ fn a_waiter_leaves_alone_a_group_that_got_the_id_of_a_dead_orphan() {
     assert!(record["child_started"].is_u64(), "{record}");
     record["child_pid"] = unrelated.id().into();
     std::fs::write(&slot, serde_json::to_vec(&record).unwrap()).unwrap();
+    let out = m.kr().args(["queue", "light"]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains(" 0/") && !text.contains("kill --"),
+        "nobody is to end what is not kr's: {text}"
+    );
 
     let start = Instant::now();
     let (code, stderr) = finish_with_stderr(
@@ -1491,4 +1510,117 @@ fn a_waiter_leaves_alone_a_group_that_got_the_id_of_a_dead_orphan() {
     assert!(reclaimed(&m).is_empty(), "{:?}", reclaimed(&m));
     unrelated.kill().unwrap();
     unrelated.wait().unwrap();
+}
+
+/// `kr queue light` for people.
+fn queue_text(m: &Machine) -> String {
+    let out = m.kr().args(["queue", "light"]).output().unwrap();
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn what_kr_queue_says_ends_an_orphan_does_so_also_without_its_leader() {
+    let m = Machine::new();
+    let go = m.dir.path().join("go");
+    let script = format!(
+        "sleep 61 >/dev/null 2>&1 & echo started >> \"$LOG\"; while [ ! -e '{}' ]; do sleep 0.05; done",
+        go.display()
+    );
+    let holder = lock_with(&m, "light", "left", &[], &script);
+    m.wait_for_line("started");
+    let held = |m: &Machine| m.queue_json()["resources"][2]["holders"][0].clone();
+    assert!(held(&m)["end_command"].is_null(), "its kr is there");
+    kill9(holder);
+    let leader = held(&m)["child_pid"].as_u64().unwrap() as u32;
+    std::fs::write(&go, "").unwrap();
+    wait_until(Duration::from_secs(5), || {
+        kr_process::start_time(leader).is_none()
+    });
+    let held = held(&m);
+    let end = held["end_command"].as_str().unwrap();
+    assert_eq!(end, format!("kill -- -{leader}"), "{held}");
+    assert_eq!(held["not_ended"], false);
+    let text = queue_text(&m);
+    assert!(text.contains(&format!("end it with `{end}`")), "{text}");
+    assert!(
+        Command::new("sh")
+            .args(["-c", end])
+            .status()
+            .unwrap()
+            .success()
+    );
+    wait_until(Duration::from_secs(5), || queue_text(&m).contains(" 0/"));
+}
+
+#[test]
+fn a_waiter_that_ends_an_orphan_hears_its_own_stop_signal_at_once() {
+    let m = Machine::new();
+    let holder = lock_with(
+        &m,
+        "light",
+        "stubborn",
+        &["--max-hold", "1s"],
+        // The kr that holds it would end it as well, so it goes first.
+        "trap '' TERM; echo started >> \"$LOG\"; while :; do sleep 0.2; done",
+    );
+    m.wait_for_line("started");
+    let group = m.queue_json()["resources"][2]["holders"][0]["child_pid"]
+        .as_i64()
+        .unwrap();
+    kill9(holder);
+    let waiter = lock_with(&m, "light", "waiter", &[], "echo waiter >> \"$LOG\"");
+    let slot = m.dir.path().join("state/resources/light/slot-1.lock");
+    wait_until(Duration::from_secs(8), || {
+        std::fs::read_to_string(&slot).is_ok_and(|text| text.contains("taking_back"))
+    });
+    // It is an orphan still while somebody ends it.
+    assert!(queue_text(&m).contains("ORPHAN"), "{}", queue_text(&m));
+    let begun = Instant::now();
+    let stop = Command::new("kill").arg(waiter.id().to_string()).status();
+    assert!(stop.unwrap().success());
+    let (code, stderr) = finish_with_stderr(waiter, Duration::from_secs(5));
+    assert_ne!(code, 0, "{stderr}");
+    assert!(
+        begun.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        begun.elapsed()
+    );
+    assert!(group_alive(group), "it was too early for SIGKILL");
+
+    // The next one does the rest.
+    let next = lock_with(&m, "light", "next", &[], "echo next >> \"$LOG\"");
+    let (code, stderr) = finish_with_stderr(next, Duration::from_secs(20));
+    assert_eq!(code, 0, "{stderr}");
+    assert!(!group_alive(group));
+    assert_eq!(reclaimed(&m).len(), 1);
+    assert!(!m.lines().contains(&"waiter".to_owned()));
+}
+
+#[test]
+fn a_command_over_its_limit_goes_with_all_it_started_however_stubborn() {
+    // The command minds SIGTERM or not; what it started, in its group and in one of its own,
+    // does not.
+    for minds in [true, false] {
+        let m = Machine::new();
+        let stubborn = "$SIG{TERM} = 'IGNORE'; open(my $f, '>>', $ENV{LOG}); print $f \"pid $$\\n\"; close $f; sleep 60";
+        let trap = if minds { "" } else { "trap '' TERM; " };
+        let script = format!(
+            "{trap}perl -e '{0}' & perl -e 'setpgrp(0, 0); {0}' & while :; do sleep 0.1; done",
+            stubborn.replace('\'', "\"")
+        );
+        let begun = Instant::now();
+        let holder = lock_with(&m, "build", "t", &["--max-hold", "2s"], &script);
+        let (code, stderr) = finish_with_stderr(holder, Duration::from_secs(20));
+        assert_eq!(code, 124, "{stderr}");
+        // One that does not mind has the grace, after the 2 seconds.
+        let took = begun.elapsed();
+        assert!(minds || took >= Duration::from_secs(7), "{took:?}");
+        let lines = m.lines();
+        let pids = lines.iter().filter_map(|l| l.strip_prefix("pid "));
+        let pids: Vec<u32> = pids.map(|p| p.parse().unwrap()).collect();
+        assert_eq!(pids.len(), 2, "{lines:?}");
+        wait_until(Duration::from_secs(2), || {
+            pids.iter().all(|p| kr_process::start_time(*p).is_none())
+        });
+    }
 }
