@@ -37,6 +37,7 @@ pub fn run(ctx: &Ctx, args: QueueArgs) -> Result<ExitCode> {
     let runner = ctx.runner()?;
     let events = log.read_since(Timestamp::UNIX_EPOCH)?;
     let load_waits = load_waits(&events);
+    let device_waits = device_waits(&events);
     let hardware = if load_waits.iter().any(|e| {
         resources
             .iter()
@@ -50,6 +51,11 @@ pub fn run(ctx: &Ctx, args: QueueArgs) -> Result<ExitCode> {
     for res in resources {
         let status = pool.status(res, loaded.capacity(res, runner.as_ref())?)?;
         let mut v = view(&status, avg_hold(&log, res), now);
+        v["device_waiters"] = if res == Resource::Sim {
+            device_waits.iter().map(|e| device_waiter(e, now)).collect()
+        } else {
+            json!([])
+        };
         v["load_waiters"] = json!(
             load_waits
                 .iter()
@@ -109,23 +115,64 @@ fn load_waits(events: &[Event]) -> Vec<&Event> {
             _ => {}
         }
     }
-    let mut waits: Vec<_> = pending
+    let mut waits: Vec<_> = pending.into_values().filter(|e| alive(e)).collect();
+    waits.sort_by_key(|e| e.ts);
+    waits
+}
+
+/// The waits for a pool device that still go on: each `device_wait` until the lease or the
+/// end of its task. Lanes of one run share a task name, so waits are counted off.
+fn device_waits(events: &[Event]) -> Vec<&Event> {
+    let mut pending: BTreeMap<_, Vec<&Event>> = BTreeMap::new();
+    for event in events {
+        let fields = &event.fields;
+        let key = (event.run_id, fields["task"].as_str().unwrap_or_default());
+        let ended = match event.kind {
+            EventKind::DeviceWait => {
+                pending.entry(key).or_default().push(event);
+                continue;
+            }
+            EventKind::SimLeased => fields["device_wait_ms"].as_u64() > Some(0),
+            // Given back without having run anything: the lease failed.
+            EventKind::SlotReleased => fields["resource"] == "sim" && fields["exit_code"].is_null(),
+            _ => false,
+        };
+        if ended && let Some(waits) = pending.get_mut(&key).filter(|w| !w.is_empty()) {
+            waits.remove(0);
+        }
+    }
+    let mut waits: Vec<&Event> = pending
         .into_values()
-        .filter(|e| {
-            let Some(pid) = e.fields["pid"]
-                .as_u64()
-                .and_then(|pid| libc::pid_t::try_from(pid).ok())
-                .filter(|pid| *pid > 0)
-            else {
-                return false;
-            };
-            // SAFETY: signal 0 only tests existence/permission; it sends no signal.
-            (unsafe { libc::kill(pid, 0) == 0 })
-                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-        })
+        .flatten()
+        .filter(|e| alive(e))
         .collect();
     waits.sort_by_key(|e| e.ts);
     waits
+}
+
+fn device_waiter(wait: &Event, now: Timestamp) -> Value {
+    json!({
+        "project": wait.project,
+        "task": wait.fields["task"],
+        "pid": wait.fields["pid"],
+        "kind": wait.fields["kind"],
+        "device": wait.fields["device"],
+        "waited_seconds": since(now, wait.ts).as_secs(),
+    })
+}
+
+/// Whether the kr that wrote `event` (its `pid`) still runs.
+fn alive(event: &Event) -> bool {
+    let Some(pid) = event.fields["pid"]
+        .as_u64()
+        .and_then(|pid| libc::pid_t::try_from(pid).ok())
+        .filter(|pid| *pid > 0)
+    else {
+        return false;
+    };
+    // SAFETY: signal 0 only tests existence/permission; it sends no signal.
+    (unsafe { libc::kill(pid, 0) == 0 })
+        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 /// Mean hold time of the last releases of `res` in the past 7 days.
@@ -245,6 +292,10 @@ fn print_human(v: &Value) {
     if !waiters.is_empty() {
         line += &format!(", {} waiting", waiters.len());
     }
+    let device_waiters = v["device_waiters"].as_array().map_or(0, Vec::len);
+    if device_waiters > 0 {
+        line += &format!(", {device_waiters} waiting for a device");
+    }
     if !v["avg_hold_seconds"].is_null() {
         line += &format!(", avg hold {}", secs(&v["avg_hold_seconds"]));
     }
@@ -284,6 +335,17 @@ fn print_human(v: &Value) {
         println!(
             "  {}. {} · waited {} · {eta}",
             i + 1,
+            describe(w),
+            secs(&w["waited_seconds"])
+        );
+    }
+    for w in v["device_waiters"].as_array().into_iter().flatten() {
+        let what = w["device"].as_str().map_or_else(
+            || format!("any `{}` device", w["kind"].as_str().unwrap_or("?")),
+            |name| format!("{name} only"),
+        );
+        println!(
+            "  waiting for a device: {} · waited {} · {what}",
             describe(w),
             secs(&w["waited_seconds"])
         );

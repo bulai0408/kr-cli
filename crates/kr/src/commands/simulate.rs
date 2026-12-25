@@ -173,6 +173,11 @@ struct Recorded {
     lanes: Vec<String>,
     capacity: usize,
     devices: BTreeMap<String, BTreeSet<String>>,
+    /// From getting a slot to a booted device, per lease: the boot and, while kr waited
+    /// for a device holding the slot, that wait. What the replay of this run needs.
+    lane_starts: Vec<Duration>,
+    /// The boots alone; what other settings are simulated with. Empty for runs of kr
+    /// 0.1.8 or older, whose `boot_ms` has the wait in it.
     boots: Vec<Duration>,
     build: Option<Duration>,
     measured: Duration,
@@ -251,7 +256,8 @@ fn recorded(run_id: RunId, events: &[Event]) -> Option<Recorded> {
     let device = |e: &Event| e.fields["device"].as_str().map(str::to_owned);
     let mut starts: BTreeMap<String, Timestamp> = BTreeMap::new();
     let mut ends: BTreeMap<String, (Timestamp, String, Duration)> = BTreeMap::new();
-    let (mut lanes, mut capacity, mut boots, mut build) = (Vec::new(), None, Vec::new(), None);
+    let (mut lanes, mut capacity, mut build) = (Vec::new(), None, None);
+    let (mut lane_starts, mut boots) = (Vec::new(), Vec::new());
     for e in events {
         let item = e.fields["item"].as_str().map(str::to_owned);
         let sim = e.fields["resource"] == "sim";
@@ -281,7 +287,11 @@ fn recorded(run_id: RunId, events: &[Event]) -> Option<Recorded> {
                 }
             }
             EventKind::SimLeased => {
-                boots.extend(e.fields["boot_ms"].as_u64().map(Duration::from_millis))
+                if let Some(boot) = e.fields["boot_ms"].as_u64() {
+                    let waited = e.fields["device_wait_ms"].as_u64().unwrap_or(0);
+                    lane_starts.push(Duration::from_millis(boot + waited));
+                }
+                boots.extend(e.boot_ms().map(Duration::from_millis));
             }
             EventKind::StepEnd => {
                 if e.fields["step"]
@@ -326,6 +336,7 @@ fn recorded(run_id: RunId, events: &[Event]) -> Option<Recorded> {
         lanes,
         capacity: capacity.map_or(device_count, |c| c as usize),
         devices,
+        lane_starts,
         boots,
         build,
         measured,
@@ -354,8 +365,17 @@ fn ms(d: Duration) -> u64 {
 }
 
 fn simulate(runs: &[Recorded], args: &SimulateArgs, ipad: &dyn Fn(&str) -> bool) -> Result<Report> {
-    let all_boots: Vec<Duration> = runs.iter().flat_map(|r| r.boots.clone()).collect();
-    let boot = mean(&all_boots).unwrap_or(DEFAULT_BOOT);
+    let boot = super::typical_boot(
+        &runs
+            .iter()
+            .flat_map(|r| r.boots.clone())
+            .collect::<Vec<_>>(),
+        &runs
+            .iter()
+            .flat_map(|r| r.lane_starts.clone())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap_or(DEFAULT_BOOT);
 
     let mut replays = Vec::new();
     for r in runs {
@@ -374,7 +394,7 @@ fn simulate(runs: &[Recorded], args: &SimulateArgs, ipad: &dyn Fn(&str) -> bool)
             }
         };
         let order = lanes.order.clone();
-        let boot = mean(&r.boots).unwrap_or(boot);
+        let boot = mean(&r.lane_starts).unwrap_or(boot);
         let (timeline, _) = schedule::simulate(lanes, r.capacity, boot, |i| i.2);
         let simulated = timeline.makespan().unwrap_or_default();
         replays.push(Replay {

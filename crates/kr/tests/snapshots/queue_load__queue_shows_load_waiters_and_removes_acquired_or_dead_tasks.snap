@@ -8,6 +8,7 @@ expression: queue
     {
       "avg_hold_seconds": null,
       "capacity": 1,
+      "device_waiters": [],
       "holders": [],
       "load_waiters": [
         {
@@ -31,6 +32,7 @@ expression: queue
     {
       "avg_hold_seconds": null,
       "capacity": 1,
+      "device_waiters": [],
       "holders": [],
       "load_waiters": [],
       "resource": "sim",
@@ -39,6 +41,7 @@ expression: queue
     {
       "avg_hold_seconds": null,
       "capacity": 1,
+      "device_waiters": [],
       "holders": [],
       "load_waiters": [],
       "resource": "light",

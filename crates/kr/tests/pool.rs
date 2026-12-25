@@ -496,9 +496,9 @@ fn pool_lease_waits_for_the_selected_device_and_queue_names_it() {
                 .unwrap(),
         );
         wait_until(|| {
-            std::fs::read_to_string(&stderr_path)
-                .unwrap()
-                .contains("current-owner")
+            // Stderr is unbuffered, so a notice arrives in pieces: wait for the whole line.
+            let text = std::fs::read_to_string(&stderr_path).unwrap();
+            text.contains("current-owner") && text.ends_with('\n')
         });
         assert!(
             !root.join("selected").exists(),
@@ -691,4 +691,196 @@ fn pool_lease_json_notices_and_events_record_the_selection() {
             );
         }
     }
+}
+
+const IPAD_1: &str = "5673C3CE-3081-49C9-8405-1FA321F3607E";
+
+impl Repo {
+    /// Recordings for one lease of `udid`.
+    fn lease_replay(&self, udid: &str) -> String {
+        self.replay(&[
+            ("simctl/list-runtimes.json", "", ""),
+            ("simctl/list-devices.json", "", ""),
+            ("simctl/shutdown-already-shutdown.json", RECORDED_UDID, udid),
+            ("simctl/bootstatus.json", RECORDED_UDID, udid),
+            ("simctl/shutdown.json", RECORDED_UDID, udid),
+        ])
+    }
+
+    /// Starts `kr pool lease <args> --task <task>` whose command writes `<task>.ready`
+    /// with the device's name and waits for `<task>.release`. Its stderr goes to
+    /// `<task>.log`.
+    fn spawn_lease(&self, udid: &str, capacity: &str, task: &str, args: &[&str]) -> Child {
+        let root = self.home.path().join("repo");
+        let command = format!(
+            "echo $KR_SIM_NAME > {task}.tmp; mv {task}.tmp {task}.ready; n=0; while [ ! -f {task}.release ] && [ $n -lt 1200 ]; do sleep 0.05; n=$((n+1)); done"
+        );
+        Child(
+            self.process(self.lease_replay(udid))
+                .env("KR_RESOURCES__SIM", capacity)
+                .args(["pool", "lease", "--task", task])
+                .args(args)
+                .args(["--", "sh", "-c", &command])
+                .stderr(std::fs::File::create(root.join(format!("{task}.log"))).unwrap())
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.home.path().join("repo").join(name)
+    }
+
+    fn ready(&self, task: &str) -> bool {
+        self.file(&format!("{task}.ready")).exists()
+    }
+
+    fn release(&self, task: &str) {
+        std::fs::write(self.file(&format!("{task}.release")), "").unwrap();
+    }
+
+    fn log(&self, task: &str) -> String {
+        std::fs::read_to_string(self.file(&format!("{task}.log"))).unwrap()
+    }
+
+    fn output(&self, capacity: &str, args: &[&str]) -> String {
+        let out = self
+            .kr(self.replay(&[]))
+            .env("KR_RESOURCES__SIM", capacity)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn sim_queue(&self, capacity: &str) -> serde_json::Value {
+        let out = self.output(capacity, &["queue", "sim", "--json"]);
+        serde_json::from_str::<serde_json::Value>(&out).unwrap()["resources"][0].clone()
+    }
+
+    fn events(&self) -> Vec<serde_json::Value> {
+        let Ok(dir) = std::fs::read_dir(self.home.path().join(".local/state/kr/events")) else {
+            return Vec::new();
+        };
+        dir.flat_map(|e| {
+            std::fs::read_to_string(e.unwrap().path())
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+    }
+
+    /// The fields of the events of `kind` of `task`.
+    fn fields(&self, kind: &str, task: &str) -> Vec<serde_json::Value> {
+        self.events()
+            .into_iter()
+            .filter(|e| e["type"] == kind && e["fields"]["task"] == task)
+            .map(|e| e["fields"].clone())
+            .collect()
+    }
+}
+
+fn ends(child: &mut Child) {
+    wait_until(|| child.0.try_wait().unwrap().is_some());
+    assert!(child.0.wait().unwrap().success());
+}
+
+#[test]
+fn a_wait_for_a_kind_is_announced_shown_and_recorded_apart_from_the_boot() {
+    let repo = Repo::new();
+    let mut owner = repo.spawn_lease(IPAD_1, "2", "owner", &["--kind", "iPad"]);
+    wait_until(|| repo.ready("owner"));
+    let mut waiter = repo.spawn_lease(IPAD_1, "2", "waiter", &["--kind", "iPad"]);
+    wait_until(|| {
+        let log = repo.log("waiter");
+        log.contains("waiting for a `iPad`") && log.ends_with('\n')
+    });
+    let log = repo.log("waiter");
+    assert!(log.contains("Krill-Verify-iPad-1 by owner"), "{log}");
+
+    let waiters = || {
+        repo.sim_queue("2")["device_waiters"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    wait_until(|| !waiters().is_empty());
+    let waiting = waiters();
+    assert_eq!(waiting.len(), 1, "the owner has its device: {waiting:?}");
+    assert_eq!(waiting[0]["task"], "waiter");
+    assert_eq!(waiting[0]["kind"], "iPad");
+    assert!(waiting[0]["device"].is_null(), "{waiting:?}");
+    assert!(waiting[0]["waited_seconds"].is_u64(), "{waiting:?}");
+    let human = repo.output("2", &["queue", "sim"]);
+    assert!(
+        human.contains(", 1 waiting for a device")
+            && human.contains("waiting for a device: Krill · waiter")
+            && human.contains("any `iPad` device"),
+        "{human}"
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    repo.release("owner");
+    ends(&mut owner);
+    wait_until(|| repo.ready("waiter"));
+    assert!(waiters().is_empty());
+    repo.release("waiter");
+    ends(&mut waiter);
+
+    assert!(repo.fields("device_wait", "owner").is_empty());
+    let owner = &repo.fields("sim_leased", "owner")[0];
+    assert_eq!(owner["device_wait_ms"], 0);
+    let started = repo.fields("device_wait", "waiter");
+    assert_eq!(started.len(), 1);
+    assert_eq!(started[0]["kind"], "iPad");
+    assert_eq!(started[0]["candidates"], 1);
+    let leased = &repo.fields("sim_leased", "waiter")[0];
+    let (wait, boot) = (
+        leased["device_wait_ms"].as_u64().unwrap(),
+        leased["boot_ms"].as_u64().unwrap(),
+    );
+    assert!(wait >= 500, "{leased}");
+    assert!(boot < wait, "{leased}");
+
+    let report = repo.output("2", &["report", "--json"]);
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(report["time"]["device_wait_ms"], wait, "{report}");
+    assert!(
+        report["time"]["queued_ms"].as_u64().unwrap() >= wait,
+        "{report}"
+    );
+}
+
+#[test]
+fn a_waiter_killed_while_it_waits_for_a_device_leaves_a_record() {
+    let repo = Repo::new();
+    let mut owner = repo.spawn_lease(IPAD_1, "2", "owner", &["--kind", "iPad"]);
+    wait_until(|| repo.ready("owner"));
+    let mut waiter = repo.spawn_lease(IPAD_1, "2", "waiter", &["--name", "Krill-Verify-iPad-1"]);
+    let recorded = || {
+        repo.events()
+            .into_iter()
+            .find(|e| e["type"] == "device_wait" && e["fields"]["device"] == "Krill-Verify-iPad-1")
+    };
+    wait_until(|| recorded().is_some());
+    waiter.0.kill().unwrap();
+    waiter.0.wait().unwrap();
+    // Neither the slot nor the wait of the dead kr is shown.
+    let queue = repo.sim_queue("2");
+    assert_eq!(queue["holders"].as_array().unwrap().len(), 1, "{queue}");
+    assert_eq!(queue["device_waiters"], serde_json::json!([]), "{queue}");
+    repo.release("owner");
+    ends(&mut owner);
+    let report = repo.output("2", &["report", "--json"]);
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    let kinds = report["device_waits"]["kinds"].as_array().unwrap();
+    let exact = kinds.iter().find(|k| k["device"].is_string()).unwrap();
+    assert_eq!(exact["unfinished"], 1, "{report}");
 }

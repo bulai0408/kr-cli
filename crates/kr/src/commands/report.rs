@@ -63,6 +63,13 @@ const DETOURS: [&str; 9] = [
 const LIGHT_MIN_HOLDS: usize = 5;
 const LIGHT_MAX_P90_MS: u64 = 15_000;
 
+/// A lease counts as having waited for a device from this long on.
+const DEVICE_WAIT_MIN_MS: u64 = 5_000;
+/// kr suggests a change when at least this many leases, and one in
+/// [`DEVICE_WAIT_ONE_IN`], waited for a device.
+const DEVICE_WAIT_MIN_WAITS: usize = 5;
+const DEVICE_WAIT_ONE_IN: usize = 5;
+
 #[derive(Debug, Serialize)]
 struct Report {
     batch: Batch,
@@ -70,6 +77,7 @@ struct Report {
     light_candidates: LightCandidates,
     same_commit_repeats: SameCommitRepeats,
     reclaimed_slots: ReclaimedSlots,
+    device_waits: DeviceWaits,
     runs: Vec<Run>,
     rework: Rework,
     flaky: Vec<Flaky>,
@@ -92,7 +100,10 @@ struct Batch {
 struct Time {
     runs: usize,
     wall_ms: u64,
+    /// Waits for a slot, a pool device, the old machine-wide lock or the load.
     queued_ms: u64,
+    /// The part of `queued_ms` in which a run waited for a pool device.
+    device_wait_ms: u64,
     running_ms: u64,
     /// queued_ms ÷ wall_ms, 0 without runs.
     queue_share: f64,
@@ -162,6 +173,36 @@ struct ReclaimedSlot {
     by: String,
 }
 
+/// Waits for a pool device (#108), per device kind.
+#[derive(Debug, Serialize)]
+struct DeviceWaits {
+    /// A lease counts in `waits` from this long on.
+    min_wait_ms: u64,
+    /// Leases by kr 0.1.8 or older. They did not record the wait: it is inside their
+    /// `boot_ms`, so here it still counts as running time.
+    leases_without_wait_time: usize,
+    kinds: Vec<DeviceWaitsOfKind>,
+}
+
+#[derive(Debug, Serialize)]
+struct DeviceWaitsOfKind {
+    project: Option<String>,
+    kind: String,
+    /// The device asked for by name or UDID; null for leases that take any of the kind.
+    device: Option<String>,
+    leases: usize,
+    waits: usize,
+    /// Per lease, so lanes that waited at the same time add up.
+    waited_ms: u64,
+    max_waited_ms: u64,
+    /// Waits with no lease after them: stopped, failed, or still going on.
+    unfinished: usize,
+    /// The fewest devices a lease that waited could choose from.
+    candidates: Option<u64>,
+    /// Null unless leases waited often and the change would help.
+    suggestion: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 struct SameCommitRepeats {
     /// Runs whose first queue start recorded a commit (#67); older runs did not.
@@ -188,6 +229,7 @@ struct Run {
     started: Timestamp,
     wall_ms: u64,
     queued_ms: u64,
+    device_wait_ms: u64,
     /// Scenarios and suites that ended.
     items: usize,
     /// "pass", "fail", "error", "aborted", "no_result"; null if the events do not say.
@@ -536,50 +578,72 @@ impl RunEvents<'_> {
             .expect("a run has events")
     }
 
-    /// Wall time from the first step (or the start of the first wait) to the last, and
-    /// the union of the waits for a slot, the old machine-wide lock or the load.
-    fn times(&self) -> (u64, u64) {
-        let mut waits: Vec<(Timestamp, Timestamp)> = self
-            .steps()
-            .into_iter()
+    /// Wall time from the first step (or the start of the first wait) to the last, the
+    /// time the run waited for a slot, a pool device, the old machine-wide lock or the
+    /// load, and the part of it in which a lane waited for a device. Lanes that wait at
+    /// the same time count once.
+    fn times(&self) -> Times {
+        let steps = self.steps();
+        let before = |end: Timestamp, ms: u64| (end - SignedDuration::from_millis(ms as i64), end);
+        let device_waits: Vec<(Timestamp, Timestamp)> = steps
+            .iter()
+            .filter(|e| e.kind == EventKind::SimLeased)
+            .filter_map(|e| {
+                let ms = device_wait_ms(e).filter(|ms| *ms > 0)?;
+                // Written after the boot, which followed the wait.
+                Some(before(before(e.ts, e.boot_ms()?).0, ms))
+            })
+            .collect();
+        let mut waits: Vec<(Timestamp, Timestamp)> = steps
+            .iter()
             .filter(|e| {
                 matches!(
                     e.kind,
                     EventKind::SlotAcquired | EventKind::MachineLock | EventKind::LoadOk
                 )
             })
-            .filter_map(|e| {
-                let ms = e.fields["waited_ms"].as_u64()?;
-                Some((e.ts - SignedDuration::from_millis(ms as i64), e.ts))
-            })
+            .filter_map(|e| Some(before(e.ts, e.fields["waited_ms"].as_u64()?)))
             .collect();
-        waits.sort();
-        let mut queued = SignedDuration::ZERO;
-        let mut current: Option<(Timestamp, Timestamp)> = None;
-        for (from, to) in waits.iter().copied() {
-            match &mut current {
-                Some((_, end)) if from <= *end => *end = (*end).max(to),
-                _ => {
-                    if let Some((a, b)) = current {
-                        queued += b.duration_since(a);
-                    }
-                    current = Some((from, to));
-                }
-            }
-        }
-        if let Some((a, b)) = current {
-            queued += b.duration_since(a);
-        }
+        waits.extend(&device_waits);
         let first = self.started();
-        let start = waits.first().map_or(first, |w| w.0.min(first));
-        let end = self
-            .steps()
+        let start = waits
             .iter()
-            .map(|e| e.ts)
-            .max()
-            .expect("a run has events");
-        (millis(end.duration_since(start)), millis(queued))
+            .map(|w| w.0)
+            .min()
+            .map_or(first, |w| w.min(first));
+        let end = steps.iter().map(|e| e.ts).max().expect("a run has events");
+        Times {
+            wall_ms: millis(end.duration_since(start)),
+            queued_ms: covered_ms(waits),
+            device_wait_ms: covered_ms(device_waits),
+        }
     }
+}
+
+struct Times {
+    wall_ms: u64,
+    queued_ms: u64,
+    device_wait_ms: u64,
+}
+
+/// How much time `spans` cover together.
+fn covered_ms(mut spans: Vec<(Timestamp, Timestamp)>) -> u64 {
+    spans.sort();
+    let mut covered = SignedDuration::ZERO;
+    let mut until: Option<Timestamp> = None;
+    for (from, to) in spans {
+        let from = until.map_or(from, |u| from.max(u));
+        if to > from {
+            covered += to.duration_since(from);
+            until = Some(to);
+        }
+    }
+    millis(covered)
+}
+
+/// How long a `sim_leased` waited for a device; `None` from an older kr.
+fn device_wait_ms(e: &Event) -> Option<u64> {
+    e.fields["device_wait_ms"].as_u64()
 }
 
 fn millis(d: SignedDuration) -> u64 {
@@ -632,6 +696,7 @@ fn report(filter: &Filter, events: &[Event], calls: &[Event]) -> Report {
         light_candidates: light_candidates(&runs, &summaries),
         same_commit_repeats: same_commit_repeats(&runs, &summaries),
         reclaimed_slots: reclaimed_slots(filter, events),
+        device_waits: device_waits(&runs),
         rework: rework(&runs),
         flaky: flaky(&runs),
         accuracy: accuracy(&runs, events),
@@ -669,9 +734,104 @@ fn reclaimed_slots(filter: &Filter, events: &[Event]) -> ReclaimedSlots {
     }
 }
 
+#[derive(Default)]
+struct WaitsOfKind {
+    leases: usize,
+    waited: Vec<u64>,
+    started: usize,
+    leased_after_wait: usize,
+    candidates: Option<u64>,
+    capacity: u64,
+}
+
+fn device_waits(runs: &[RunEvents]) -> DeviceWaits {
+    let mut leases_without_wait_time = 0;
+    let mut kinds: BTreeMap<(Option<&str>, &str, Option<&str>), WaitsOfKind> = BTreeMap::new();
+    for r in runs {
+        let capacity = r
+            .of(EventKind::QueueStart)
+            .filter(|e| e.fields["resource"] == "sim")
+            .find_map(|e| e.fields["capacity"].as_u64())
+            .unwrap_or(0);
+        for e in &r.events {
+            let f = &e.fields;
+            let (device, waited) = match e.kind {
+                EventKind::DeviceWait => (f["device"].as_str(), None),
+                EventKind::SimLeased => {
+                    let Some(ms) = device_wait_ms(e) else {
+                        leases_without_wait_time += 1;
+                        continue;
+                    };
+                    let exact = matches!(f["selection"]["by"].as_str(), Some("name" | "udid"));
+                    (f["device"].as_str().filter(|_| exact), Some(ms))
+                }
+                _ => continue,
+            };
+            let kind = f["kind"].as_str().unwrap_or("unknown");
+            let k = kinds
+                .entry((e.project.as_deref(), kind, device))
+                .or_default();
+            k.capacity = k.capacity.max(capacity);
+            let Some(ms) = waited else {
+                k.started += 1;
+                continue;
+            };
+            k.leases += 1;
+            k.leased_after_wait += usize::from(ms > 0);
+            if ms >= DEVICE_WAIT_MIN_MS {
+                k.waited.push(ms);
+                let of = f["candidates"].as_u64();
+                k.candidates = k.candidates.into_iter().chain(of).min();
+            }
+        }
+    }
+    let mut kinds: Vec<DeviceWaitsOfKind> = kinds
+        .into_iter()
+        .map(|((project, kind, device), k)| {
+            let waits = k.waited.len();
+            let often =
+                waits >= DEVICE_WAIT_MIN_WAITS && waits * DEVICE_WAIT_ONE_IN >= k.leases;
+            let suggestion = match (device, k.candidates) {
+                _ if !often => None,
+                (Some(name), _) => Some(format!(
+                    "lease with `--kind {kind}` instead of naming {name} where any `{kind}` device will do"
+                )),
+                // With a device for every slot, whoever has a slot finds a device.
+                (None, Some(n)) if n < k.capacity => Some(format!(
+                    "raise `count` of [simulators.devices.{kind}] in .kr.toml towards the sim capacity of {} (a waiting lease could choose from only {n}), then run `kr pool sync`",
+                    k.capacity
+                )),
+                (None, _) => None,
+            };
+            DeviceWaitsOfKind {
+                project: project.map(str::to_owned),
+                kind: kind.to_owned(),
+                device: device.map(str::to_owned),
+                leases: k.leases,
+                waits,
+                waited_ms: k.waited.iter().sum(),
+                max_waited_ms: k.waited.iter().copied().max().unwrap_or(0),
+                unfinished: k.started.saturating_sub(k.leased_after_wait),
+                candidates: k.candidates,
+                suggestion,
+            }
+        })
+        .collect();
+    kinds.sort_by_key(|k| std::cmp::Reverse(k.waited_ms));
+    DeviceWaits {
+        min_wait_ms: DEVICE_WAIT_MIN_MS,
+        leases_without_wait_time,
+        kinds,
+    }
+}
+
 fn summary(r: &RunEvents) -> Run {
     let command = r.command();
-    let (wall_ms, queued_ms) = r.times();
+    let Times {
+        wall_ms,
+        queued_ms,
+        device_wait_ms,
+    } = r.times();
     let requester = r.requester();
     let text = |key: &str| requester.and_then(|q| q[key].as_str()).map(str::to_owned);
     Run {
@@ -681,6 +841,7 @@ fn summary(r: &RunEvents) -> Run {
         started: r.started(),
         wall_ms,
         queued_ms,
+        device_wait_ms,
         items: r.of(EventKind::ItemEnd).count(),
         result: r.result(command),
         worktree: text("worktree"),
@@ -713,6 +874,7 @@ fn time(runs: &[Run]) -> Time {
         runs: runs.len(),
         wall_ms,
         queued_ms,
+        device_wait_ms: runs.iter().map(|r| r.device_wait_ms).sum(),
         running_ms: wall_ms.saturating_sub(queued_ms),
         queue_share: if wall_ms == 0 {
             0.0
@@ -1454,6 +1616,54 @@ fn human(r: &Report) -> String {
     }
     if k.slots.len() > 10 {
         line(format!("  and {} more", k.slots.len() - 10));
+    }
+
+    let w = &r.device_waits;
+    let leases: usize = w.kinds.iter().map(|k| k.leases).sum();
+    let older = match w.leases_without_wait_time {
+        0 => String::new(),
+        n => format!(
+            "; {} by an older kr did not record a wait, it is in their running time",
+            plural(n, "lease", "leases")
+        ),
+    };
+    line(String::new());
+    line(if leases == 0 {
+        format!("Device waits: none recorded{older}")
+    } else {
+        format!(
+            "Device waits: {} of {} waited {} or longer for a pool device · {} in all, counted as queued{older}",
+            w.kinds.iter().map(|k| k.waits).sum::<usize>(),
+            plural(leases, "lease", "leases"),
+            dur(w.min_wait_ms),
+            dur(t.device_wait_ms),
+        )
+    });
+    for k in w.kinds.iter().filter(|k| k.waits > 0 || k.unfinished > 0) {
+        line(format!(
+            "  {}{}: {} of {} waited · {}, longest {}{}{}",
+            k.kind,
+            k.device
+                .as_deref()
+                .map(|d| format!(" (only {d})"))
+                .unwrap_or_default(),
+            k.waits,
+            plural(k.leases, "lease", "leases"),
+            dur(k.waited_ms),
+            dur(k.max_waited_ms),
+            if k.unfinished > 0 {
+                format!(
+                    " · {} without a lease after",
+                    plural(k.unfinished, "wait", "waits")
+                )
+            } else {
+                String::new()
+            },
+            k.suggestion
+                .as_deref()
+                .map(|s| format!(" → {s}"))
+                .unwrap_or_default()
+        ));
     }
 
     line(String::new());

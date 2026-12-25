@@ -8,6 +8,7 @@ expression: json
     {
       "avg_hold_seconds": "<avg>",
       "capacity": 1,
+      "device_waiters": [],
       "holders": [
         {
           "child_pid": "<child_pid>",
@@ -40,6 +41,7 @@ expression: json
     {
       "avg_hold_seconds": null,
       "capacity": 1,
+      "device_waiters": [],
       "holders": [],
       "load_waiters": [],
       "resource": "sim",
@@ -48,6 +50,7 @@ expression: json
     {
       "avg_hold_seconds": null,
       "capacity": 1,
+      "device_waiters": [],
       "holders": [],
       "load_waiters": [],
       "resource": "light",

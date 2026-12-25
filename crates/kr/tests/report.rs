@@ -697,3 +697,181 @@ fn runs_on_a_clean_commit_that_already_passed_are_counted_per_task() {
     );
     assert!(out.contains("7 of 8 runs recorded a commit"), "{out}");
 }
+
+/// A `kr pool lease` run that got its slot at `acquired` at once, waited `wait_ms` for
+/// one of `candidates` devices, booted for 2 s and held it for 60 s.
+fn lease_run(
+    id: &str,
+    acquired: &str,
+    wait_ms: i64,
+    selection: Value,
+    candidates: u64,
+) -> Vec<Value> {
+    let start: jiff::Timestamp = acquired.parse().unwrap();
+    let at = |ms: i64| (start + jiff::SignedDuration::from_millis(ms)).to_string();
+    let device = "Krill-Verify-1";
+    let exact = (selection["by"] != "kind").then_some(device);
+    let mut run = vec![
+        event(
+            acquired,
+            id,
+            "queue_start",
+            json!({ "resource": "sim", "task": "ui", "capacity": 6 }),
+        ),
+        event(
+            acquired,
+            id,
+            "slot_acquired",
+            json!({ "resource": "sim", "slot": 1, "task": "ui", "waited_ms": 0 }),
+        ),
+    ];
+    if wait_ms > 0 {
+        run.push(event(
+            acquired,
+            id,
+            "device_wait",
+            json!({ "resource": "sim", "task": "ui", "pid": 1, "slot": 1, "kind": "default", "device": exact, "candidates": candidates }),
+        ));
+    }
+    run.push(event(
+        &at(wait_ms + 2000),
+        id,
+        "sim_leased",
+        json!({ "device": device, "udid": "U", "kind": "default", "task": "ui", "slot": 1, "selection": selection, "candidates": candidates, "device_wait_ms": wait_ms, "boot_ms": 2000 }),
+    ));
+    run.push(event(
+        &at(wait_ms + 62_000),
+        id,
+        "slot_released",
+        json!({ "resource": "sim", "slot": 1, "task": "ui", "held_ms": wait_ms + 62_000, "exit_code": 0 }),
+    ));
+    run
+}
+
+const OCT_15: [&str; 4] = [
+    "--since",
+    "2026-10-15T00:00:00Z",
+    "--until",
+    "2026-10-16T00:00:00Z",
+];
+
+#[test]
+fn waits_for_a_device_count_as_queued_and_frequent_ones_get_a_suggestion() {
+    let home = Home::empty();
+    let any = json!({ "by": "kind", "value": "default" });
+    let named = json!({ "by": "name", "value": "Krill-Verify-1" });
+    let mut lines = Vec::new();
+    for k in 0..6 {
+        let wait = if k < 5 { 120_000 } else { 0 };
+        let at = |h| format!("2026-10-15T{h}:{k}0:00Z");
+        lines.extend(lease_run(&run_id(k), &at(10), wait, any.clone(), 2));
+        lines.extend(lease_run(&run_id(10 + k), &at(12), wait, named.clone(), 1));
+    }
+    home.add("events", "2026-10-15", &lines);
+    let v = home.json(&OCT_15);
+    assert_eq!(v["time"]["device_wait_ms"], 1_200_000);
+    assert_eq!(v["time"]["queued_ms"], 1_200_000);
+    let kinds = &v["device_waits"]["kinds"];
+    let of_kind = kinds
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["device"].is_null())
+        .unwrap();
+    assert_eq!(
+        (&of_kind["leases"], &of_kind["waits"], &of_kind["waited_ms"]),
+        (&json!(6), &json!(5), &json!(600_000))
+    );
+    let hint = of_kind["suggestion"].as_str().unwrap();
+    assert!(
+        hint.contains("raise `count` of [simulators.devices.default]")
+            && hint.contains("capacity of 6")
+            && hint.contains("only 2"),
+        "{hint}"
+    );
+    // More devices do not help a task that asks for one of them.
+    let exact = find(kinds, "device", "Krill-Verify-1");
+    let hint = exact["suggestion"].as_str().unwrap();
+    assert!(
+        hint.contains("--kind default") && !hint.contains("count"),
+        "{hint}"
+    );
+
+    let mut args = vec!["report"];
+    args.extend(OCT_15);
+    let (_, out) = home.kr(&args);
+    assert!(
+        out.contains("Device waits: 10 of 12 leases waited 5s or longer for a pool device · 20m"),
+        "{out}"
+    );
+}
+
+#[test]
+fn rare_waits_and_waits_with_a_device_per_slot_get_no_suggestion() {
+    for (waits, candidates) in [(4, 2), (6, 6)] {
+        let home = Home::empty();
+        let any = json!({ "by": "kind", "value": "default" });
+        let lines: Vec<Value> = (0..6)
+            .flat_map(|k| {
+                let wait = if k < waits { 60_000 } else { 0 };
+                let at = format!("2026-10-15T10:{k}0:00Z");
+                lease_run(&run_id(k), &at, wait, any.clone(), candidates)
+            })
+            .collect();
+        home.add("events", "2026-10-15", &lines);
+        let kind = &home.json(&OCT_15)["device_waits"]["kinds"][0];
+        assert_eq!(kind["waits"], waits);
+        assert!(kind["suggestion"].is_null(), "{kind}");
+    }
+}
+
+#[test]
+fn leases_by_an_older_kr_are_named_as_not_recording_their_wait() {
+    let home = Home::empty();
+    let any = json!({ "by": "kind", "value": "default" });
+    let mut lines = lease_run(&run_id(1), "2026-10-15T10:00:00Z", 0, any, 1);
+    let leased = lines[2]["fields"].as_object_mut().unwrap();
+    for new in ["device_wait_ms", "kind", "slot", "candidates"] {
+        leased.remove(new);
+    }
+    leased["boot_ms"] = json!(500_000);
+    home.add("events", "2026-10-15", &lines);
+    let v = home.json(&OCT_15);
+    assert_eq!(v["device_waits"]["leases_without_wait_time"], 1);
+    assert_eq!(v["device_waits"]["kinds"], json!([]));
+    assert_eq!(v["time"]["queued_ms"], 0);
+}
+
+#[test]
+fn lanes_that_wait_for_a_device_at_the_same_time_count_once_as_queued() {
+    // Two lanes of one run get their slots together. One waits 60 s for a device, the
+    // other 90 s, both from 10:00:00: the run waited 90 s, and its leases 150 s.
+    let home = Home::empty();
+    let run = run_id(1);
+    let lane = |slot: u64, wait_s: i64| {
+        let start: jiff::Timestamp = "2026-10-15T10:00:00Z".parse().unwrap();
+        let leased = start + jiff::SignedDuration::from_secs(wait_s + 2);
+        vec![
+            event(
+                "2026-10-15T10:00:00Z",
+                &run,
+                "slot_acquired",
+                json!({ "resource": "sim", "slot": slot, "task": "run default lane", "waited_ms": 0 }),
+            ),
+            event(
+                &leased.to_string(),
+                &run,
+                "sim_leased",
+                json!({ "device": format!("Krill-Verify-{slot}"), "udid": "U", "kind": "default", "task": "run default lane", "slot": slot, "candidates": 2, "device_wait_ms": wait_s * 1000, "boot_ms": 2000 }),
+            ),
+        ]
+    };
+    let lines = [lane(1, 60), lane(2, 90)].concat();
+    home.add("events", "2026-10-15", &lines);
+    let v = home.json(&OCT_15);
+    for of in [&v["time"], &v["runs"][0]] {
+        assert_eq!(of["queued_ms"], 90_000, "{of}");
+        assert_eq!(of["device_wait_ms"], 90_000, "{of}");
+    }
+    assert_eq!(v["device_waits"]["kinds"][0]["waited_ms"], 150_000);
+}

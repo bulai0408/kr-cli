@@ -17,6 +17,8 @@ Same commit again: 0 runs of a task on a clean commit it had passed on · 0s run
 
 Reclaimed slots: none (no holder went over its stall or hold limit)
 
+Device waits: none recorded; 13 leases by an older kr did not record a wait, it is in their running time
+
 Rework: 2 rounds (runs of an item after it failed or was unverified)
   catalog-storage: 3 runs, 2 failed, last pass
 

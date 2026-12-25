@@ -21,7 +21,7 @@ use kr_run::decision::{Affects, Decision};
 use kr_run::rejudge::{self, Saved};
 use kr_run::schedule::{self, Action, Done, Executor, LaneId, Order, WallClock};
 use kr_run::{Attempt, Final, Verdict, judge, longest_first};
-use kr_sim::{DeviceLocks, Lease, LeaseHolder, PoolDevice, Simctl};
+use kr_sim::{DeviceLocks, Lease, PoolDevice, Simctl};
 use kr_xcode::{Enumeration, Xcodebuild, only_testing_id, parse_test_results, results_command};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -90,7 +90,6 @@ const EXIT_CODES: &str = "Exit codes: 0 every item passed; 1 an item failed or i
 
 /// Where results go, relative to the repo root; the latest run of each item wins.
 const RESULTS: &str = "build/kr/results";
-const LEASE_POLL: Duration = Duration::from_secs(2);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 pub fn run(ctx: &Ctx, args: RunArgs) -> Result<ExitCode> {
@@ -1063,10 +1062,7 @@ fn run_items(s: &Shared<'_>, items: Vec<WorkItem>) -> Result<(Vec<ItemResult>, V
     let mut devices = BTreeMap::new();
     let mut queues = schedule::queues(sim, |i| i.device.clone().unwrap_or_default());
     queues.retain(|kind, queue| {
-        let count = pool
-            .iter()
-            .filter(|d| d.kind == *kind && d.udid.is_some() && d.issue.is_none())
-            .count();
+        let count = kr_sim::candidates(pool, kind).len();
         if count == 0 {
             for item in queue.iter() {
                 let mut r = ItemResult::new(&item.name, item.kind);
@@ -1368,23 +1364,9 @@ fn lease<'a>(
     lane: LaneId,
     taken: slots::Taken,
 ) -> Report<'a> {
-    let holder = LeaseHolder {
-        project: s.loaded.project().map(str::to_owned),
-        task: taken.task.clone(),
-        pid: std::process::id(),
-        started: Timestamp::now(),
-    };
-    let booting = Instant::now();
-    let leased = kr_sim::lease(simctl, locks, pool, kind, &holder, LEASE_POLL, None).and_then(
-        |lease| {
-            s.loaded.events().append(&Event::now(
-                s.run_id,
-                s.loaded.project(),
-                EventKind::SimLeased,
-                json!({ "device": lease.name(), "udid": lease.udid(), "task": taken.task, "boot_ms": booting.elapsed().as_millis() as u64 }),
-            ))?;
-            Ok(lease)
-        },
+    let request = crate::lease::Request::new(kind, None);
+    let leased = crate::lease::lease(
+        s.ctx, s.loaded, s.run_id, simctl, locks, pool, request, &taken,
     );
     match leased {
         Ok(lease) => Report {

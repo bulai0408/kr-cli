@@ -232,3 +232,31 @@ fn an_unknown_gate_lists_the_gates() {
     assert_eq!(code, Some(1), "{out}");
     assert!(out.contains("no gate `nightly`"), "{out}");
 }
+
+#[test]
+fn boot_times_of_an_older_kr_with_waits_in_them_do_not_change_the_estimate() {
+    let s = Sample::new();
+    s.ran_the_gate();
+    let total = |s: &Sample| {
+        s.json(&git_only(), &["launch", "settings"], 0)["estimate"]["total_ms"]
+            .as_u64()
+            .unwrap()
+    };
+    let before = total(&s);
+    let dir = s.home.path().join(".local/state/kr/events");
+    let day = std::fs::read_dir(&dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    // As kr 0.1.8 wrote it after ten minutes of waiting for the device.
+    let old = serde_json::json!({
+        "ts": jiff::Timestamp::now(), "run_id": "01999999-0000-7000-8000-000000000000",
+        "project": "KrSample", "type": "sim_leased",
+        "fields": { "device": "KrSample-Verify-1", "udid": "U", "task": "ui", "boot_ms": 600_000 },
+    });
+    let text = std::fs::read_to_string(&day).unwrap() + &old.to_string() + "\n";
+    std::fs::write(&day, text).unwrap();
+    assert_eq!(total(&s), before);
+}

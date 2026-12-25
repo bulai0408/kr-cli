@@ -460,3 +460,44 @@ fn build_replay_does_not_mix_with_the_sim_settings() {
     assert_eq!(code, Some(2), "{out}");
     assert!(out.contains("--sim"), "{out}");
 }
+
+/// The kr gate's events with other `sim_leased` fields: `edit` gets each one.
+fn gate_with_leases(edit: impl Fn(&mut serde_json::Map<String, serde_json::Value>)) -> Home {
+    let text =
+        std::fs::read_to_string(root().join("tests/fixtures/simulate/krill-p0-kr-gate.ndjson"))
+            .unwrap();
+    let text: String = text
+        .lines()
+        .map(|l| {
+            let mut e: serde_json::Value = serde_json::from_str(l).unwrap();
+            if e["type"] == "sim_leased" {
+                edit(e["fields"].as_object_mut().unwrap());
+            }
+            format!("{e}\n")
+        })
+        .collect();
+    Home::with_events("2026-10-14", &text)
+}
+
+#[test]
+fn a_wait_for_a_device_is_replayed_but_not_simulated_as_boot_time() {
+    let of = |home: &Home| {
+        let v = home.json(&["simulate", KR_GATE]);
+        (
+            v["calibration"]["runs"][0]["simulated_ms"].clone(),
+            v["settings"][0]["p50_ms"].clone(),
+        )
+    };
+    let fast = gate_with_leases(|f| {
+        f.insert("boot_ms".into(), 2000.into());
+        f.insert("device_wait_ms".into(), 0.into());
+    });
+    // The third lane waited for its device while it held its slot.
+    let waited = gate_with_leases(|f| {
+        f.insert("boot_ms".into(), 2000.into());
+        f.insert("device_wait_ms".into(), 600_000.into());
+    });
+    let (fast, waited) = (of(&fast), of(&waited));
+    assert_ne!(fast.0, waited.0, "the replay has the wait");
+    assert_eq!(fast.1, waited.1, "the simulated setting does not");
+}
