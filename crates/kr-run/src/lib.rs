@@ -3,6 +3,7 @@
 
 pub mod decision;
 mod failure;
+pub mod parts;
 pub mod rejudge;
 pub mod schedule;
 

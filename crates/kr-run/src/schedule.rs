@@ -98,7 +98,8 @@ pub enum Done<O> {
     /// `Take` ended with nothing, after [`Executor::unneeded`].
     GaveUp(LaneId),
     Leased(LaneId),
-    /// An item ran; `None` when a stop signal ended it midway.
+    /// An item ran; `None` when it has no result (yet): a stop signal ended it midway,
+    /// or it is a part of something whose other parts are not done.
     Ran(LaneId, Option<O>),
     Released(LaneId),
     /// The action failed. A lane that fails while taking a slot or leasing holds

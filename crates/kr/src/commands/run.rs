@@ -19,6 +19,7 @@ use kr_events::{Event, EventKind, RunId};
 use kr_exec::{Command, Runner};
 use kr_resource::Resource;
 use kr_run::decision::{Affects, Decision};
+use kr_run::parts::{ItemEnd, OpenItems, PartEnd, PartOf};
 use kr_run::rejudge::{self, Saved};
 use kr_run::schedule::{self, Action, Done, Executor, LaneId, Order, WallClock};
 use kr_run::{Attempt, Final, Verdict, judge, longest_first};
@@ -271,6 +272,46 @@ impl ItemResult {
         self
     }
 
+    /// The result of an item from its parts' (at least one), in their order: it passed if
+    /// they all did, and has all their tests. What only one part can tell (where it ran,
+    /// its result bundle and log, the load) comes from the first part that did not pass,
+    /// or from the first one. `took` is the item's time from its first part's start to its
+    /// last one's end; parts on several devices overlap.
+    fn merged(mut parts: Vec<Self>, took: Duration) -> Self {
+        if parts.len() == 1 {
+            return parts.remove(0);
+        }
+        let telling = parts.iter().position(|p| !p.passed).unwrap_or(0);
+        let only_test_failures = parts.iter().all(|p| p.passed || p.only_test_failures);
+        let mut whole = parts[telling].clone();
+        whole.only_test_failures = !whole.passed && only_test_failures;
+        whole.duration_ms = took.as_millis() as u64;
+        whole.tests = None;
+        whole.preparation.clear();
+        whole.flaky.clear();
+        whole.summary.clear();
+        whole.notes.clear();
+        whole.cases.clear();
+        for part in parts {
+            for (outcome, count) in part.tests.into_iter().flatten() {
+                *whole
+                    .tests
+                    .get_or_insert_default()
+                    .entry(outcome)
+                    .or_default() += count;
+            }
+            whole.preparation.extend(part.preparation);
+            whole.flaky.extend(part.flaky);
+            whole.summary.extend(part.summary);
+            whole.notes.extend(part.notes);
+            whole.cases.extend(part.cases);
+            whole.high_load = whole.high_load.or(part.high_load);
+            whole.unverified_reason = whole.unverified_reason.or(part.unverified_reason);
+        }
+        whole.summary.truncate(3);
+        whole
+    }
+
     pub(crate) fn blocking(&self) -> bool {
         self.blocking.unwrap_or(!self.passed)
     }
@@ -284,7 +325,7 @@ impl ItemResult {
     }
 }
 
-/// A test run to place on a simulator (or on this Mac).
+/// A scenario or test suite to run on a simulator (or on this Mac).
 #[derive(Debug, Clone)]
 pub(crate) struct WorkItem {
     pub(crate) name: String,
@@ -295,6 +336,27 @@ pub(crate) struct WorkItem {
     only: Vec<String>,
     skip: Vec<String>,
     timeout: Duration,
+}
+
+/// What a lane runs: some of an item's tests, in one `test-without-building` call on one
+/// device (ADR 0035).
+#[derive(Debug, Clone)]
+struct Part {
+    item: WorkItem,
+    of: PartOf,
+    /// `-only-testing` identifiers of its tests; none for every test of the item.
+    only: Vec<String>,
+}
+
+impl Part {
+    /// A scenario or suite is never split.
+    fn whole(item: WorkItem) -> Self {
+        Self {
+            only: item.only.clone(),
+            of: PartOf::WHOLE,
+            item,
+        }
+    }
 }
 
 struct Shared<'a> {
@@ -316,8 +378,12 @@ struct Shared<'a> {
     pool: OnceLock<Vec<PoolDevice>>,
     /// Jobs whose missing test products this run has rebuilt (once each).
     rebuilt: Mutex<BTreeSet<usize>>,
+    /// How the parts of the items still running ended so far.
+    open_items: Mutex<OpenItems<ItemResult>>,
     /// Items a stop signal ended midway.
     interrupted: Mutex<Vec<String>>,
+    /// Items a stop signal kept from starting.
+    not_started: Mutex<Vec<String>>,
     /// The real device the run's items run on (`kr run --device`).
     device: Option<kr_device::Device>,
 }
@@ -709,11 +775,12 @@ fn execute_run(
         identity,
         pool: OnceLock::new(),
         rebuilt: Mutex::new(BTreeSet::new()),
-        interrupted: Mutex::new(Vec::new()),
+        open_items: Mutex::default(),
+        interrupted: Mutex::default(),
+        not_started: Mutex::default(),
         device,
     };
     let mut results: Vec<ItemResult> = Vec::new();
-    let mut not_started: Vec<String> = Vec::new();
     // Build suites passed when their build did.
     for name in &sel.suites {
         if let Suite::Build { .. } = &project.suites[name] {
@@ -725,7 +792,7 @@ fn execute_run(
     for name in &sel.suites {
         if let Suite::Command { run, dir, timeout } = &project.suites[name] {
             if kr_exec::stop_signal().is_some() {
-                not_started.push(name.clone());
+                shared.not_started.lock().unwrap().push(name.clone());
                 continue;
             }
             match run_command_suite(&shared, name, run, dir.as_deref(), timeout.as_deref()) {
@@ -733,14 +800,16 @@ fn execute_run(
                 Err(_) if kr_exec::stop_signal().is_some() => {
                     shared.interrupted.lock().unwrap().push(name.clone());
                 }
-                Err(e) => results.push(failed_item(&shared, name, "suite", None, &e)?),
+                Err(e) => {
+                    let r = failed(&shared, name, "suite", None, &e);
+                    item_event(&shared, &r)?;
+                    results.push(r);
+                }
             }
         }
     }
     let items = work_items(project, sel, &jobs)?;
-    let (done, left) = run_items(&shared, items)?;
-    results.extend(done);
-    not_started.extend(left);
+    results.extend(run_items(&shared, items)?);
     shared.preparation.finish();
     for r in &mut results {
         for report in &mut r.preparation {
@@ -772,7 +841,7 @@ fn execute_run(
         let stop = Stopped {
             signal,
             interrupted: shared.interrupted.into_inner().unwrap(),
-            not_started,
+            not_started: shared.not_started.into_inner().unwrap(),
         };
         stop.record(loaded, run_id, &results)?;
         let (build, build_text) = build_summary(&steps);
@@ -1027,33 +1096,35 @@ fn run_command_suite_once(
 /// Runs simulator items in lanes (one leased device each, at most `sim` capacity at
 /// once), longest first; Mac items one after another. An item that errors fails on its
 /// own; a lane that errors fails the items it could not run. After a stop signal no
-/// item starts: returns the results and the names of the items not started.
-fn run_items(s: &Shared<'_>, items: Vec<WorkItem>) -> Result<(Vec<ItemResult>, Vec<String>)> {
+/// part starts. Returns the results of the items that have one.
+fn run_items(s: &Shared<'_>, items: Vec<WorkItem>) -> Result<Vec<ItemResult>> {
     let history = durations(s.loaded);
     let items = longest_first(items, |i| history.get(&i.name).copied());
-    let (mac, sim): (Vec<WorkItem>, Vec<WorkItem>) =
-        items.into_iter().partition(|i| i.device.is_none());
+    let (mac, sim): (Vec<Part>, Vec<Part>) = items
+        .into_iter()
+        .map(Part::whole)
+        .partition(|p| p.item.device.is_none());
     let mut results = Vec::new();
-    let mut not_started = Vec::new();
-    for item in &mac {
-        if kr_exec::stop_signal().is_some() {
-            not_started.push(item.name.clone());
-            continue;
-        }
-        if let Some(r) = run_item_or_fail(s, item, None)? {
-            results.push(r);
-        }
+    for part in &mac {
+        let result = if kr_exec::stop_signal().is_some() {
+            end_part(s, part, PartEnd::NotStarted)?
+        } else {
+            run_part_or_fail(s, part, None)?
+        };
+        results.extend(result);
     }
     if sim.is_empty() {
-        return Ok((results, not_started));
+        return Ok(results);
     }
     if kr_exec::stop_signal().is_some() {
-        not_started.extend(sim.into_iter().map(|i| i.name));
-        return Ok((results, not_started));
+        for part in &sim {
+            results.extend(end_part(s, part, PartEnd::NotStarted)?);
+        }
+        return Ok(results);
     }
     if let Some(device) = &s.device {
-        run_on_device(s, device, sim, &mut results, &mut not_started)?;
-        return Ok((results, not_started));
+        run_on_device(s, device, sim, &mut results)?;
+        return Ok(results);
     }
     let simctl = Simctl::new(s.runner, s.developer_dir.map(Path::to_path_buf));
     // Also the devices beyond this worktree's `count` that the pool has (ADR 0034).
@@ -1063,11 +1134,11 @@ fn run_items(s: &Shared<'_>, items: Vec<WorkItem>) -> Result<(Vec<ItemResult>, V
     let mut collected = Vec::new();
     // Kinds without devices fail right away.
     let mut devices = BTreeMap::new();
-    let mut queues = schedule::queues(sim, |i| i.device.clone().unwrap_or_default());
+    let mut queues = schedule::queues(sim, |p| p.item.device.clone().unwrap_or_default());
     queues.retain(|kind, queue| {
         let count = kr_sim::candidates(pool, kind).len();
         if count == 0 {
-            for item in queue.iter() {
+            for item in queue.iter().filter(|p| p.of.index == 0).map(|p| &p.item) {
                 let mut r = ItemResult::new(&item.name, item.kind);
                 r.summary = vec![format!(
                     "no usable `{kind}` simulator in the pool; run `kr pool sync` and `kr doctor`"
@@ -1103,7 +1174,9 @@ fn run_items(s: &Shared<'_>, items: Vec<WorkItem>) -> Result<(Vec<ItemResult>, V
     collected.extend(outcome.done);
     for (kind, left) in outcome.left {
         if kr_exec::stop_signal().is_some() {
-            not_started.extend(left.into_iter().map(|i| i.name));
+            for part in &left {
+                collected.extend(end_part(s, part, PartEnd::NotStarted)?);
+            }
             continue;
         }
         // Every lane of this kind failed before the queue was empty.
@@ -1112,11 +1185,10 @@ fn run_items(s: &Shared<'_>, items: Vec<WorkItem>) -> Result<(Vec<ItemResult>, V
             .iter()
             .find(|(k, _)| *k == kind)
             .map_or_else(|| "no lane ran it".to_owned(), |(_, e)| format!("{e:#}"));
-        for item in left {
-            let mut r = ItemResult::new(&item.name, item.kind);
+        for part in &left {
+            let mut r = ItemResult::new(&part.item.name, part.item.kind);
             r.summary = vec![format!("not run: the `{kind}` lane failed: {why}")];
-            item_event(s, &r)?;
-            collected.push(r);
+            collected.extend(end_part(s, part, PartEnd::Done(r))?);
         }
     }
     for (kind, e) in &outcome.errors {
@@ -1125,7 +1197,7 @@ fn run_items(s: &Shared<'_>, items: Vec<WorkItem>) -> Result<(Vec<ItemResult>, V
         }
     }
     results.extend(collected);
-    Ok((results, not_started))
+    Ok(results)
 }
 
 /// Runs the items one after another on the run's real device, holding its one slot.
@@ -1133,30 +1205,26 @@ fn run_items(s: &Shared<'_>, items: Vec<WorkItem>) -> Result<(Vec<ItemResult>, V
 fn run_on_device(
     s: &Shared<'_>,
     device: &kr_device::Device,
-    items: Vec<WorkItem>,
+    parts: Vec<Part>,
     results: &mut Vec<ItemResult>,
-    not_started: &mut Vec<String>,
 ) -> Result<()> {
     let udid = device.udid.as_deref().unwrap_or(&device.identifier);
     let task = format!("run on {}", device.name);
     let taken = slots::take_device(s.ctx, s.loaded, s.runner, s.run_id, udid, &task)?;
     let mut ok = true;
-    for item in items {
-        if kr_exec::stop_signal().is_some() {
-            not_started.push(item.name);
-            continue;
-        }
-        if let Some(why) = device_lost(s)? {
-            let mut r = ItemResult::new(&item.name, item.kind);
+    for part in &parts {
+        let result = if kr_exec::stop_signal().is_some() {
+            end_part(s, part, PartEnd::NotStarted)?
+        } else if let Some(why) = device_lost(s)? {
+            let mut r = ItemResult::new(&part.item.name, part.item.kind);
             r.device = Some(device.name.clone());
-            r.job = Some(item.job);
+            r.job = Some(part.item.job);
             let r = r.unverified(format!("{why}; the item did not start"));
-            item_event(s, &r)?;
-            ok = false;
-            results.push(r);
-            continue;
-        }
-        if let Some(r) = run_item_or_fail(s, &item, Some((&device.name, udid)))? {
+            end_part(s, part, PartEnd::Done(r))?
+        } else {
+            run_part_or_fail(s, part, Some((&device.name, udid)))?
+        };
+        if let Some(r) = result {
             ok &= r.passed;
             results.push(r);
         }
@@ -1202,7 +1270,7 @@ pub(crate) fn is_ipad(project: &ProjectConfig, kind: &str) -> bool {
 }
 
 /// The real lanes: `sim` slots and pool simulators taken together, and
-/// [`run_item_or_fail`]. Actions that wait run on their own thread and report back.
+/// [`run_part_or_fail`]. Actions that wait run on their own thread and report back.
 struct RealLanes<'scope, 'env, 'data> {
     s: &'env Shared<'data>,
     simctl: &'env Simctl<'env>,
@@ -1267,10 +1335,10 @@ impl<'a> Report<'a> {
 }
 
 impl<'scope, 'env, 'data> Executor for RealLanes<'scope, 'env, 'data> {
-    type Item = WorkItem;
+    type Item = Part;
     type Output = ItemResult;
 
-    fn start(&mut self, action: Action<WorkItem>) {
+    fn start(&mut self, action: Action<Part>) {
         let s = self.s;
         match action {
             Action::Take(lane) => {
@@ -1309,11 +1377,11 @@ impl<'scope, 'env, 'data> Executor for RealLanes<'scope, 'env, 'data> {
                 let simctl = self.simctl;
                 self.spawn(lane, move || boot(s, simctl, lane, taken, device));
             }
-            Action::Run(lane, item) => {
+            Action::Run(lane, part) => {
                 let (lease, _) = self.held[lane].lease.as_ref().expect("a lane runs leased");
                 let (name, udid) = (lease.name().to_owned(), lease.udid().to_owned());
                 self.spawn(lane, move || {
-                    Report::done(match run_item_or_fail(s, &item, Some((&name, &udid))) {
+                    Report::done(match run_part_or_fail(s, &part, Some((&name, &udid))) {
                         Ok(r) => Done::Ran(lane, r),
                         Err(e) => Done::Failed(lane, e),
                     })
@@ -1366,9 +1434,12 @@ impl<'scope, 'env, 'data> Executor for RealLanes<'scope, 'env, 'data> {
         self.unneeded[lane].store(true, Ordering::Relaxed);
     }
 
-    fn chose(&mut self, lane: LaneId, queue: &VecDeque<WorkItem>) {
-        let estimate =
-            |item: &WorkItem| self.estimates.get(&item.name).map(|d| d.as_millis() as u64);
+    fn chose(&mut self, lane: LaneId, queue: &VecDeque<Part>) {
+        let estimate = |part: &Part| {
+            self.estimates
+                .get(&part.item.name)
+                .map(|d| d.as_millis() as u64)
+        };
         let _ = self.s.loaded.events().append(&Event::now(
             self.s.run_id,
             self.s.loaded.project(),
@@ -1376,11 +1447,11 @@ impl<'scope, 'env, 'data> Executor for RealLanes<'scope, 'env, 'data> {
             json!({
                 "lane": lane,
                 "kind": self.kinds[lane],
-                "item": queue.front().map(|i| &i.name),
+                "item": queue.front().map(|p| &p.item.name),
                 "estimate_ms": queue.front().and_then(estimate),
                 "candidates": queue
                     .iter()
-                    .map(|i| json!({ "item": i.name, "estimate_ms": estimate(i) }))
+                    .map(|p| json!({ "item": p.item.name, "estimate_ms": estimate(p) }))
                     .collect::<Vec<_>>(),
                 "rule": "longest_first",
             }),
@@ -1530,49 +1601,67 @@ fn results_dir(item: &str) -> PathBuf {
     Path::new(RESULTS).join(item)
 }
 
-/// Runs one item; an error fails just this item (Krill #125: one error lost every
-/// verdict of a finished run). `None` when a stop signal ended it midway.
-fn run_item_or_fail(
+/// Runs one part; an error fails just its item (Krill #125: one error lost every
+/// verdict of a finished run). Returns the item's result if this was its last part.
+fn run_part_or_fail(
     s: &Shared<'_>,
-    item: &WorkItem,
+    part: &Part,
     device: Option<(&str, &str)>,
 ) -> Result<Option<ItemResult>> {
-    match run_item(s, item, device) {
-        Ok(r) => Ok(Some(r)),
-        Err(_) if kr_exec::stop_signal().is_some() => {
-            s.interrupted.lock().unwrap().push(item.name.clone());
-            Ok(None)
-        }
+    let item = &part.item;
+    let end = match run_part(s, part, device) {
+        Ok(r) => PartEnd::Done(r),
+        Err(_) if kr_exec::stop_signal().is_some() => PartEnd::Interrupted,
         Err(e) => {
-            if let Some(why) = device_lost(s)? {
-                let mut r = ItemResult::new(&item.name, item.kind);
-                r.device = device.map(|d| d.0.to_owned());
-                r.job = Some(item.job);
-                r.summary = vec![format!("{e:#}")];
-                r.log = Some(s.loaded.run_dir(s.run_id).join(&item.name));
-                let r = r.unverified(format!("{why}; the item did not finish"));
-                item_event(s, &r)?;
-                return Ok(Some(r));
-            }
-            failed_item(s, &item.name, item.kind, device.map(|d| d.0), &e).map(Some)
+            let r = failed(s, &item.name, item.kind, device.map(|d| d.0), &e);
+            PartEnd::Done(match device_lost(s)? {
+                Some(why) => ItemResult {
+                    job: Some(item.job),
+                    ..r
+                }
+                .unverified(format!("{why}; the item did not finish")),
+                None => r,
+            })
         }
-    }
+    };
+    end_part(s, part, end)
 }
 
-/// A failed item for an error that kept it from finishing; records its end.
-fn failed_item(
+/// Records how a part ended. If it was the last of its item, records the item's end and
+/// returns its result, unless a stop signal left it without one.
+fn end_part(s: &Shared<'_>, part: &Part, end: PartEnd<ItemResult>) -> Result<Option<ItemResult>> {
+    let name = &part.item.name;
+    let end = s.open_items.lock().unwrap().end(name, part.of, end);
+    match end {
+        None => {}
+        Some(ItemEnd::Interrupted) => s.interrupted.lock().unwrap().push(name.clone()),
+        Some(ItemEnd::NotStarted) => s.not_started.lock().unwrap().push(name.clone()),
+        Some(ItemEnd::Done(parts, took)) => {
+            let mut r = ItemResult::merged(parts, took);
+            s.quarantine.apply(&mut r);
+            // One with preparation ends after the cleanup of what it shares.
+            if r.preparation.is_empty() {
+                item_event(s, &r)?;
+            }
+            return Ok(Some(r));
+        }
+    }
+    Ok(None)
+}
+
+/// The failed result of an item for an error that kept it from finishing.
+fn failed(
     s: &Shared<'_>,
     name: &str,
     kind: &'static str,
     device: Option<&str>,
     error: &anyhow::Error,
-) -> Result<ItemResult> {
+) -> ItemResult {
     let mut r = ItemResult::new(name, kind);
     r.device = device.map(str::to_owned);
     r.summary = vec![format!("{error:#}")];
     r.log = Some(s.loaded.run_dir(s.run_id).join(name));
-    item_event(s, &r)?;
-    Ok(r)
+    r
 }
 
 /// Test products can disappear while a run waits (Krill: a workspace deleted midway).
@@ -1661,23 +1750,27 @@ fn ensure_products(s: &Shared<'_>, item: &WorkItem) -> Result<Option<String>, St
     }
 }
 
-/// Runs one item, sampling the machine load before and after. A failure during high
-/// load (`[load] per_core`) is marked as such and the whole item runs once more; if it
+/// Runs one part, with its item's preparation around it, and samples the machine load
+/// before and after. A failure during high load (`[load] per_core`) is marked as such and the whole item runs once more; if it
 /// passes then, the item counts as flaky. A solo rerun that failed with normal load
 /// measured before and after it already proves a persistent failure (ADR 0003).
-fn run_item(s: &Shared<'_>, item: &WorkItem, device: Option<(&str, &str)>) -> Result<ItemResult> {
+fn run_part(s: &Shared<'_>, part: &Part, device: Option<(&str, &str)>) -> Result<ItemResult> {
     let started = Instant::now();
-    s.loaded.events().append(&Event::now(
-        s.run_id,
-        s.loaded.project(),
-        EventKind::ItemStart,
-        json!({
-            "item": item.name,
-            "kind": item.kind,
-            "device": device.map(|d| d.0),
-            "concurrency": slots::concurrency(s.loaded),
-        }),
-    ))?;
+    let item = &part.item;
+    let first = s.open_items.lock().unwrap().start(&item.name);
+    if first {
+        s.loaded.events().append(&Event::now(
+            s.run_id,
+            s.loaded.project(),
+            EventKind::ItemStart,
+            json!({
+                "item": item.name,
+                "kind": item.kind,
+                "device": device.map(|d| d.0),
+                "concurrency": slots::concurrency(s.loaded),
+            }),
+        ))?;
+    }
     let steps = s
         .project
         .scenarios
@@ -1747,7 +1840,7 @@ fn run_item(s: &Shared<'_>, item: &WorkItem, device: Option<(&str, &str)>) -> Re
     let failed = reports.iter().find_map(|i| i.reason.clone());
     let result = match failed {
         Some(why) => Ok(ItemResult::new(&item.name, item.kind).unverified(why)),
-        None => run_item_tests(s, item, device),
+        None => run_part_tests(s, part, device),
     };
     for (index, step) in steps.iter().enumerate().rev() {
         if let Some(key) = &step.shared {
@@ -1795,19 +1888,12 @@ fn run_item(s: &Shared<'_>, item: &WorkItem, device: Option<(&str, &str)>) -> Re
         }
     }
     r.duration_ms = started.elapsed().as_millis() as u64;
-    s.quarantine.apply(&mut r);
-    if r.preparation.is_empty() {
-        item_event(s, &r)?;
-    }
     Ok(r)
 }
 
-fn run_item_tests(
-    s: &Shared<'_>,
-    item: &WorkItem,
-    device: Option<(&str, &str)>,
-) -> Result<ItemResult> {
+fn run_part_tests(s: &Shared<'_>, part: &Part, device: Option<(&str, &str)>) -> Result<ItemResult> {
     let started = Instant::now();
+    let item = &part.item;
     let rebuilt = match ensure_products(s, item) {
         Ok(note) => note,
         Err(why) => {
@@ -1822,7 +1908,7 @@ fn run_item_tests(
     let per_core = s.loaded.config.machine.load.per_core;
     let sample = || kr_machine::read_hardware(s.runner).ok();
     let before = sample();
-    let mut r = run_item_once(s, item, device, "")?;
+    let mut r = run_part_once(s, part, device, "")?;
     if !r.passed
         && let Some(why) = device_lost(s)?
     {
@@ -1882,7 +1968,7 @@ fn run_item_tests(
                         .join("run.xcresult"),
                 }),
             ))?;
-            let mut again = run_item_once(s, item, device, "again")?;
+            let mut again = run_part_once(s, part, device, "again")?;
             if again.passed {
                 again.flaky.push(format!(
                     "{} (whole item: {note}; passed when run again)",
@@ -1929,15 +2015,16 @@ fn not_in_profile(
     })
 }
 
-/// One pass of an item on a device (or this Mac): enumerate, run, read results, rerun
+/// One pass of a part on a device (or this Mac): enumerate, run, read results, rerun
 /// failed tests one by one, judge. `round` names a repeat ("again").
-fn run_item_once(
+fn run_part_once(
     s: &Shared<'_>,
-    item: &WorkItem,
+    part: &Part,
     device: Option<(&str, &str)>,
     round: &str,
 ) -> Result<ItemResult> {
     let started = Instant::now();
+    let item = &part.item;
     let mut r = ItemResult::new(&item.name, item.kind);
     r.device = device.map(|d| d.0.to_owned());
     r.job = Some(item.job);
@@ -1961,7 +2048,7 @@ fn run_item_once(
     let _ = std::fs::remove_dir_all(cwd.join(&dir));
     std::fs::create_dir_all(cwd.join(&dir))?;
     let logs = s.loaded.run_dir(s.run_id).join(&name);
-    let filters: Vec<String> = item
+    let filters: Vec<String> = part
         .only
         .iter()
         .map(|t| format!("-only-testing:{t}"))
@@ -2000,7 +2087,7 @@ fn run_item_once(
     };
     let (enumeration, enum_timed_out) = enumerate(&filters, &logs.join("enumerate.log"))?;
     // An enumeration that failed (e.g. the runner was not installed) says nothing about filters.
-    for f in item.only.iter().filter(|_| enumeration.errors.is_empty()) {
+    for f in part.only.iter().filter(|_| enumeration.errors.is_empty()) {
         if !enumeration.hits(f) {
             let note = format!("`{f}` passed the static check but selects no test on the device");
             s.loaded.events().append(&Event::now(
@@ -2435,4 +2522,106 @@ pub(crate) fn report(
         human_duration(elapsed)
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kr_run::Case;
+
+    /// A part's result as [`run_part_once`] leaves it, with one test per name; the names
+    /// in `failed` failed.
+    fn part(device: &str, tests: &[&str], failed: &[&str]) -> ItemResult {
+        let mut r = ItemResult::new("UITests/Login", "tests");
+        r.passed = failed.is_empty();
+        r.only_test_failures = !r.passed;
+        r.device = Some(device.to_owned());
+        r.xcresult = Some(PathBuf::from(format!("{device}.xcresult")));
+        r.log = Some(PathBuf::from(format!("{device}.log")));
+        r.duration_ms = 60_000;
+        r.cases = tests
+            .iter()
+            .map(|id| Case {
+                id: (*id).to_owned(),
+                outcome: if failed.contains(id) {
+                    Final::Failed
+                } else {
+                    Final::Passed
+                },
+                duration_s: 1.0,
+                signature: None,
+                category: None,
+            })
+            .collect();
+        r.tests = Some(BTreeMap::from([
+            ("failed".to_owned(), failed.len()),
+            ("passed".to_owned(), tests.len() - failed.len()),
+        ]));
+        r.summary = failed.iter().map(|id| format!("{id}: no")).collect();
+        r
+    }
+
+    fn json(r: &ItemResult) -> serde_json::Value {
+        serde_json::to_value(r).unwrap()
+    }
+
+    const TOOK: Duration = Duration::from_secs(90);
+
+    #[test]
+    fn an_item_with_one_part_has_that_parts_result() {
+        for one in [part("A", &["a"], &[]), part("A", &["a", "b"], &["b"])] {
+            let whole = ItemResult::merged(vec![one.clone()], TOOK);
+            assert_eq!(json(&whole), json(&one));
+            assert_eq!(whole.only_test_failures, one.only_test_failures);
+        }
+    }
+
+    #[test]
+    fn an_item_whose_parts_all_pass_passes_with_all_their_tests() {
+        let mut second = part("B", &["c"], &[]);
+        second.high_load = Some("load 200".to_owned());
+        second.notes = vec!["noted".to_owned()];
+        let whole = ItemResult::merged(vec![part("A", &["a", "b"], &[]), second], TOOK);
+        assert!(whole.passed && !whole.only_test_failures);
+        assert_eq!(whole.tests.unwrap()["passed"], 3);
+        let ids: Vec<&str> = whole.cases.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b", "c"]);
+        assert_eq!(whole.device.as_deref(), Some("A"));
+        assert_eq!(whole.duration_ms, 90_000, "parts overlap: not their sum");
+        assert_eq!(whole.high_load.as_deref(), Some("load 200"));
+        assert_eq!(whole.notes, ["noted"]);
+    }
+
+    #[test]
+    fn one_failed_part_fails_the_item_and_tells_where_to_look() {
+        let whole = ItemResult::merged(
+            vec![
+                part("A", &["a"], &[]),
+                part("B", &["b", "c", "d", "e"], &["b", "c", "d"]),
+                part("C", &["f"], &["f"]),
+            ],
+            TOOK,
+        );
+        assert!(!whole.passed && whole.only_test_failures);
+        let tests = whole.tests.unwrap();
+        assert_eq!((tests["passed"], tests["failed"]), (2, 4));
+        assert_eq!(whole.device.as_deref(), Some("B"));
+        assert_eq!(whole.xcresult, Some(PathBuf::from("B.xcresult")));
+        assert_eq!(whole.log, Some(PathBuf::from("B.log")));
+        assert_eq!(whole.summary, ["b: no", "c: no", "d: no"], "three lines");
+    }
+
+    #[test]
+    fn a_part_without_results_fails_the_item_for_more_than_its_tests() {
+        let mut crashed = ItemResult::new("UITests/Login", "tests");
+        crashed.summary = vec!["no test results".to_owned()];
+        for parts in [
+            vec![part("A", &["a"], &["a"]), crashed.clone()],
+            vec![crashed, part("A", &["a"], &["a"])],
+        ] {
+            let whole = ItemResult::merged(parts, TOOK);
+            assert!(!whole.passed && !whole.only_test_failures);
+            assert_eq!(whole.tests.unwrap()["failed"], 1);
+        }
+    }
 }
