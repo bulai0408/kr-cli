@@ -541,3 +541,162 @@ fn the_old_lock_given_back_while_waiting_for_a_device_is_not_replayed_as_held() 
         Home::with_events("2026-11-01", &text).json(&["simulate", "--build", "1", "--since", NOV1]);
     assert_ms(&v["calibration"]["replayed"]["queued_ms"], 4.0 * 60.0);
 }
+
+/// The events of a `kr pool lease` of `device` that arrives at `at`, waits `waited` and holds
+/// its slot for `held` seconds. `old`: as kr 0.1.8 wrote them, which held the slot while it
+/// waited for the device.
+fn lease(run: u32, at: i64, waited: i64, held: i64, device: Option<&str>, old: bool) -> String {
+    let start: jiff::Timestamp = NOV1.parse().unwrap();
+    let time = |s: i64| start + jiff::SignedDuration::from_secs(s);
+    let event = |s: i64, kind: &str, fields: serde_json::Value| {
+        let run = format!("019f0000-0000-7000-8000-{run:012}");
+        let e = serde_json::json!({
+            "ts": time(s), "run_id": run, "project": "Krill", "type": kind, "fields": fields,
+        });
+        format!("{e}\n")
+    };
+    let slot = run % 8 + 1;
+    let task = format!("verify {run}");
+    let (taken, waited_ms) = if old {
+        (at, 0)
+    } else {
+        (at + waited, waited * 1000)
+    };
+    let released = at + waited + held;
+    let mut text = event(
+        at,
+        "queue_start",
+        serde_json::json!({ "resource": "sim", "task": task, "capacity": 8 }),
+    );
+    text += &event(
+        taken,
+        "slot_acquired",
+        serde_json::json!({
+            "resource": "sim", "slot": slot, "task": task, "waited_ms": waited_ms,
+        }),
+    );
+    if let Some(device) = device {
+        let mut fields = serde_json::json!({ "device": device, "udid": device, "task": task });
+        if !old {
+            fields["slot"] = slot.into();
+            fields["device_wait_ms"] = (waited * 1000).into();
+        }
+        // The boot takes 2 s.
+        text += &event(at + waited + 2, "sim_leased", fields);
+    }
+    text += &event(
+        released,
+        "slot_released",
+        serde_json::json!({
+            "resource": "sim", "slot": slot, "task": task, "held_ms": (released - taken) * 1000,
+        }),
+    );
+    text
+}
+
+/// `count` tests of a minute each that a lease ran, for `--tests`.
+fn tests_of(home: &Home, run: u32, count: usize) -> String {
+    let test = |n: usize| {
+        serde_json::json!({
+            "id": format!("UITests/Search{}/test{n}()", n / 2), "duration_s": 60.0, "passed": true,
+        })
+    };
+    let run = format!("019f0000-0000-7000-8000-{run:012}");
+    let tests = serde_json::json!({ run: (0..count).map(test).collect::<Vec<_>>() });
+    let file = home.dir.path().join("tests.json");
+    std::fs::write(&file, tests.to_string()).unwrap();
+    file.display().to_string()
+}
+
+#[test]
+fn arrivals_are_replayed_on_one_mac_with_named_tests_spread() {
+    // Eight tests in 498 s on one simulator, and somebody else on another iPhone.
+    let text = lease(1, 0, 0, 498, Some("Krill-Verify-1"), false)
+        + &lease(2, 10, 0, 100, Some("Krill-Verify-2"), false);
+    let home = Home::with_events("2026-11-01", &text);
+    let file = tests_of(&home, 1, 8);
+    let args = [
+        "simulate",
+        "--arrivals",
+        "--since",
+        NOV1,
+        "--tests",
+        &file,
+        "--devices",
+        "default=6",
+        "--max-lanes",
+        "1",
+        "--max-lanes",
+        "4",
+    ];
+    let v = home.json(&args);
+    assert_eq!(v["tasks"]["count"], 2);
+    assert_eq!(
+        (&v["tasks"]["with_tests"], &v["tasks"]["several_tests"]),
+        (&1.into(), &1.into())
+    );
+    assert_eq!(v["devices"]["Krill/default"], 6);
+    // 2 to boot, 9 for the first call, 7 for the call, and the tests.
+    assert_eq!(v["calibration"]["modelled_held_ms"], 498_000);
+    assert_eq!(v["calibration"]["error"], 0.0);
+    let settings = v["settings"].as_array().unwrap();
+    let several = |n: usize| settings[n]["several_tests"]["total_ms"].as_u64().unwrap() / 1000;
+    // One simulator: list 5, and a call for each of the four classes.
+    assert_eq!(several(0), 2 + 9 + 5 + 4 * 7 + 480);
+    // Four: the others boot after the listing at 16, and run a class each.
+    assert_eq!(several(1), 16 + 2 + 9 + 7 + 120);
+    assert_eq!(settings[1]["extra_lanes"], 3);
+    let (code, out) = home.kr(&args);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("sim=8 max-lanes=4: all "), "{out}");
+}
+
+#[test]
+fn an_old_lease_waited_for_its_device_while_it_held_the_slot() {
+    // The second waited 90 s for the only iPhone, then used it for 60.
+    for old in [true, false] {
+        let text = lease(1, 0, 0, 100, Some("Krill-Verify-1"), old)
+            + &lease(2, 10, 90, 60, Some("Krill-Verify-1"), old)
+            + &lease(3, 20, 0, 5, None, old);
+        let home = Home::with_events("2026-11-01", &text);
+        let v = home.json(&["simulate", "--arrivals", "--since", NOV1]);
+        let calibration = &v["calibration"];
+        assert_eq!(calibration["measured_wait_ms"], 90_000, "old {old}: {v:#}");
+        assert_eq!(calibration["replayed_wait_ms"], 90_000, "old {old}: {v:#}");
+        assert_eq!(calibration["error"], serde_json::Value::Null);
+        // Who needs no device waits for nobody.
+        assert_eq!(v["settings"][0]["first_wait"]["p50_ms"], 0);
+        assert_eq!(v["settings"][0]["busy_ms"], 165_000);
+        assert_eq!(v["settings"][0]["max_lanes"], 4, "half of the slots");
+    }
+}
+
+#[test]
+fn arrivals_without_a_lease_or_with_a_wrong_option_say_so() {
+    let home = Home::with_events(
+        "2026-11-01",
+        &lease(1, 0, 0, 9, Some("Krill-Verify-1"), false),
+    );
+    for (args, says) in [
+        (vec!["--devices", "Duo=2"], "nothing used such a device"),
+        (vec!["--devices", "Duo"], "write KIND=N"),
+        (vec!["--tests", ".kr.toml"], "cannot read "),
+        (
+            vec!["--since", "2027-01-01T00:00:00Z"],
+            "nothing took a `sim` slot since",
+        ),
+        (vec!["--build", "2"], "cannot be used with"),
+    ] {
+        let since = if args[0] == "--since" {
+            vec![]
+        } else {
+            vec!["--since", NOV1]
+        };
+        let args = [vec!["simulate", "--arrivals"], since, args].concat();
+        let (code, out) = home.kr(&args);
+        assert_ne!(code, Some(0), "{out}");
+        assert!(out.contains(says), "{says}: {out}");
+    }
+    let (code, out) = home.kr(&["simulate", "--max-lanes", "2"]);
+    assert_eq!(code, Some(2), "{out}");
+}

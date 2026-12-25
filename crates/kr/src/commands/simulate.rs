@@ -8,8 +8,9 @@
 //! duration drawn from its recorded durations in all given runs.
 //!
 //! With `--build N`, the `build` requests of the event log are replayed instead (see
-//! `build`).
+//! `build`), and with `--arrivals` everything that took a `sim` slot (see `arrivals`).
 
+mod arrivals;
 mod build;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -61,21 +62,57 @@ pub struct SimulateArgs {
         long = "build",
         value_name = "N",
         value_parser = clap::value_parser!(u32).range(1..),
+        group = "log",
         conflicts_with_all = ["runs", "sims", "orders", "caches", "iterations"]
     )]
     builds: Vec<u32>,
 
+    /// Replay everything that took a `sim` slot on this machine (arrival, device, hold)
+    /// instead, with runs of named tests spread over several simulators as `kr run --only`
+    /// does. Gives, per `--sim` and `--max-lanes`, how long tasks took and waited, and the
+    /// calibration error against the measured times.
+    #[arg(
+        long,
+        group = "log",
+        conflicts_with_all = ["runs", "orders", "caches", "iterations"]
+    )]
+    arrivals: bool,
+
+    /// With --arrivals: the tests of runs that did not record them, e.g. a script in a `kr
+    /// pool lease`: {"<run id>": [{"id", "duration_s", "passed"}]}.
+    #[arg(long, value_name = "FILE", requires = "arrivals")]
+    tests: Option<std::path::PathBuf>,
+
+    /// With --arrivals: simulators one run of named tests may use at once; repeat to
+    /// compare. Default: half the `sim` capacity, what `kr run` does.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..), requires = "arrivals")]
+    max_lanes: Vec<u32>,
+
+    /// With --arrivals: devices in a pool, e.g. `iPad=2` or `Krill/iPad=2` (repeatable).
+    /// Default: the count in .kr.toml here, else as many as were used.
+    #[arg(long, value_name = "KIND=N", value_parser = devices_of_kind, requires = "arrivals")]
+    devices: Vec<(String, usize)>,
+
     /// With --build: while two or more builds hold a build slot, each runs this many
     /// times slower than recorded, and at its recorded speed again once alone; two
     /// builds that run side by side throughout each take FACTOR times as long. 1.0 (the
-    /// default) is a lower bound.
-    #[arg(long, value_name = "FACTOR", default_value_t = 1.0, value_parser = build::slowdown, requires = "builds")]
+    /// default) is a lower bound. With --arrivals: how many times as long tests take for
+    /// each simulator that is busy beyond the third, e.g. 1.05.
+    #[arg(long, value_name = "FACTOR", default_value_t = 1.0, value_parser = build::slowdown, requires = "log")]
     slowdown: f64,
 
-    /// With --build: the first requests to replay, an RFC 3339 time or how long ago
+    /// With --build or --arrivals: the first requests to replay, an RFC 3339 time or how long ago
     /// (90m, 24h, 7d). Default: 24h.
-    #[arg(long, requires = "builds")]
+    #[arg(long, requires = "log")]
     since: Option<String>,
+}
+
+fn devices_of_kind(text: &str) -> Result<(String, usize), String> {
+    let (kind, count) = text.split_once('=').ok_or("write KIND=N, e.g. iPad=2")?;
+    let count = count
+        .parse()
+        .map_err(|_| format!("`{count}` is no number"))?;
+    Ok((kind.to_owned(), count))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
@@ -187,6 +224,9 @@ pub fn run(ctx: &Ctx, args: SimulateArgs) -> Result<ExitCode> {
     if !args.builds.is_empty() {
         return build::run(ctx, &args);
     }
+    if args.arrivals {
+        return arrivals::run(ctx, &args);
+    }
     let loaded = ctx.load()?;
     let runs = recorded_runs(&loaded, &args.runs)?;
     let ipad = |kind: &str| match &loaded.config.project {
@@ -278,11 +318,12 @@ fn recorded(run_id: RunId, events: &[Event]) -> Option<Recorded> {
                 capacity = capacity.or(e.fields["capacity"].as_u64());
             }
             EventKind::SlotAcquired if sim => {
-                if let Some(kind) = e.fields["task"]
-                    .as_str()
-                    .and_then(|t| t.strip_prefix("run "))
-                    .and_then(|t| t.strip_suffix(" lane"))
-                {
+                // Before #117 only the task of a lane had it.
+                let of_task = || {
+                    let task = e.fields["task"].as_str()?;
+                    task.strip_prefix("run ")?.strip_suffix(" lane")
+                };
+                if let Some(kind) = e.fields["kind"].as_str().or_else(of_task) {
                     lanes.push(kind.to_owned());
                 }
             }
