@@ -80,6 +80,9 @@ pub struct TestCase {
     pub duration_s: f64,
     /// The first failure message, if it failed.
     pub failure: Option<String>,
+    /// Why it was skipped, if it was and says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<String>,
     /// The identifier that selects just this test with `-only-testing`.
     pub filter: String,
 }
@@ -129,11 +132,10 @@ fn walk(node: &Node, target: Option<&str>, out: &mut Vec<TestCase>) {
             Some("Skipped") => TestOutcome::Skipped,
             _ => TestOutcome::Other,
         };
-        let failure = node
-            .children
-            .iter()
-            .find(|c| c.node_type == "Failure Message")
-            .map(|c| c.name.clone());
+        let message = |of: &str| {
+            let node = node.children.iter().find(|c| c.node_type == of);
+            node.map(|c| c.name.clone())
+        };
         let id = match target {
             Some(t) => format!("{t}/{local}"),
             None => local.to_owned(),
@@ -143,7 +145,8 @@ fn walk(node: &Node, target: Option<&str>, out: &mut Vec<TestCase>) {
             id,
             outcome,
             duration_s: node.duration_in_seconds.unwrap_or(0.0),
-            failure,
+            failure: message("Failure Message"),
+            skipped: message("Skip Message"),
         });
         return;
     }

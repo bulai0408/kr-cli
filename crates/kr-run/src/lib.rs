@@ -80,6 +80,23 @@ impl Verdict {
             .collect()
     }
 
+    /// The rule for tests named one by one (ADR 0035): each must run and pass, so a skipped
+    /// one fails them. In a registered scenario a skip was known when it was written down.
+    /// `first` is what this verdict judged.
+    #[must_use]
+    pub fn with_every_test_required(mut self, first: &Attempt) -> Self {
+        let skipped = first
+            .results
+            .iter()
+            .flatten()
+            .filter(|t| t.outcome == TestOutcome::Skipped);
+        self.reasons.extend(skipped.map(|t| match &t.skipped {
+            Some(why) => format!("{} was skipped: {why}", t.id),
+            None => format!("{} was skipped", t.id),
+        }));
+        self
+    }
+
     /// Failed tests of the first attempt, in order: the ones to run again.
     pub fn to_rerun(first: &Attempt) -> Vec<String> {
         first

@@ -144,3 +144,19 @@ fn without_a_url_rerun_filters_fall_back_to_the_method_name() {
         "KrSampleTests/GreetingTests/greetsByName()"
     );
 }
+
+#[test]
+fn a_skipped_test_says_why() {
+    // The nodes of a real skip (Xcode 27.3), with the sample's names.
+    let json = r#"{"testNodes":[{"name":"KrSampleUITests","nodeType":"UI test bundle","children":[
+        {"name":"testOnlyOnIPad()","nodeType":"Test Case","result":"Skipped","durationInSeconds":0.16,
+         "nodeIdentifier":"LaunchUITests/testOnlyOnIPad()",
+         "children":[{"name":"Test skipped - only on an iPad","nodeType":"Skip Message"}]}]}]}"#;
+    let results = parse_test_results(json).unwrap();
+    assert_eq!(results[0].outcome, TestOutcome::Skipped);
+    assert_eq!(
+        results[0].skipped.as_deref(),
+        Some("Test skipped - only on an iPad")
+    );
+    assert_eq!(results[0].failure, None);
+}

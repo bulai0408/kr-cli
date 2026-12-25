@@ -128,7 +128,7 @@ impl Quarantine {
             .quarantine
             .as_ref()
             .map_or(saved.item.as_str(), |q| q.item.as_str());
-        let now = kr_run::judge(&saved.enumeration, &saved.first, &saved.reruns);
+        let now = saved.judge(&kr_run::judge);
         let eligible = saved
             .quarantine
             .as_ref()

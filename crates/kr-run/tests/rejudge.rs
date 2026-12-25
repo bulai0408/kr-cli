@@ -16,6 +16,7 @@ fn case(id: &str, outcome: TestOutcome) -> TestCase {
         outcome,
         duration_s: 1.0,
         failure: (outcome == TestOutcome::Failed).then(|| "XCTAssertTrue failed".to_owned()),
+        skipped: None,
         filter: id.trim_end_matches("()").into(),
     }
 }
@@ -44,6 +45,7 @@ fn saved_with_a_flaky_test() -> Saved {
     );
     let reruns = vec![Some(attempt(0, vec![case(FLAKY, TestOutcome::Passed)]))];
     Saved {
+        named: false,
         quarantine: None,
         schema_version: SCHEMA_VERSION,
         item: "login".into(),
@@ -136,4 +138,21 @@ fn evidence_with_an_enumeration_shows_selected_tests_that_did_not_run() {
         "{:?}",
         e.verdict.reasons
     );
+}
+
+#[test]
+fn tests_named_one_by_one_are_judged_again_by_their_own_rule() {
+    let mut saved = saved_with_a_flaky_test();
+    let mut skipped = case("AppUITests/A/testS()", TestOutcome::Skipped);
+    skipped.skipped = Some("not here".to_owned());
+    saved.enumeration.enabled.push(skipped.id.clone());
+    saved.first.results.as_mut().unwrap().push(skipped);
+    saved.verdict = saved.judge(&judge);
+    assert!(saved.verdict.passed());
+    // The same results of named tests: the skip fails them, and keeps failing them.
+    saved.named = true;
+    assert!(!saved.judge(&judge).passed());
+    assert!(!saved.rejudge(&judge).unwrap().after.passed);
+    saved.verdict = saved.judge(&judge);
+    assert_eq!(saved.rejudge(&judge), None);
 }

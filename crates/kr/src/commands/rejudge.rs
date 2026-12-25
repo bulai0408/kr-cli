@@ -194,7 +194,7 @@ fn points(
     saved: &Saved,
     quarantine: &super::quarantine::Quarantine,
 ) -> Vec<Point> {
-    let verdict = judge(&saved.enumeration, &saved.first, &saved.reruns);
+    let verdict = saved.judge(&judge);
     let cases: Vec<_> = kr_run::cases(&verdict, saved.first.timed_out)
         .into_iter()
         .filter(|c| !quarantine.contains(&saved.item, &c.id))

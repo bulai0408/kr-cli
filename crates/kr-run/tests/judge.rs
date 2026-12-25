@@ -17,6 +17,7 @@ fn case(id: &str, outcome: TestOutcome) -> TestCase {
         outcome,
         duration_s: 1.0,
         failure: (outcome == TestOutcome::Failed).then(|| format!("{id} broke")),
+        skipped: None,
         filter: id.trim_end_matches("()").into(),
     }
 }
@@ -213,4 +214,23 @@ fn a_missing_result_bundle_is_named_when_known() {
         v.reasons,
         ["no test results: /repo/build/kr/results/login/run.xcresult is missing or unreadable"]
     );
+}
+
+#[test]
+fn a_skipped_test_fails_only_tests_named_one_by_one() {
+    let mut skipped = case(B, TestOutcome::Skipped);
+    skipped.skipped = Some("Test skipped - only on an iPad".into());
+    let first = attempt(0, vec![case(A, TestOutcome::Passed), skipped]);
+    let v = judge(&enumeration(&[A, B]), &first, &[]);
+    assert!(v.passed(), "as in a scenario");
+    let v = v.with_every_test_required(&first);
+    assert!(!v.passed());
+    assert_eq!(
+        v.reasons,
+        [format!("{B} was skipped: Test skipped - only on an iPad")]
+    );
+
+    let all_ran = attempt(0, vec![case(A, TestOutcome::Passed)]);
+    let v = judge(&enumeration(&[A]), &all_ran, &[]).with_every_test_required(&all_ran);
+    assert!(v.passed());
 }

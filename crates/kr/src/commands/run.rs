@@ -290,8 +290,9 @@ impl ItemResult {
     /// The result of an item from its parts' (at least one), in their order: it passed if
     /// they all did, and has all their tests. What only one part can tell (where it ran,
     /// its result bundle and log, the load) comes from the first part that did not pass,
-    /// or from the first one. An item with preparation has only one part. `took` is the item's time from its first part's start to its
-    /// last one's end; parts on several devices overlap.
+    /// or from the first one. An item with preparation has only one part. `took` is the
+    /// item's time from its first part's start to its last one's end; parts on several
+    /// devices overlap.
     fn merged(mut parts: Vec<Self>, took: Duration) -> Self {
         if parts.len() == 1 {
             return parts.remove(0);
@@ -1377,7 +1378,7 @@ struct Held<'a> {
 
 /// An action's end, with what the lane now holds.
 struct Report<'a> {
-    done: Done<ItemResult>,
+    done: Done<Part, ItemResult>,
     taken: Option<slots::Taken>,
     /// Taken with the slot, not booted yet.
     device: Option<Granted>,
@@ -1385,7 +1386,7 @@ struct Report<'a> {
 }
 
 impl<'a> Report<'a> {
-    fn done(done: Done<ItemResult>) -> Self {
+    fn done(done: Done<Part, ItemResult>) -> Self {
         Self {
             done,
             taken: None,
@@ -1469,12 +1470,12 @@ impl<'scope, 'env, 'data> Executor for RealLanes<'scope, 'env, 'data> {
         }
     }
 
-    fn wait(&mut self) -> Done<ItemResult> {
+    fn wait(&mut self) -> Done<Part, ItemResult> {
         let report = self.rx.recv().expect("lane threads report back");
         let lane = match &report.done {
             Done::Taken(l) | Done::SteppedAside(l) | Done::GaveUp(l) => *l,
             Done::Leased(l) | Done::Ran(l, _) | Done::Released(l) => *l,
-            Done::Failed(l, _) => *l,
+            Done::Found(l, _) | Done::Failed(l, _) => *l,
         };
         if let Some(item) = self.held[lane].item.take()
             && let Done::Failed(_, e) = &report.done
@@ -1554,7 +1555,7 @@ fn boot<'a>(
 }
 
 /// Shuts the lane's device down and gives it and the slot back.
-fn release(s: &Shared<'_>, lane: LaneId, held: Held<'_>, ok: bool) -> Done<ItemResult> {
+fn release(s: &Shared<'_>, lane: LaneId, held: Held<'_>, ok: bool) -> Done<Part, ItemResult> {
     let mut result = Ok(());
     if let Some((lease, since)) = held.lease {
         let (name, udid) = (lease.name().to_owned(), lease.udid().to_owned());
@@ -2377,6 +2378,7 @@ fn save(
         schema_version: rejudge::SCHEMA_VERSION,
         item: name.to_owned(),
         verdict: judge(enumeration, &first, &reruns),
+        named: false,
         enumeration: enumeration.clone(),
         first,
         reruns,
