@@ -3254,3 +3254,93 @@ fn a_lane_held_up_by_the_load_leaves_when_the_work_is_done() {
     let unneeded = events.iter().filter(|e| e["type"] == "device_unneeded");
     assert_eq!(unneeded.count(), 1);
 }
+
+/// The run started by `s` breaks off recording the end of `item`: its saved verdict is
+/// unreadable by the time kr adds to it. Needs time between the two (see `slow_load`).
+fn break_the_saved_verdict(s: &Sample, item: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+    loop {
+        assert!(std::time::Instant::now() < deadline, "no saved verdict");
+        let saved = std::fs::read_dir(s.state().join("runs"))
+            .into_iter()
+            .flatten()
+            .map(|run| run.unwrap().path().join(item).join("verdict.json"))
+            .find(|f| {
+                std::fs::read(f)
+                    .is_ok_and(|b| serde_json::from_slice::<serde_json::Value>(&b).is_ok())
+            });
+        if let Some(file) = saved {
+            return std::fs::write(file, "broken").unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// The recordings, where reading the machine load takes a second: kr does it between
+/// saving an item's verdict and recording its end.
+fn slow_load(recs: Vec<Recording>) -> Vec<Recording> {
+    let mut recs: Vec<Recording> = recs.into_iter().filter(|r| r.program != "sysctl").collect();
+    recs.extend((0..12).map(|_| {
+        let mut r = sysctl_with_load(1.0);
+        r.duration_ms = Some(1000);
+        r
+    }));
+    recs
+}
+
+#[test]
+fn an_end_kr_cannot_record_fails_just_that_item_and_the_lane_goes_on() {
+    let s = Sample::new();
+    let child = s.spawn(
+        &slow_load(recordings("gate-default")),
+        &["run", "launch", "settings"],
+    );
+    break_the_saved_verdict(&s, "launch");
+    let (code, out) = wait_with_output(child);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("FAIL: launch ("), "{out}");
+    assert!(out.contains("  expected value at line 1"), "{out}");
+    assert!(out.contains("PASS: settings ("), "{out}");
+    assert!(out.contains("run: 1/2 PASS"), "{out}");
+    let ends: Vec<_> = s
+        .events()
+        .into_iter()
+        .filter(|e| e["type"] == "item_end")
+        .map(|e| (e["fields"]["item"].clone(), e["fields"]["passed"].clone()))
+        .collect();
+    assert_eq!(
+        ends,
+        [
+            ("launch".into(), false.into()),
+            ("settings".into(), true.into())
+        ]
+    );
+}
+
+#[test]
+fn an_item_asked_for_twice_starts_and_ends_twice_also_at_once() {
+    let s = Sample::new();
+    let mut recs = on_both_devices();
+    // Reading the results names no simulator: once more for the second one.
+    recs.extend(recordings("gate-default"));
+    // Both run at the same time, one on each simulator.
+    for r in &mut recs {
+        if r.program == "xcodebuild" && r.args.iter().any(|a| a.contains("results/launch/run")) {
+            r.duration_ms = Some(1500);
+        }
+    }
+    let (code, out) = s.kr_env(
+        &recs,
+        &["run", "launch", "launch"],
+        &[("KR_RESOURCES__SIM", "2")],
+    );
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("run: 2/2 PASS"), "{out}");
+    let count = |kind: &str| {
+        s.events()
+            .iter()
+            .filter(|e| e["type"] == kind && e["fields"]["item"] == "launch")
+            .count()
+    };
+    assert_eq!((count("item_start"), count("item_end")), (2, 2));
+}

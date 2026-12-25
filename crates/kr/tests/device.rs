@@ -596,3 +596,66 @@ fn a_cable_pulled_between_items_leaves_the_next_item_unverified() {
         "lost 蔡煜恒的 iPad Mini: it was connected over wired when the run started and is now on localNetwork; the item did not start"
     );
 }
+
+#[test]
+fn an_end_kr_cannot_record_fails_just_that_item_and_the_device_goes_on() {
+    // `slow` as recorded, then `launch` from its own run; the cable stays in.
+    let sample = Sample::with(
+        "register_devices = true\n",
+        "[scenarios.slow]\nonly = [\"KrSampleUITests/SlowUITests\"]\ntimeout = \"25m\"\n",
+    );
+    let mut recs = device_recordings("unplugged-between-items");
+    assert!(recs.pop().unwrap().stdout.contains("localNetwork"));
+    let connected: Vec<Recording> = ["lockState", "list"]
+        .iter()
+        .map(|what| {
+            let is = |r: &&Recording| r.args.iter().any(|a| a == what);
+            recs.iter().rfind(is).unwrap().clone()
+        })
+        .collect();
+    let mut load = recs.iter().find(|r| r.program == "sysctl").unwrap().clone();
+    // kr reads the load between saving a verdict and recording the end.
+    load.duration_ms = Some(1000);
+    recs.retain(|r| r.program != "sysctl");
+    for _ in 0..8 {
+        recs.extend(connected.clone());
+        recs.push(load.clone());
+    }
+    recs.extend(device_recordings("launch-passed").into_iter().filter(|r| {
+        r.args
+            .iter()
+            .any(|a| a == "test-without-building" || a == "xcresulttool")
+    }));
+    let runs = sample.home.path().join(".local/state/kr/runs");
+    let (code, text) = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+            loop {
+                assert!(std::time::Instant::now() < deadline, "no saved verdict");
+                let saved = std::fs::read_dir(&runs)
+                    .into_iter()
+                    .flatten()
+                    .map(|run| run.unwrap().path().join("slow/verdict.json"))
+                    .find(|f| {
+                        std::fs::read(f)
+                            .is_ok_and(|b| serde_json::from_slice::<serde_json::Value>(&b).is_ok())
+                    });
+                if let Some(file) = saved {
+                    return std::fs::write(file, "broken").unwrap();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+        sample.kr(&recs, &["run", "--device", IPAD, "slow", "launch"])
+    });
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("FAIL: slow ("), "{text}");
+    assert!(text.contains("PASS: launch ("), "{text}");
+    assert!(text.contains("1/2 PASS"), "{text}");
+    let ends = sample
+        .events()
+        .iter()
+        .filter(|e| e["type"] == "item_end")
+        .count();
+    assert_eq!(ends, 2, "{text}");
+}
