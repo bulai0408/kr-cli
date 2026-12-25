@@ -271,8 +271,8 @@ fn remotes_in_the_project_file_are_rejected() {
 fn a_machine_duration_kr_does_not_know_is_an_error_wherever_it_is_written() {
     let dir = tempfile::tempdir().unwrap();
     for (table, key, bad) in [
-        ("legacy", "poll", "100ms"),
-        ("legacy", "poll", "0s"),
+        ("load", "max_wait", "100ms"),
+        ("load", "max_wait", "0s"),
         ("load", "max_wait", "twenty minutes"),
         ("load", "max_wait", "20"),
     ] {
@@ -315,17 +315,13 @@ fn a_machine_duration_kr_does_not_know_is_an_error_wherever_it_is_written() {
 #[test]
 fn machine_durations_are_what_is_written() {
     let config = Sources {
-        env: vec![
-            ("KR_LEGACY__POLL".into(), "2s".into()),
-            ("KR_LOAD__MAX_WAIT".into(), "1h30m".into()),
-        ],
+        env: vec![("KR_LOAD__MAX_WAIT".into(), "1h30m".into())],
         ..Sources::default()
     }
     .load()
     .unwrap();
     let secs = |i: &kr_config::Interval| i.get().as_secs();
     let machine = &config.machine;
-    assert_eq!(machine.legacy.poll.as_ref().map(secs), Some(2));
     assert_eq!(secs(&machine.load.max_wait), 5400);
     assert_eq!(String::from(machine.load.max_wait.clone()), "1h30m");
     assert_eq!(secs(&kr_config::LoadCheck::default().max_wait), 1200);

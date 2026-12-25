@@ -784,7 +784,6 @@ name = "kr-resource"
 version = "0.1.9"
 dependencies = [
  "anyhow",
- "blake3",
  "jiff",
  "libc",
  "serde",

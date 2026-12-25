@@ -49,7 +49,6 @@ const MACHINE_KEYS: &[&str] = &[
     "resources",
     "machines",
     "load",
-    "legacy",
     "remotes",
     "compilation_cache",
     "hold",
@@ -74,8 +73,6 @@ pub struct MachineConfig {
     pub machines: BTreeMap<String, MachineOverride>,
     /// Load check before heavy work.
     pub load: LoadCheck,
-    /// Bridge to the old machine-wide lock (ADR 0009). Off unless set.
-    pub legacy: Legacy,
     /// SSH hosts `kr run --remote <name>` may run on, keyed by that name. kr connects
     /// only to these, with the system `ssh`.
     pub remotes: BTreeMap<String, Remote>,
@@ -190,19 +187,6 @@ impl Remote {
     pub fn kr(&self) -> &str {
         self.kr.as_deref().unwrap_or("kr")
     }
-}
-
-/// The old `mkdir` lock other projects and scripts still use. When both paths are set,
-/// kr also holds this lock while it holds a `build` or `sim` slot.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Legacy {
-    /// e.g. "/tmp/native-build.lock"
-    pub machine_lock: Option<PathBuf>,
-    /// e.g. "/tmp/native-build.queue"
-    pub queue: Option<PathBuf>,
-    /// Retry interval while waiting. Default "30s", as in the old protocol.
-    pub poll: Option<Interval>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

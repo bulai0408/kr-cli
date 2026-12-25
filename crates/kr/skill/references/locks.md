@@ -71,7 +71,3 @@ the network). `kr pool lease --max-hold` has no stall limit: the simulator works
 outside kr's tree. `kr queue` marks holders without CPU progress as
 `suspected_stall`; `kr report` counts reclaimed slots.
 Nested locks re-enter only after checking that an ancestor owns the slot.
-Keep [legacy] until the migration checklist is confirmed: install the new kr on
-each machine, switch scripts, switch AGENTS.md, then remove [legacy].
-`kr doctor` lists non-kr legacy owners observed in the past seven days; its
-absence of observations cannot prove all scripts were migrated.

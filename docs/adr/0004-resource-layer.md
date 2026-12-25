@@ -12,7 +12,7 @@
 - 跨项目共享一个队列目录，先来后到；`kr queue` 能看到谁在用、谁在等、预计等多久（预估来自历史事件）。
 - 一个任务构建完立即归还 `build` 槽位，再去拿 `sim` 槽位跑测试。
 - 第一阶段不做常驻 daemon；需要公平调度或可视化时，再做按需启动、空闲退出的 daemon（sccache 的做法）。
-- 不兼容旧的 `/tmp/native-build.lock`：kr 能用就用 kr，不能用就用旧脚本，不做两套协议互通。
+- 不兼容旧的 `/tmp/native-build.lock`：kr 能用就用 kr，不能用就用旧脚本，不做两套协议互通。（2026-12-26 补充：过渡期内由 ADR 0009 桥接过，桥接已删除，这一条重新完全成立。）
 
 ## 参考
 cargo-nextest test-groups（max-threads）、std `File::lock`（Rust 1.89）、sccache 与 buck2 daemon。

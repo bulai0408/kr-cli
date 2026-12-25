@@ -10,7 +10,6 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
@@ -98,35 +97,6 @@ pub struct Output {
 impl Output {
     pub fn success(&self) -> bool {
         self.status == Some(0)
-    }
-}
-
-/// A long-running child process started or finished (see [`set_spawn_observer`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Spawn {
-    /// Started; the PID also names its process group.
-    Started(u32),
-    Finished(u32),
-}
-
-type Observer = Arc<dyn Fn(Spawn) + Send + Sync>;
-static SPAWN_OBSERVER: Mutex<Option<Observer>> = Mutex::new(None);
-
-/// Sets the process-wide function told about long-running children (logged runs and
-/// commands kr runs under a slot). kr uses it to keep lock owner records pointing at
-/// the process that actually does the work.
-pub fn set_spawn_observer(observer: impl Fn(Spawn) + Send + Sync + 'static) {
-    *SPAWN_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(observer));
-}
-
-/// Tells the observer, if any, about a child.
-pub fn notify_spawn(event: Spawn) {
-    let observer = SPAWN_OBSERVER
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    if let Some(observer) = observer {
-        observer(event);
     }
 }
 
@@ -376,7 +346,6 @@ impl Runner for RealRunner {
             .spawn()
             .with_context(|| format!("failed to start `{cmd}`"))?;
         let pgid = libc::pid_t::try_from(child.id())?;
-        notify_spawn(Spawn::Started(child.id()));
         let deadline = cmd.timeout.map(|t| Instant::now() + t);
         let mut terminated_at: Option<Instant> = None;
         let mut interrupted = None;
@@ -406,7 +375,6 @@ impl Runner for RealRunner {
             }
             std::thread::sleep(Duration::from_millis(50));
         };
-        notify_spawn(Spawn::Finished(child.id()));
         // Whatever the command left behind in its group goes too.
         if terminated_at.is_some() || interrupted.is_some() {
             kill_group(pgid, libc::SIGKILL);

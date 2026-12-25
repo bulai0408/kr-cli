@@ -44,7 +44,7 @@ owner 要求：kr 的任何改动或设定（排程、容量、通道、缓存�
 | 项 | 写在哪里 | 说明 |
 |---|---|---|
 | 1 | 新事件 `load_sample` | 从运行开始每 15 秒一次：`load`（1/5/15 分钟）、`pressure`。直接读内核（`getloadavg`、`sysctlbyname`），不经过命令执行器，所以不影响回放测试。 |
-| 2 | `item_start.concurrency` | `build`、`sim`：所有项目当时占用的槽位数（含本运行自己）；`legacy_holder`：旧全机锁的持有者（配置了桥接时）。一个模拟器租约占一个 `sim` 槽位，所以 `sim` 就是租出的模拟器数。 |
+| 2 | `item_start.concurrency` | `build`、`sim`：所有项目当时占用的槽位数（含本运行自己）；`legacy_holder`：旧全机锁的持有者（配置了桥接时；2026-12-26 起不再写，见 ADR 0009）。一个模拟器租约占一个 `sim` 槽位，所以 `sim` 就是租出的模拟器数。 |
 | 3 | `item_end.cases` | 每条测试：`id`、`outcome`、`duration_s`；失败和偶发的测试另有 `signature`（数字→`N`，`0x…`→`<addr>`，UUID 等十六进制标识→`<id>`）和 `category`。类别按失败消息里的固定短语判断，顺序是超时、基础设施、启动、崩溃、断言；整次运行超时一律记超时；没有匹配的记 `unknown`，kr 不猜（ADR 0011）。 |
 | 4 | `item_end.identity` | `input_hash`、`tree`（`git rev-parse HEAD^{tree}`）、`xcode`（`version`、`build`）、`runtime`、`device_type`、`kr_version`、`config_hash`（生效配置 JSON 的 blake3）。找不到的值写 null。 |
 | 5 | 新事件 `schedule_decision` | 调度器每给模拟器通道分一项写一条：`lane`、`kind`、`item`、`estimate_ms`、`candidates`（分配前该类型的队列及各自预估）、`rule`（`longest_first`）。预估来自最近 14 天的历史耗时，没有历史为 null。 |

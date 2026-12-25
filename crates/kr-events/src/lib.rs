@@ -74,9 +74,10 @@ pub enum EventKind {
     LoadWait,
     /// The load check passed. Fields: resource, task, `waited_ms`, `checks`, `timed_out`.
     LoadOk,
-    /// The old machine-wide lock was taken (ADR 0009). Fields: resource and task it was
-    /// taken for (not from kr 0.1.8 or older), `waited_ms`, owner it waited for. A task
-    /// that gives it back before it got a slot (ADR 0025, 0034) writes it again.
+    /// The old machine-wide lock was taken (ADR 0009). No longer written; the logs of kr
+    /// 0.1.9 and older have it. Fields: resource and task it was taken for (not from kr
+    /// 0.1.8 or older), `waited_ms`, owner it waited for. A task that gave it back before
+    /// it got a slot (ADR 0025, 0034) wrote it again.
     MachineLock,
     /// A build was skipped: its inputs match its last successful build. Fields: job, hash.
     BuildCacheHit,
@@ -86,8 +87,8 @@ pub enum EventKind {
     /// log).
     StepEnd,
     /// A scenario or suite started. Fields: item, kind, device, concurrency (what held
-    /// the machine then: `build` and `sim` slots held by anyone, this run included, and
-    /// `legacy_holder`, the holder of the old machine-wide lock if the bridge is on).
+    /// the machine then: `build` and `sim` slots held by anyone, this run included; kr
+    /// 0.1.9 and older also wrote `legacy_holder`, the holder of the old machine-wide lock).
     ItemStart,
     /// A dependency preparation began; fields include step, shared, scenarios and logs.
     PreparationStart,

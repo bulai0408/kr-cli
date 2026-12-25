@@ -269,7 +269,8 @@ pub(crate) fn run_command(
         .process_group(0)
         .spawn()
         .with_context(|| format!("failed to start `{}`", command.join(" ")))?;
-    kr_exec::notify_spawn(kr_exec::Spawn::Started(child.id()));
+    #[cfg(test)]
+    tests::started();
     // Record the command's process group right away, so the slot counts as held
     // ("orphan") if kr dies. The signal handlers above keep SIGINT/TERM/HUP from
     // killing kr in between; only a SIGKILL during the microseconds between spawn and
@@ -294,7 +295,6 @@ pub(crate) fn run_command(
         // Fails only when the command is gone and something else collected it. Nothing in kr
         // does; on Linux the system does if kr was started with SIGCHLD ignored.
         if let Some(status) = child.try_wait()? {
-            kr_exec::notify_spawn(kr_exec::Spawn::Finished(child.id()));
             let code = status
                 .code()
                 .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
@@ -402,13 +402,13 @@ mod tests {
     /// Other tests of this program start commands too.
     fn when_started(act: impl FnOnce() + 'static) {
         WHEN_STARTED.set(Some(Box::new(act)));
-        kr_exec::set_spawn_observer(|event| {
-            if matches!(event, kr_exec::Spawn::Started(_))
-                && let Some(act) = WHEN_STARTED.take()
-            {
-                act();
-            }
-        });
+    }
+
+    /// [`run_command`] calls this at that moment.
+    pub(super) fn started() {
+        if let Some(act) = WHEN_STARTED.take() {
+            act();
+        }
     }
 
     fn take_slot(pool: &Pool) -> Slot {

@@ -857,26 +857,6 @@ fn products_that_change_while_several_lanes_run_fail_each_of_their_parts() {
 }
 
 #[test]
-fn extra_lanes_share_the_old_machine_lock_and_it_is_free_afterwards() {
-    let tests = Tests::new(3);
-    let mac = Mac::new(6);
-    mac.remember(&tests);
-    let lock = mac.home.path().join("machine.lock");
-    let queue = mac.home.path().join("machine.queue");
-    let mut cmd = mac.command("repo", &tests.recordings(), &tests.args());
-    cmd.env("KR_LEGACY__MACHINE_LOCK", &lock)
-        .env("KR_LEGACY__QUEUE", &queue)
-        .env("KR_LEGACY__POLL", "1s");
-    let ran = finish(cmd.spawn().unwrap());
-    assert_eq!(ran.code, Some(0), "{}{}", ran.out, ran.err);
-    assert_eq!(mac.of("sim_leased").len(), 3);
-    // The first lane queued for it, once.
-    assert_eq!(mac.of("machine_lock").len(), 1);
-    assert!(!lock.exists());
-    assert_eq!(std::fs::read_dir(&queue).unwrap().count(), 0);
-}
-
-#[test]
 fn a_run_ends_or_stops_without_the_lanes_it_did_not_get() {
     // Others hold all slots but one until the end.
     let mut tests = Tests::new(2);

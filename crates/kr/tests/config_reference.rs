@@ -62,7 +62,6 @@ fn the_embedded_config_reference_documents_every_configuration_field() {
                 "Isolation" => "isolation.",
                 "Signing" => "signing.",
                 "Remote" => "remotes.<name>.",
-                "Legacy" => "legacy.",
                 "LoadCheck" => "load.",
                 "CompilationCache" => "compilation_cache.",
                 "Hold" => "hold.",

@@ -10,7 +10,7 @@
 //! <resource>/queue/<ns>-<pid>-<seq>.json  one ticket per waiter, locked by its owner
 //! <resource>/aside/<same name>.json       a waiter that needs more than a slot, e.g. a
 //!                                         pool device, and cannot get that now
-//! <resource>/aside/<same name>.idle       the same, held up by the load or the old lock
+//! <resource>/aside/<same name>.idle       the same, held up by the load
 //! ```
 //!
 //! Records and tickets are replaced as a whole, by a rename, so a reader finds a whole one
@@ -46,7 +46,6 @@
 //! or, when that kr is gone, by a waiter ([`hold`], ADR 0030).
 
 pub mod hold;
-pub mod legacy;
 mod step;
 
 use std::collections::BTreeSet;
@@ -880,7 +879,7 @@ impl Ticket {
     }
 
     /// Like [`Ticket::step_aside`], and gives up the claim too: the waiter is held up by
-    /// something else and could not use what it wants now. Call it again and again while
+    /// the load and could not use what it wants now. Call it again and again while
     /// that lasts, so that the waiter counts as alive.
     pub fn stop_claiming(&mut self) -> Result<()> {
         self.move_to(self.pool.aside_dir(self.resource), "idle")?;
