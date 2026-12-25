@@ -19,6 +19,5 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      # No kr here, so the script runs cargo without queueing.
+      - run: scripts/check.sh
