@@ -19,7 +19,7 @@ use kr_events::{Event, EventKind, RunId};
 use kr_exec::{Command, Runner};
 use kr_resource::Resource;
 use kr_run::decision::{Affects, Decision};
-use kr_run::parts::{ItemEnd, OpenItems, PartEnd, PartOf};
+use kr_run::parts::{ItemEnd, OpenItems, PartEnd, PartOf, unaccounted};
 use kr_run::rejudge::{self, Saved};
 use kr_run::schedule::{self, Action, Done, Executor, LaneId, Order, WallClock};
 use kr_run::{Attempt, Final, Verdict, judge, longest_first};
@@ -206,6 +206,10 @@ pub(crate) struct ItemResult {
     /// failure an environment failure), with the count in `tests.unverified`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) unverified_reason: Option<String>,
+    /// Set when kr itself failed while it ran the item, with its error. The item fails,
+    /// but that says nothing about its tests: it counts in no statistics of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) kr_error: Option<String>,
     /// Only failed tests fail the item: nothing else (a timeout, missing tests, an
     /// invalid rerun filter, a lost device) does. Then classifying the failures can
     /// change the verdict.
@@ -240,6 +244,7 @@ impl ItemResult {
             job: None,
             cases: Vec::new(),
             unverified_reason: None,
+            kr_error: None,
             only_test_failures: false,
             decisions: Vec::new(),
         }
@@ -269,6 +274,16 @@ impl ItemResult {
             .take(3)
             .collect();
         self.unverified_reason = Some(why);
+        self
+    }
+
+    /// The item failed because kr itself did, with `error`, while it ran or recorded it.
+    fn kr_failed(mut self, error: &str) -> Self {
+        self.summary = vec![format!(
+            "kr failed while it ran this item, so it has no result: {}",
+            error.lines().next().unwrap_or_default()
+        )];
+        self.kr_error = Some(error.to_owned());
         self
     }
 
@@ -382,6 +397,8 @@ struct Shared<'a> {
     interrupted: Mutex<Vec<String>>,
     /// Items a stop signal kept from starting.
     not_started: Mutex<Vec<String>>,
+    /// Items a lane was running when it failed, with the lane's error.
+    lane_errors: Mutex<BTreeMap<String, String>>,
     /// The real device the run's items run on (`kr run --device`).
     device: Option<kr_device::Device>,
 }
@@ -776,6 +793,7 @@ fn execute_run(
         open_items: Mutex::default(),
         interrupted: Mutex::default(),
         not_started: Mutex::default(),
+        lane_errors: Mutex::default(),
         device,
     };
     let mut results: Vec<ItemResult> = Vec::new();
@@ -826,6 +844,8 @@ fn execute_run(
             item_event(&shared, r)?;
         }
     }
+
+    fail_unaccounted(&shared, sel, &mut results)?;
 
     // Report in the order of the selection.
     let order: Vec<&String> = sel.suites.iter().chain(&sel.scenarios).collect();
@@ -1091,6 +1111,41 @@ fn run_command_suite_once(
     Ok(r)
 }
 
+/// Fails every selected item that has no result although no stop signal kept it from one:
+/// kr itself failed while it ran the item, and without this the run would pass without it
+/// (#125). The only place that looks for them, whatever lost them.
+fn fail_unaccounted(s: &Shared<'_>, sel: &Selection, results: &mut Vec<ItemResult>) -> Result<()> {
+    let lost: Vec<String> = {
+        let interrupted = s.interrupted.lock().unwrap();
+        let not_started = s.not_started.lock().unwrap();
+        let ended = results.iter().map(|r| &r.name);
+        unaccounted(
+            sel.suites.iter().chain(&sel.scenarios).map(String::as_str),
+            ended
+                .chain(interrupted.iter())
+                .chain(not_started.iter())
+                .map(String::as_str),
+        )
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+    };
+    for name in lost {
+        let kind = if sel.scenarios.contains(&name) {
+            "scenario"
+        } else {
+            "suite"
+        };
+        let error = s.lane_errors.lock().unwrap().get(&name).cloned();
+        let error = error.unwrap_or_else(|| "no lane reported an error".to_owned());
+        let mut r = ItemResult::new(&name, kind).kr_failed(&error);
+        s.quarantine.apply(&mut r);
+        item_event(s, &r)?;
+        results.push(r);
+    }
+    Ok(())
+}
+
 /// Runs simulator items in lanes (one leased device each, at most `sim` capacity at
 /// once), longest first; Mac items one after another. An item that errors fails on its
 /// own; a lane that errors fails the items it could not run. After a stop signal no
@@ -1293,10 +1348,15 @@ impl<'scope, 'env, 'data> RealLanes<'scope, 'env, 'data> {
         let tx = self.tx.clone();
         self.scope.spawn(move || {
             let report =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|panic| {
+                    let why = panic
+                        .downcast_ref::<String>()
+                        .map(String::as_str)
+                        .or_else(|| panic.downcast_ref::<&str>().copied())
+                        .unwrap_or("no message");
                     Report::done(Done::Failed(
                         lane,
-                        anyhow::anyhow!("internal: the lane's thread panicked"),
+                        anyhow::anyhow!("internal: the lane's thread panicked: {why}"),
                     ))
                 });
             let _ = tx.send(report);
@@ -1311,6 +1371,8 @@ struct Held<'a> {
     /// Taken with the slot, not booted yet.
     device: Option<Granted>,
     lease: Option<(Lease<'a>, Instant)>,
+    /// The item it is running a part of.
+    item: Option<String>,
 }
 
 /// An action's end, with what the lane now holds.
@@ -1379,6 +1441,7 @@ impl<'scope, 'env, 'data> Executor for RealLanes<'scope, 'env, 'data> {
             Action::Run(lane, part) => {
                 let (lease, _) = self.held[lane].lease.as_ref().expect("a lane runs leased");
                 let (name, udid) = (lease.name().to_owned(), lease.udid().to_owned());
+                self.held[lane].item = Some(part.item.name.clone());
                 self.spawn(lane, move || {
                     Report::done(match run_part_or_fail(s, &part, Some((&name, &udid))) {
                         Ok(r) => Done::Ran(lane, r),
@@ -1413,6 +1476,12 @@ impl<'scope, 'env, 'data> Executor for RealLanes<'scope, 'env, 'data> {
             Done::Leased(l) | Done::Ran(l, _) | Done::Released(l) => *l,
             Done::Failed(l, _) => *l,
         };
+        if let Some(item) = self.held[lane].item.take()
+            && let Done::Failed(_, e) = &report.done
+        {
+            let mut errors = self.s.lane_errors.lock().unwrap();
+            errors.entry(item).or_insert_with(|| format!("{e:#}"));
+        }
         if report.taken.is_some() {
             self.held[lane].taken = report.taken;
         }
@@ -1517,6 +1586,7 @@ pub(crate) fn durations(loaded: &Loaded) -> BTreeMap<String, Duration> {
     let mut all: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     for e in loaded.events().read_since(since).unwrap_or_default() {
         if e.kind == EventKind::ItemEnd
+            && !e.kr_failed()
             && let (Some(name), Some(ms)) =
                 (e.fields["item"].as_str(), e.fields["duration_ms"].as_u64())
         {
@@ -1566,6 +1636,9 @@ fn item_end(s: &Shared<'_>, r: &ItemResult) -> Result<()> {
             });
             if let Some(why) = &r.unverified_reason {
                 fields["unverified_reason"] = json!(why);
+            }
+            if let Some(error) = &r.kr_error {
+                fields["kr_error"] = json!(error);
             }
             if !r.preparation.is_empty() {
                 fields["preparation"] = json!(r.preparation);
@@ -1667,6 +1740,9 @@ fn end_part(s: &Shared<'_>, part: &Part, end: PartEnd<ItemResult>) -> Result<Opt
     let PartEnd::Done(mut r) = end_on_error(s, part, r.device.as_deref(), &e)? else {
         return stopped(&s.interrupted);
     };
+    if r.unverified_reason.is_none() {
+        r = r.kr_failed(&format!("{e:#}"));
+    }
     s.quarantine.apply(&mut r);
     // The saved verdict may be what could not be written; the event says enough.
     let _ = super::quarantine::save_state(&r);

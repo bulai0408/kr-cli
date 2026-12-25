@@ -934,6 +934,12 @@ fn a_sigterm_stops_the_run_like_sigint_and_starts_no_new_item() {
             .iter()
             .any(|e| e["type"] == "item_start" && e["fields"]["item"] == "settings")
     );
+    // The stop accounts for both items: kr did not fail on them.
+    assert!(
+        !events.iter().any(|e| e["type"] == "item_end"),
+        "{events:?}"
+    );
+    assert!(!out.contains("FAIL"), "{out}");
     let aborted = events
         .iter()
         .find(|e| e["type"] == "run_aborted")
@@ -1260,6 +1266,7 @@ fn tree() -> Recording {
         stderr: String::new(),
         timed_out: false,
         duration_ms: None,
+        panics: false,
     }
 }
 
@@ -2234,6 +2241,7 @@ fn shell_recording(script: &str, status: i32) -> Recording {
         stderr: String::new(),
         timed_out: false,
         duration_ms: None,
+        panics: false,
     }
 }
 
@@ -2705,6 +2713,7 @@ fn changed_run_and_gate_default_efficiency_decisions_continue_and_record_pending
                 stderr: String::new(),
                 timed_out: false,
                 duration_ms: None,
+                panics: false,
             });
         }
         let (code, out) = s.kr(
@@ -2754,6 +2763,7 @@ fn selection_defaults_are_recorded_even_when_the_build_fails() {
             stderr: String::new(),
             timed_out: false,
             duration_ms: None,
+            panics: false,
         });
     }
     let (code, out) = s.kr(&recs, &["--json", "gate", "--changed", "base"]);
@@ -2820,6 +2830,7 @@ fn selection_review_and_a_failure_decision_have_distinct_ids_and_independent_ver
             stderr: String::new(),
             timed_out: false,
             duration_ms: None,
+            panics: false,
         });
     }
     let (code, text) = s.kr(&recs, &["--json", "run", "broken", "--changed", "base"]);
@@ -2878,6 +2889,7 @@ fn changed_runs_keep_selection_and_quarantine_decisions_in_one_namespace() {
             stderr: String::new(),
             timed_out: false,
             duration_ms: None,
+            panics: false,
         });
     }
     let out = s.json(&recs, &["run", "--changed", "base"]);
@@ -3299,7 +3311,12 @@ fn an_end_kr_cannot_record_fails_just_that_item_and_the_lane_goes_on() {
     let (code, out) = wait_with_output(child);
     assert_eq!(code, Some(1), "{out}");
     assert!(out.contains("FAIL: launch ("), "{out}");
-    assert!(out.contains("  expected value at line 1"), "{out}");
+    assert!(
+        out.contains(
+            "  kr failed while it ran this item, so it has no result: expected value at line 1"
+        ),
+        "{out}"
+    );
     assert!(out.contains("PASS: settings ("), "{out}");
     assert!(out.contains("run: 1/2 PASS"), "{out}");
     let ends: Vec<_> = s
@@ -3315,6 +3332,8 @@ fn an_end_kr_cannot_record_fails_just_that_item_and_the_lane_goes_on() {
             ("settings".into(), true.into())
         ]
     );
+    let (_, error) = lost_item_end(&s.events(), "launch");
+    assert!(error.starts_with("expected value at line 1"), "{error}");
 }
 
 #[test]
@@ -3343,4 +3362,103 @@ fn an_item_asked_for_twice_starts_and_ends_twice_also_at_once() {
             .count()
     };
     assert_eq!((count("item_start"), count("item_end")), (2, 2));
+}
+
+// --- Every selected item is accounted for (#125) ---
+
+/// The gate's recordings, where running the tests of `item` crashes kr's lane.
+fn lane_panics_on(item: &str) -> Vec<Recording> {
+    let bundle = format!("build/kr/results/{item}/run.xcresult");
+    let mut recs = recordings("gate-default");
+    for r in &mut recs {
+        r.panics = r.program == "xcodebuild" && r.args.contains(&bundle);
+    }
+    assert!(recs.iter().any(|r| r.panics));
+    recs
+}
+
+/// The one `item_end` of `item`, which kr itself failed on, and its error.
+fn lost_item_end(events: &[serde_json::Value], item: &str) -> (serde_json::Value, String) {
+    let ends: Vec<_> = events
+        .iter()
+        .filter(|e| e["type"] == "item_end" && e["fields"]["item"] == item)
+        .collect();
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    let fields = ends[0]["fields"].clone();
+    assert_eq!(fields["passed"], false);
+    assert_eq!(fields["blocking"], true);
+    assert_eq!(fields["flaky"], serde_json::json!([]));
+    assert_eq!(fields["cases"], serde_json::json!([]));
+    let error = fields["kr_error"].as_str().unwrap().to_owned();
+    (fields, error)
+}
+
+#[test]
+fn an_item_whose_lane_panics_fails_the_run_instead_of_vanishing() {
+    let s = Sample::new();
+    let (code, out) = s.kr(
+        &lane_panics_on("settings"),
+        &["run", "launch", "settings", "--json"],
+    );
+    assert_eq!(code, Some(1), "{out}");
+    let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(out["ok"], false, "{out:#}");
+    assert_eq!((&out["passed"], &out["total"]), (&1.into(), &2.into()));
+    assert_eq!(out["concluded"], true);
+    assert_eq!(out["decisions"], serde_json::json!([]));
+    assert_eq!(out["items"][0]["name"], "launch");
+    assert_eq!(out["items"][0]["passed"], true);
+    let settings = &out["items"][1];
+    assert_eq!(settings["name"], "settings");
+    assert_eq!(settings["passed"], false);
+    let events = s.events();
+    let (_, error) = lost_item_end(&events, "settings");
+    assert!(
+        error.contains("the lane's thread panicked: the replay of `xcodebuild` panics"),
+        "{error}"
+    );
+    assert_eq!(settings["kr_error"], error.as_str());
+    assert!(
+        settings["summary"][0].as_str().unwrap().contains(&error),
+        "{settings}"
+    );
+    let end = events.iter().find(|e| e["type"] == "run_end").unwrap();
+    assert_eq!(end["fields"]["ok"], false);
+    assert_eq!(end["fields"]["passed"], 1);
+    assert_eq!(end["fields"]["total"], 2);
+    assert!(!events.iter().any(|e| e["type"] == "decision_point"));
+    assert!(!s.pool().is_held(kr_resource::Resource::Sim, 1));
+}
+
+#[test]
+fn a_gate_with_an_item_whose_lane_panics_fails_and_says_so() {
+    let s = Sample::new();
+    let (code, out) = s.kr(&lane_panics_on("unit"), &["gate"]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("FAIL: unit ("), "{out}");
+    assert!(
+        out.contains("  kr failed while it ran this item, so it has no result: internal: the lane's thread panicked"),
+        "{out}"
+    );
+    let last = out.lines().last().unwrap();
+    assert!(last.starts_with("gate default: 3/4 PASS"), "{out}");
+    lost_item_end(&s.events(), "unit");
+}
+
+#[test]
+fn an_item_kr_failed_on_is_no_sample_of_its_duration() {
+    let s = Sample::new();
+    s.kr(&recordings("gate-default"), &["run", "settings"]);
+    let estimate = |s: &Sample| {
+        s.events()
+            .into_iter()
+            .rfind(|e| e["type"] == "schedule_decision")
+            .unwrap()["fields"]["estimate_ms"]
+            .clone()
+    };
+    s.kr(&lane_panics_on("settings"), &["run", "settings"]);
+    let before = estimate(&s);
+    assert!(before.is_u64());
+    s.kr(&recordings("gate-default"), &["run", "settings"]);
+    assert_eq!(estimate(&s), before);
 }

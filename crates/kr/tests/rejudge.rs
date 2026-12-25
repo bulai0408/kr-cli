@@ -34,6 +34,7 @@ fn read(stdout: String) -> Recording {
         stderr: String::new(),
         timed_out: false,
         duration_ms: None,
+        panics: false,
     }
 }
 

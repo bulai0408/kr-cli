@@ -875,3 +875,38 @@ fn lanes_that_wait_for_a_device_at_the_same_time_count_once_as_queued() {
     }
     assert_eq!(v["device_waits"]["kinds"][0]["waited_ms"], 150_000);
 }
+
+#[test]
+fn a_run_of_an_item_kr_failed_on_is_no_sample_for_flaky_tests() {
+    let home = Home::empty();
+    let end = |ts: &str, run: &str, more: Value| {
+        let mut fields = json!({ "item": "search", "kind": "scenario", "passed": true });
+        fields
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        event(ts, run, "item_end", fields)
+    };
+    home.add(
+        "events",
+        "2026-12-01",
+        &[
+            end(
+                "2026-12-01T10:00:00Z",
+                "019f0000-0000-7000-8000-000000000001",
+                json!({ "flaky": ["T/A/testB()"] }),
+            ),
+            end(
+                "2026-12-01T11:00:00Z",
+                "019f0000-0000-7000-8000-000000000002",
+                json!({ "passed": false, "flaky": [], "kr_error": "panicked" }),
+            ),
+        ],
+    );
+    let v = home.json(&["--project", "Krill", "--since", "2026-12-01T00:00:00Z"]);
+    let flaky = find(&v["flaky"], "test", "T/A/testB()");
+    assert_eq!(
+        (&flaky["flaky"], &flaky["item_runs"]),
+        (&json!(1), &json!(1))
+    );
+}

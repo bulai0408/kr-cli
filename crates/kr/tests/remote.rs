@@ -291,6 +291,33 @@ fn events_of_a_remote_run_are_written_here_too() {
 }
 
 #[test]
+fn an_item_the_hosts_kr_failed_on_keeps_that_error_here() {
+    let r = Repo::new();
+    let mut run = fixture("run-localhost").remove(0);
+    run.stdout = run.stdout.replacen(
+        "\"xcresult\": null",
+        "\"kr_error\": \"panicked\", \"xcresult\": null",
+        1,
+    );
+    assert!(run.stdout.contains("panicked"));
+    let mut recs = with(fixture("git-pushed"), &["probe-localhost"]);
+    recs.push(run);
+    r.kr(
+        &recs,
+        &["run", "--remote", "localhost", "source-checks", "kit-build"],
+    );
+    let errors: Vec<_> = r
+        .events_of("item_end")
+        .iter()
+        .map(|e| e["fields"]["kr_error"].clone())
+        .collect();
+    assert_eq!(
+        errors,
+        [serde_json::json!("panicked"), serde_json::json!(null)]
+    );
+}
+
+#[test]
 fn a_remote_run_names_its_requester_here_and_keeps_the_hosts_tests() {
     // #29: the request comes from this machine; the host's kr reports each test and the
     // bundle it judged, and records the rest (load, identity, scheduling) in its events.
@@ -638,6 +665,7 @@ fn trial_sign_on_host(stdout: &str) -> Recording {
         stderr: String::new(),
         timed_out: false,
         duration_ms: None,
+        panics: false,
     }
 }
 
@@ -682,6 +710,7 @@ fn host_run(project: &str, kr_args: &[&str], result: &str, status: i32) -> Recor
         stderr: String::new(),
         timed_out: false,
         duration_ms: None,
+        panics: false,
     }
 }
 
@@ -780,6 +809,7 @@ fn trial_sign_here(stdout: &str) -> Recording {
         stderr: String::new(),
         timed_out: false,
         duration_ms: None,
+        panics: false,
     }
 }
 

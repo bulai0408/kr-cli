@@ -105,6 +105,27 @@ impl<R> OpenItems<R> {
     }
 }
 
+/// The names in `selected` that `accounted` has no entry for. A name selected twice needs
+/// two: a run must be able to say of every item it was asked for how it ended.
+pub fn unaccounted<'a>(
+    selected: impl IntoIterator<Item = &'a str>,
+    accounted: impl IntoIterator<Item = &'a str>,
+) -> Vec<&'a str> {
+    let mut accounted: Vec<&str> = accounted.into_iter().collect();
+    selected
+        .into_iter()
+        .filter(
+            |name| match accounted.iter().position(|other| other == name) {
+                Some(at) => {
+                    accounted.swap_remove(at);
+                    false
+                }
+                None => true,
+            },
+        )
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::PartEnd::{Done, Interrupted, NotStarted};
@@ -173,6 +194,13 @@ mod tests {
             item(vec![(0, NotStarted), (1, NotStarted)]),
             ItemEnd::NotStarted
         );
+    }
+
+    #[test]
+    fn every_selected_item_needs_its_own_account() {
+        assert!(unaccounted(["a", "b"], ["b", "a"]).is_empty());
+        assert_eq!(unaccounted(["a", "b", "c"], ["b"]), ["a", "c"]);
+        assert_eq!(unaccounted(["a", "a"], ["a"]), ["a"]);
     }
 
     #[test]

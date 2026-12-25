@@ -96,6 +96,9 @@ pub enum EventKind {
     /// with the reason in `unverified_reason` (a string, may be missing). An item with
     /// unverified tests does not count as passed. `kr deliver` reads this.
     ///
+    /// `kr_error` (a string) is there when kr itself failed while it ran the item (#125): the
+    /// item failed and has no tests, and statistics of tests leave it out.
+    ///
     /// Since #29 also (ADR 0010): xcresult (the bundle the verdict came from); cases
     /// (each test: id, outcome, `duration_s`, and for failed or flaky tests signature and
     /// category); identity (`input_hash`, tree, xcode {version, build}, runtime,
@@ -227,6 +230,12 @@ impl Event {
             kind,
             fields,
         }
+    }
+
+    /// Whether kr itself failed on the item of this [`EventKind::ItemEnd`]: then the item
+    /// failed, but that is no sample of how it or its tests do.
+    pub fn kr_failed(&self) -> bool {
+        self.fields["kr_error"].is_string()
     }
 
     /// The boot time of a [`EventKind::SimLeased`], or `None` when an older kr mixed the

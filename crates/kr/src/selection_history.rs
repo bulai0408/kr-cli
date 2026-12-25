@@ -16,6 +16,7 @@ pub fn read(loaded: &Loaded) -> Result<Value> {
     for e in events
         .iter()
         .filter(|e| e.kind == EventKind::ItemEnd && e.project.as_deref() == loaded.project())
+        .filter(|e| !e.kr_failed())
     {
         let Some(item) = e.fields["item"].as_str() else {
             continue;
