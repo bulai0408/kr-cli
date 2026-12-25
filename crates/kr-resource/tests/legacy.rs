@@ -336,3 +336,23 @@ fn a_thread_waiting_behind_another_one_of_its_process_is_asked_whether_to_go_on(
     script.kill().unwrap();
     script.wait().unwrap();
 }
+
+#[test]
+fn a_waiter_that_polls_without_a_pause_is_still_asked_whether_to_go_on() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let mut script = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let path = dir.path().join("native-build.lock");
+    std::fs::create_dir_all(&path).unwrap();
+    std::fs::write(path.join("owner"), format!("e2e s {} now\n", script.id())).unwrap();
+    let ended = bridge(dir.path())
+        .with_poll(Duration::ZERO)
+        .with_max_wait(Duration::from_secs(5))
+        .acquire_while("kr", |_| {}, || anyhow::bail!("stopped"));
+    script.kill().unwrap();
+    script.wait().unwrap();
+    assert_eq!(ended.unwrap_err().to_string(), "stopped");
+}

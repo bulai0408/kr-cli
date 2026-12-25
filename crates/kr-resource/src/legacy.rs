@@ -248,13 +248,13 @@ impl LegacyLock {
                 );
             }
             let pause = Instant::now();
-            while pause.elapsed() < self.poll {
+            loop {
                 keep_waiting()?;
-                std::thread::sleep(
-                    self.poll
-                        .saturating_sub(pause.elapsed())
-                        .min(Duration::from_millis(100)),
-                );
+                let left = self.poll.saturating_sub(pause.elapsed());
+                if left.is_zero() {
+                    break;
+                }
+                std::thread::sleep(left.min(Duration::from_millis(100)));
             }
         }
     }
