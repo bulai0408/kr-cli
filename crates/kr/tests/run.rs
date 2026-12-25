@@ -1016,7 +1016,7 @@ fn test_products_deleted_while_waiting_for_a_simulator_are_rebuilt_once() {
 
 #[test]
 fn test_products_still_missing_after_the_rebuild_fail_the_item_with_the_next_step() {
-    let (_, code, out) = run_with_products_deleted_while_waiting(false);
+    let (s, code, out) = run_with_products_deleted_while_waiting(false);
     assert_eq!(code, Some(1), "{out}");
     assert!(out.starts_with("FAIL: settings"), "{out}");
     assert!(
@@ -1024,6 +1024,8 @@ fn test_products_still_missing_after_the_rebuild_fail_the_item_with_the_next_ste
         "{out}"
     );
     assert!(out.contains("run `kr check`"), "{out}");
+    let why = last_event(&s, "item_end")["not_run"].clone();
+    assert!(why.as_str().unwrap().contains("still missing"), "{why}");
 }
 
 #[test]
@@ -2308,6 +2310,10 @@ fn preparation_failure_is_unverified_and_still_runs_cleanup() {
     assert_eq!(out["items"][0]["tests"]["failed"], 0);
     assert_eq!(out["items"][0]["preparation"][0]["cleanup"], "passed");
     assert!(out["decisions"].as_array().unwrap().is_empty());
+    assert_eq!(
+        out["items"][0]["not_run"], out["items"][0]["unverified_reason"],
+        "{out:#}"
+    );
 }
 
 #[test]
@@ -3511,4 +3517,253 @@ fn an_item_kr_failed_on_is_no_sample_of_its_duration() {
     assert!(before.is_u64());
     s.kr(&recordings("gate-default"), &["run", "settings"]);
     assert_eq!(estimate(&s), before);
+}
+
+/// The fields of the last event of `kind`.
+fn last_event(s: &Sample, kind: &str) -> serde_json::Value {
+    let mut events = s.events();
+    events.retain(|e| e["type"] == kind);
+    events.pop().unwrap()["fields"].clone()
+}
+
+/// `settings` passed a while ago and took a minute.
+fn with_history() -> Sample {
+    let s = Sample::new();
+    s.kr(&recordings("gate-default"), &["run", "settings"]);
+    for file in std::fs::read_dir(s.home.path().join(".local/state/kr/events")).unwrap() {
+        let file = file.unwrap().path();
+        let mut lines = String::new();
+        for line in std::fs::read_to_string(&file).unwrap().lines() {
+            let mut e: serde_json::Value = serde_json::from_str(line).unwrap();
+            if e["type"] == "item_end" {
+                e["fields"]["duration_ms"] = 60_000.into();
+            }
+            lines += &format!("{e}\n");
+        }
+        std::fs::write(&file, lines).unwrap();
+    }
+    s
+}
+
+/// The recorded gate, with `edit` done to each call: it returns false for one that fails to
+/// start, as nothing is recorded for it.
+fn gate_with(edit: fn(&mut Recording) -> bool) -> Vec<Recording> {
+    let mut recs = recordings("gate-default");
+    recs.retain_mut(edit);
+    recs
+}
+
+fn lists(r: &Recording) -> bool {
+    r.args.iter().any(|a| a == "-enumerate-tests")
+}
+
+/// Whether it runs the tests of `settings`, or reads what they left.
+fn of_settings(r: &Recording, program: &str) -> bool {
+    r.program == program
+        && r.args
+            .iter()
+            .any(|a| a == "build/kr/results/settings/run.xcresult")
+}
+
+#[test]
+fn an_item_none_of_whose_tests_started_says_why_and_is_no_sample() {
+    // #128: each way to a verdict without a test, and what it says.
+    type Edit = fn(&mut Recording) -> bool;
+    let ways: [(&str, Edit, &str); 10] = [
+        (
+            "no device of its kind",
+            |r| {
+                if r.args
+                    .starts_with(&["simctl".into(), "list".into(), "devices".into()])
+                {
+                    r.stdout = r#"{"devices":{}}"#.into();
+                }
+                true
+            },
+            "in the pool; run `kr pool sync`",
+        ),
+        (
+            "the device does not boot",
+            |r| {
+                if r.args.iter().any(|a| a == "bootstatus") {
+                    r.status = Some(1);
+                }
+                true
+            },
+            "lane failed",
+        ),
+        (
+            "listing the tests fails",
+            |r| {
+                if lists(r) {
+                    r.stdout = r#"{"errors":["no runner"],"values":[]}"#.into();
+                }
+                true
+            },
+            "could not list the tests: no runner",
+        ),
+        (
+            "nothing is listed",
+            |r| {
+                if lists(r) {
+                    r.stdout = r#"{"errors":[],"values":[]}"#.into();
+                }
+                true
+            },
+            "the filters select 0 tests",
+        ),
+        (
+            "listing takes too long",
+            |r| {
+                if lists(r) {
+                    r.timed_out = true;
+                    r.status = None;
+                    r.stdout.clear();
+                }
+                true
+            },
+            "timed out",
+        ),
+        ("listing cannot start", |r| !lists(r), "-enumerate-tests"),
+        (
+            "kr crashes while listing",
+            |r| {
+                r.panics = lists(r);
+                true
+            },
+            "panicked",
+        ),
+        (
+            "the tests cannot start",
+            |r| !of_settings(r, "xcodebuild"),
+            "test-without-building",
+        ),
+        (
+            "xcodebuild leaves no results",
+            |r| {
+                if of_settings(r, "xcrun") {
+                    r.status = Some(1);
+                }
+                true
+            },
+            "no test results: ",
+        ),
+        (
+            "xcodebuild leaves results of no test",
+            |r| {
+                if of_settings(r, "xcrun") {
+                    r.stdout = r#"{"testNodes":[]}"#.into();
+                }
+                true
+            },
+            "ran 0 of 1 selected tests",
+        ),
+    ];
+    for (way, edit, says) in ways {
+        let s = with_history();
+        let (code, out) = s.kr(&gate_with(edit), &["--json", "run", "settings"]);
+        assert_eq!(code, Some(1), "{way}: {out}");
+        let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let why = out["items"][0]["not_run"].as_str().unwrap_or_default();
+        assert!(why.contains(says), "{way}: {out:#}");
+        // Every way leaves an event, which counts as no sample.
+        assert_eq!(last_event(&s, "item_end")["not_run"], why, "{way}");
+        s.kr(&recordings("gate-default"), &["run", "settings"]);
+        let estimate = &last_event(&s, "schedule_decision")["estimate_ms"];
+        assert_eq!(*estimate, 60_000, "{way}");
+    }
+}
+
+#[test]
+fn an_item_whose_tests_started_does_not_say_that_it_did_not_run() {
+    // Without the result of any test, too.
+    for recs in [
+        lane_panics_on("settings"),
+        gate_with(|r| {
+            r.timed_out = of_settings(r, "xcodebuild");
+            if of_settings(r, "xcrun") {
+                r.status = Some(1);
+            }
+            true
+        }),
+    ] {
+        let s = Sample::new();
+        let (code, out) = s.kr(&recs, &["run", "settings"]);
+        assert_eq!(code, Some(1), "{out}");
+        let end = last_event(&s, "item_end");
+        assert_eq!(end["not_run"], serde_json::Value::Null, "{end:#}");
+    }
+}
+
+#[test]
+fn an_error_after_the_preparation_says_whether_the_tests_had_started() {
+    let s = Sample::new();
+    let path = s.home.path().join("repo/.kr.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let step = "\n[[scenarios.settings.prepare]]\nrun = \"echo ready\"\n";
+    std::fs::write(&path, text + step).unwrap();
+    // The tests cannot start; or they run, and what they left cannot be read.
+    for (program, never) in [("xcodebuild", true), ("xcrun", false)] {
+        let mut recs = recordings("gate-default");
+        recs.retain(|r| !of_settings(r, program));
+        recs.push(shell_recording("echo ready", 0));
+        let (code, out) = s.kr(&recs, &["run", "settings"]);
+        assert_eq!(code, Some(1), "{out}");
+        let end = last_event(&s, "item_end");
+        assert_eq!(end["preparation"][0]["status"], "ready", "{end:#}");
+        assert_eq!(end["not_run"].is_string(), never, "{program}: {end:#}");
+    }
+}
+
+#[test]
+fn an_item_that_ran_only_the_second_time_did_run() {
+    let mut recs: Vec<Recording> = recordings("gate-default");
+    recs.retain(|r| {
+        r.program == "git"
+            || r.program == "sh"
+            || r.args.first().is_some_and(|a| a == "build-for-testing")
+    });
+    recs.extend((0..6).map(|_| sysctl_with_load(50.0)));
+    let failed = recordings("broken");
+    // Nothing can be read of the first round; the second is the recorded failure.
+    recs.extend(failed.iter().filter_map(|r| {
+        let mut r = r.clone();
+        let of_item = r.args.iter().any(|a| a.contains("results/broken/"));
+        for a in &mut r.args {
+            *a = a.replace("results/broken/", "results/broken-again/");
+        }
+        (of_item || lists(&r)).then_some(r)
+    }));
+    recs.extend(failed.into_iter().skip(1).map(|mut r| {
+        if r.program == "xcrun" && r.args.iter().any(|a| a.ends_with("broken/run.xcresult")) {
+            r.status = Some(1);
+            r.stdout.clear();
+        }
+        r
+    }));
+    let s = Sample::new();
+    let (code, out) = s.kr(&recs, &["run", "broken"]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("failed again when run again"), "{out}");
+    let end = last_event(&s, "item_end");
+    assert_eq!(end["not_run"], serde_json::Value::Null, "{end:#}");
+}
+
+#[test]
+fn a_command_that_cannot_start_did_not_run() {
+    let s = Sample::new();
+    let path = s.home.path().join("repo/.kr.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let suite = "\n[suites.script]\ntype = \"command\"\nrun = \"./check\"\n";
+    std::fs::write(&path, text + suite).unwrap();
+    let not_run = |recs: &[Recording]| {
+        let (code, out) = s.kr(recs, &["run", "script"]);
+        assert_eq!(code, Some(1), "{out}");
+        last_event(&s, "item_end")["not_run"].clone()
+    };
+    let mut recs = recordings("gate-default");
+    let why = not_run(&recs);
+    assert!(why.as_str().unwrap().contains("./check"), "{why}");
+    recs.push(shell_recording("./check", 1));
+    assert_eq!(not_run(&recs), serde_json::Value::Null);
 }

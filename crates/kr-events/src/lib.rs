@@ -103,6 +103,10 @@ pub enum EventKind {
     /// `--xctestrun` changed while a part of the item ran (ADR 0035 §4): the item failed, its
     /// tests say only what xcodebuild did, and statistics leave it out.
     ///
+    /// `not_run` (a string, why) is there when no test of it is known to have started: its
+    /// device or its products were not there, its preparation failed, xcodebuild could not list
+    /// its tests or ended without the result of any. Statistics leave it out.
+    ///
     /// An item of `kr run --only` (kind "tests") is a test class. It has `parts`: each part's
     /// number, device, started, ended, passed, tests (how many), xcresult and log. What it
     /// ran was picked by hand, often while being written: it counts in no statistics by item
@@ -250,14 +254,23 @@ impl Event {
     /// Everything that counts by item goes through here. It leaves out:
     /// - an item kr itself failed on (`kr_error`, #125): that says nothing about its tests;
     /// - an item whose products changed while it ran (`products_changed`);
+    /// - an item that never started its tests (`not_run`), or that kr has no time and no test
+    ///   of: kr 0.1.9 and older wrote only that when it never started, and still does when an
+    ///   error or a lost connection took the result (#128);
     /// - tests of `kr run --only` (kind "tests"): often still being written, so their
     ///   failures are none kr "has seen" (ADR 0035 §5), and a class can have the name of a
     ///   scenario.
     pub fn is_item_sample(&self) -> bool {
+        let f = &self.fields;
+        let no_result = f["passed"] == false
+            && f["duration_ms"] == 0
+            && f["cases"].as_array().is_none_or(Vec::is_empty);
         self.kind == EventKind::ItemEnd
-            && !self.fields["kr_error"].is_string()
-            && !self.fields["products_changed"].is_string()
-            && self.fields["kind"] != "tests"
+            && !f["kr_error"].is_string()
+            && !f["products_changed"].is_string()
+            && !f["not_run"].is_string()
+            && !no_result
+            && f["kind"] != "tests"
     }
 
     /// The boot time of a [`EventKind::SimLeased`], or `None` when an older kr mixed the
