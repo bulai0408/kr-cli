@@ -65,8 +65,8 @@ struct Calibration {
     /// their simulator then and in the replay.
     measured_wait_ms: u64,
     replayed_wait_ms: u64,
-    /// Tasks with known tests, on one simulator: how long they held it, and how long the
-    /// model says.
+    /// Tasks with known tests, on as many simulators as they had: how long they held them, in
+    /// all, and how long the model says.
     measured_held_ms: u64,
     modelled_held_ms: u64,
     /// (modelled − measured) ÷ measured, of the sum; null without such a task.
@@ -133,6 +133,10 @@ struct Recorded {
     tests: Vec<Test>,
     /// `kr run --only` listed its tests first.
     listed: bool,
+    /// `test-without-building` calls it made.
+    calls: u32,
+    /// The other simulators a run of named tests had, each with its own times.
+    extra: Vec<Recorded>,
     /// When its device had booted, if kr 0.1.8 or older leased it: that held the slot while
     /// it waited for the device, and does not say how long.
     booted_after_unknown_wait: Option<Timestamp>,
@@ -191,8 +195,17 @@ pub fn run(ctx: &Ctx, args: &SimulateArgs) -> Result<ExitCode> {
         cap,
         slowdown: args.slowdown - 1.0,
     };
-    let held: Vec<Task> = tasks.iter().map(|t| task(t, origin, false)).collect();
+    // As it was, every simulator is held on its own, by whoever had it.
+    let mut held: Vec<(bool, Task)> = Vec::new();
+    for t in &tasks {
+        held.push((true, task(t, origin, false)));
+        held.extend(t.extra.iter().map(|t| (false, task(t, origin, false))));
+    }
+    held.sort_by_key(|(_, t)| t.arrival);
+    let (first, held): (Vec<bool>, Vec<Task>) = held.into_iter().unzip();
     let as_was = replay(&held, &setting(recorded_capacity, 1));
+    let first_waits = as_was.iter().zip(first).filter(|(_, first)| *first);
+    let first_waits = first_waits.map(|(w, _)| w.started - w.arrival).sum();
     let modelled: Vec<Task> = tasks.iter().map(|t| task(t, origin, true)).collect();
 
     let sims: Vec<usize> = match args.sims.as_slice() {
@@ -223,7 +236,7 @@ pub fn run(ctx: &Ctx, args: &SimulateArgs) -> Result<ExitCode> {
         },
         devices,
         slowdown: args.slowdown,
-        calibration: calibration(&tasks, &as_was),
+        calibration: calibration(&tasks, first_waits),
         settings,
         notes: vec![
             "tasks arrive when they did: with an earlier result an agent would have sent its next one earlier".into(),
@@ -292,6 +305,8 @@ fn recorded(events: &[Event], given: &BTreeMap<RunId, Vec<Given>>) -> (Vec<Recor
                         capacity: capacity.unwrap_or(1) as usize,
                         tests: Vec::new(),
                         listed: false,
+                        calls: 1,
+                        extra: Vec::new(),
                         booted_after_unknown_wait: None,
                     };
                     open.insert(slot, task);
@@ -325,8 +340,9 @@ fn recorded(events: &[Event], given: &BTreeMap<RunId, Vec<Given>>) -> (Vec<Recor
         unfinished += open.len();
         of_run.sort_by_key(|t| t.arrival);
         if !named.is_empty() && !of_run.is_empty() {
-            let mut first = of_run.swap_remove(0);
-            first.held += of_run.iter().map(|t| t.held).sum::<Duration>();
+            let mut first = of_run.remove(0);
+            first.extra = of_run;
+            first.calls = calls(&events);
             first.tests = named;
             first.listed = true;
             tasks.push(first);
@@ -344,6 +360,15 @@ fn recorded(events: &[Event], given: &BTreeMap<RunId, Vec<Given>>) -> (Vec<Recor
     }
     tasks.sort_by_key(|t| t.arrival);
     (tasks, unfinished)
+}
+
+/// How often a `kr run --only` started xcodebuild to run tests: once per part.
+fn calls(events: &[&Event]) -> u32 {
+    let ends = events
+        .iter()
+        .filter(|e| e.kind == EventKind::ItemEnd && e.fields["kind"] == "tests");
+    let parts = ends.map(|e| e.fields["parts"].as_array().map_or(0, Vec::len));
+    parts.sum::<usize>().max(1) as u32
 }
 
 /// The tests of a `kr run --only`, with how long they took.
@@ -365,7 +390,10 @@ fn named_tests(events: &[&Event]) -> Vec<Test> {
 /// The devices each pool was seen to have.
 fn devices(tasks: &[Recorded]) -> BTreeMap<String, usize> {
     let mut seen: BTreeMap<String, BTreeSet<&String>> = BTreeMap::new();
-    for t in tasks {
+    for t in tasks
+        .iter()
+        .flat_map(|t| std::iter::once(t).chain(&t.extra))
+    {
         if let (Some(pool), Some(device)) = (&t.pool, &t.device) {
             seen.entry(pool.clone()).or_default().insert(device);
         }
@@ -386,15 +414,19 @@ fn task(t: &Recorded, origin: Timestamp, modelled: bool) -> Task {
     }
 }
 
-fn calibration(tasks: &[Recorded], as_was: &[Went]) -> Calibration {
+/// `replayed`: what tasks waited for their first simulator when everything was held as it was.
+fn calibration(tasks: &[Recorded], replayed: Duration) -> Calibration {
     let known: Vec<(f64, f64)> = tasks
         .iter()
         .filter(|t| !t.tests.is_empty())
         .map(|t| {
             let list = if t.listed { COSTS.list } else { Duration::ZERO };
             let tests: Duration = t.tests.iter().map(|t| t.took).sum();
-            let model = COSTS.boot + list + COSTS.first_call + COSTS.call + tests;
-            (t.held.as_secs_f64(), model.as_secs_f64())
+            let lanes = 1 + t.extra.len() as u32;
+            let model =
+                (COSTS.boot + COSTS.first_call) * lanes + list + COSTS.call * t.calls + tests;
+            let held = t.held + t.extra.iter().map(|t| t.held).sum::<Duration>();
+            (held.as_secs_f64(), model.as_secs_f64())
         })
         .collect();
     let measured: f64 = known.iter().map(|k| k.0).sum();
@@ -405,7 +437,7 @@ fn calibration(tasks: &[Recorded], as_was: &[Went]) -> Calibration {
     let some = !known.is_empty();
     Calibration {
         measured_wait_ms: ms(tasks.iter().map(|t| t.waited).sum()),
-        replayed_wait_ms: ms(as_was.iter().map(|w| w.started - w.arrival).sum()),
+        replayed_wait_ms: ms(replayed),
         measured_held_ms: (measured * 1000.0) as u64,
         modelled_held_ms: (modelled * 1000.0) as u64,
         error: some.then(|| (modelled - measured) / measured),
@@ -455,7 +487,7 @@ fn human(r: &Report) -> String {
     out += &format!("devices: {}\n", pools.join(", "));
     if let (Some(error), Some(mape)) = (c.error, c.mape) {
         out += &format!(
-            "calibration: known tests on one simulator {} modelled, {} measured ({}), MAPE {:.1}% (target ≤ {:.0}%)\n",
+            "calibration: simulators held for known tests {} modelled, {} measured ({}), MAPE {:.1}% (target ≤ {:.0}%)\n",
             hours(c.modelled_held_ms),
             hours(c.measured_held_ms),
             percent(error),

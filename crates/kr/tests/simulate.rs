@@ -700,3 +700,82 @@ fn arrivals_without_a_lease_or_with_a_wrong_option_say_so() {
     let (code, out) = home.kr(&["simulate", "--max-lanes", "2"]);
     assert_eq!(code, Some(2), "{out}");
 }
+
+#[test]
+fn a_run_on_several_simulators_is_measured_and_modelled_with_all_of_them() {
+    // Two classes of two tests, a part each on its own iPhone. The first lane boots (2 s),
+    // lists the tests (9 and 5) and runs a part (7 and 120); the second boots at 16 and runs
+    // the other one (9, 7 and 120).
+    let start: jiff::Timestamp = NOV1.parse().unwrap();
+    let mut text = String::new();
+    let mut event = |s: i64, kind: &str, fields: serde_json::Value| {
+        let e = serde_json::json!({
+            "ts": start + jiff::SignedDuration::from_secs(s), "project": "Krill", "type": kind,
+            "run_id": "019f0000-0000-7000-8000-000000000001", "fields": fields,
+        });
+        text += &format!("{e}\n");
+    };
+    let slot = |slot: u32, more: serde_json::Value| {
+        let mut fields = serde_json::json!({ "resource": "sim", "slot": slot, "task": "run" });
+        let more = more.as_object().unwrap().clone();
+        fields.as_object_mut().unwrap().extend(more);
+        fields
+    };
+    let leased = |n: u32| {
+        let device = format!("Krill-Verify-{n}");
+        slot(
+            n,
+            serde_json::json!({ "device": device, "udid": device, "device_wait_ms": 0 }),
+        )
+    };
+    let end = |class: &str| {
+        let case = |test: &str| {
+            let id = format!("UITests/{class}/{test}()");
+            serde_json::json!({ "id": id, "outcome": "passed", "duration_s": 60.0 })
+        };
+        serde_json::json!({
+            "item": format!("UITests/{class}"), "kind": "tests", "passed": true,
+            "cases": [case("one"), case("two")], "parts": [{ "part": 1 }],
+        })
+    };
+    event(
+        0,
+        "queue_start",
+        serde_json::json!({ "resource": "sim", "task": "run", "capacity": 8 }),
+    );
+    event(
+        0,
+        "slot_acquired",
+        slot(1, serde_json::json!({ "waited_ms": 0 })),
+    );
+    event(2, "sim_leased", leased(1));
+    event(
+        16,
+        "slot_acquired",
+        slot(2, serde_json::json!({ "waited_ms": 0, "extra": true })),
+    );
+    event(18, "sim_leased", leased(2));
+    event(143, "item_end", end("A"));
+    event(
+        143,
+        "slot_released",
+        slot(1, serde_json::json!({ "held_ms": 143_000 })),
+    );
+    event(154, "item_end", end("B"));
+    event(
+        154,
+        "slot_released",
+        slot(2, serde_json::json!({ "held_ms": 138_000 })),
+    );
+    let home = Home::with_events("2026-11-01", &text);
+    let v = home.json(&["simulate", "--arrivals", "--since", NOV1]);
+    assert_eq!(v["tasks"]["count"], 1, "one task on two simulators");
+    assert_eq!(v["devices"]["Krill/default"], 2);
+    let calibration = &v["calibration"];
+    assert_eq!(calibration["measured_held_ms"], 281_000);
+    assert_eq!(calibration["modelled_held_ms"], 281_000);
+    assert_eq!(calibration["error"], 0.0);
+    // Replayed, it spreads again and takes as long as it did.
+    let several = &v["settings"][0]["several_tests"];
+    assert_eq!(several["total_ms"], 154_000, "{v:#}");
+}

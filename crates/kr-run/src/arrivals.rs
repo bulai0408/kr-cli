@@ -1,8 +1,9 @@
 //! Many tasks on one Mac in virtual time (ADR 0035 §7, `kr simulate --arrivals`): each
 //! arrives when it did, and its lanes are driven by the same [`Run`] as a real run's. What
 //! is modelled here is only what the lanes share: the `sim` slots and the pool devices, with
-//! the rule of the real queue (ADR 0034). Looking twice a second is modelled as looking all
-//! the time.
+//! the rule of the real queue (ADR 0034), simpler than the real one: slots and devices are
+//! given back and looked for in no time, nobody asks for one device by its name, and neither
+//! the load nor the old machine lock holds anybody up.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -474,6 +475,19 @@ mod tests {
         // Slowed down, everything takes longer.
         six.slowdown = 0.05;
         assert!(replay(&tasks, &six)[0].ended > ended);
+    }
+
+    #[test]
+    fn a_free_slot_goes_to_whoever_queues_before_a_lane_that_looks() {
+        // Two slots, both taken: the run has one lane and looks for more. At 50 a slot is
+        // free, and somebody has queued since 20.
+        let mut two = setting(2, 6);
+        two.cap = 2;
+        let tasks = [hold(0, None, 50), classes(0, 8, 2), hold(20, None, 30)];
+        let went = replay(&tasks, &two);
+        assert_eq!((went[2].started, went[2].ended), (secs(50), secs(80)));
+        // Then nobody waits any more.
+        assert_eq!(went[1].extra_lanes, 1);
     }
 
     #[test]
