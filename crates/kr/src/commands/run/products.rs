@@ -63,6 +63,11 @@ impl Given {
     /// Fails, with what happened and what to do, unless the products are still the ones kr
     /// started with. A build that wrote the same again is no change.
     pub(super) fn check(&self) -> Result<(), String> {
+        self.check_while(|| {})
+    }
+
+    /// `meanwhile` happens while the files that were written again are read.
+    fn check_while(&self, meanwhile: impl FnOnce()) -> Result<(), String> {
         let mut seen = self.seen.lock().unwrap();
         let missing = |e: anyhow::Error| format!("{e:#}; build them, then run again");
         let stamps = stamps(&self.file).map_err(missing)?;
@@ -71,6 +76,7 @@ impl Given {
             return Ok(());
         }
         let now = read(&stamps, &seen).map_err(missing)?;
+        meanwhile();
         // Read while being written, it may only look the same.
         let again = self::stamps(&self.file).map_err(missing)?;
         let other =
@@ -323,6 +329,44 @@ mod tests {
         let refused = Given::read_while(&file, write).unwrap_err().to_string();
         assert!(refused.contains("are being written; wait"), "{refused}");
         assert!(Given::read(&file).is_ok());
+    }
+
+    #[test]
+    fn products_that_are_written_while_kr_checks_them_are_no_more_the_same() {
+        let (dir, file) = products();
+        let app = dir.path().join(APP);
+        let given = Given::read(&file).unwrap();
+        // The same again so far, and then something else.
+        std::fs::write(&app, "one").unwrap();
+        let write = || std::fs::write(&app, "two").unwrap();
+        let changed = given.check_while(write).unwrap_err();
+        assert!(
+            changed.contains(&format!("{APP} is being written;")),
+            "{changed}"
+        );
+        std::fs::write(&app, "one").unwrap();
+        assert_eq!(given.check(), Ok(()));
+    }
+
+    #[test]
+    fn every_place_dyld_is_told_to_look_counts() {
+        let (dir, file) = products();
+        let text = std::fs::read_to_string(&file).unwrap();
+        let place = "__TESTROOT__/Debug-iphonesimulator";
+        let two = text.replace(
+            &format!("{place}:"),
+            &format!("{place}:{place}/PackageFrameworks:"),
+        );
+        assert_ne!(two, text);
+        std::fs::write(&file, two).unwrap();
+        put(dir.path(), "PackageFrameworks/Kit.framework/Kit", "one");
+        let given = Given::read(&file).unwrap();
+        put(dir.path(), "PackageFrameworks/Kit.framework/Kit", "two");
+        let changed = given.check().unwrap_err();
+        assert!(
+            changed.contains("PackageFrameworks/Kit.framework/Kit"),
+            "{changed}"
+        );
     }
 
     #[test]

@@ -147,6 +147,68 @@ fn an_xctestrun_says_where_its_tests_load_from() {
     }
 }
 
+/// The recorded file, changed, in a directory of its own.
+fn changed_xctestrun(change: impl Fn(&mut plist::Dictionary)) -> (tempfile::TempDir, XcTestRun) {
+    let recorded = fixture("xcode/products/KrSample_iphonesimulator27.1-arm64-x86_64.xctestrun");
+    let mut root: plist::Dictionary = plist::from_file(recorded).unwrap();
+    // One entry per target.
+    for (_, target) in root.iter_mut().filter(|(name, _)| !name.starts_with("__")) {
+        change(target.as_dictionary_mut().unwrap());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("Changed.xctestrun");
+    plist::to_file_xml(&file, &root).unwrap();
+    let run = XcTestRun::read(&file).unwrap();
+    (dir, run)
+}
+
+#[test]
+fn the_app_tests_run_in_is_a_product_though_the_file_lists_none() {
+    let (_dir, run) = changed_xctestrun(|target| {
+        target.remove("DependentProductPaths").unwrap();
+    });
+    assert_eq!(
+        run.products(),
+        [
+            Path::new("Debug-iphonesimulator/KrSample.app"),
+            Path::new("Debug-iphonesimulator/KrSampleUITests-Runner.app"),
+        ]
+    );
+    // Not one of Xcode's own.
+    let (_dir, run) = changed_xctestrun(|target| {
+        let tool = "__PLATFORMS__/iPhoneSimulator.platform/Developer/Library/Xcode/Agents/xctest";
+        target.insert("TestHostPath".into(), tool.into());
+        target.insert("TestBundlePath".into(), "__TESTROOT__/Kit.xctest".into());
+        target.remove("DependentProductPaths");
+        target.remove("UITargetAppPath");
+    });
+    assert_eq!(run.products(), [Path::new("Kit.xctest")]);
+}
+
+#[test]
+fn a_place_dyld_looks_in_is_known_by_any_of_its_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    let link = dir.path().join("link");
+    std::fs::create_dir_all(real.join("Products")).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let recorded = fixture("xcode/products/KrSample_iphonesimulator27.1-arm64-x86_64.xctestrun");
+    let text = std::fs::read_to_string(recorded).unwrap();
+    // Also one that is not there yet.
+    let file = real.join("Products/Changed.xctestrun");
+    let place = link.join("Products/Later/Frameworks");
+    let own = format!("<string>{}</string>", place.display());
+    let old = "<string>__TESTROOT__/Debug-iphonesimulator</string>";
+    std::fs::write(&file, text.replace(old, &own)).unwrap();
+    for file in [file.clone(), link.join("Products/Changed.xctestrun")] {
+        let searched = XcTestRun::read(&file).unwrap().searched;
+        assert!(
+            searched.contains(&PathBuf::from("Later/Frameworks")),
+            "{searched:?}"
+        );
+    }
+}
+
 #[test]
 fn symbols_answer_whether_a_filter_names_real_tests() {
     let mut symbols = TestSymbols::default();

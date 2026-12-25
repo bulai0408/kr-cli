@@ -183,7 +183,8 @@ pub struct TestTarget {
     /// The app under test (UI tests) or the host app (unit tests), if any.
     pub app: Option<PathBuf>,
     pub ui: bool,
-    /// Everything built that it needs (`DependentProductPaths`).
+    /// Everything built that it needs: `DependentProductPaths`, which the file may leave
+    /// out, and the app its tests run in.
     pub needs: Vec<PathBuf>,
 }
 
@@ -283,6 +284,15 @@ fn resolve(path: &str) -> PathBuf {
     PathBuf::from(path.trim_start_matches("__TESTROOT__/"))
 }
 
+/// `path` without symbolic links, as far as it exists.
+fn real(path: &Path) -> PathBuf {
+    path.canonicalize()
+        .unwrap_or_else(|_| match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => real(parent).join(name),
+            _ => path.to_owned(),
+        })
+}
+
 /// What the `DYLD_…` variables of an entry name in the products dir `dir`, whichever process
 /// they are for. The system's and Xcode's own (`__PLATFORMS__`) are not among them.
 fn searched(entry: &plist::Dictionary, dir: &Path) -> Vec<PathBuf> {
@@ -295,8 +305,10 @@ fn searched(entry: &plist::Dictionary, dir: &Path) -> Vec<PathBuf> {
         if let Some(rest) = path.strip_prefix("__TESTHOST__") {
             return Some(host.join(rest.trim_start_matches('/')));
         }
-        let path = Path::new(path).strip_prefix(dir);
-        path.ok().filter(|_| dir.is_absolute()).map(Path::to_owned)
+        // As the file system has them: /var is /private/var.
+        let path = Path::new(path);
+        let own = |path: PathBuf| Some(path.strip_prefix(real(dir)).ok()?.to_owned());
+        path.is_absolute().then(|| real(path)).and_then(own)
     };
     [
         "EnvironmentVariables",
@@ -331,12 +343,14 @@ fn target(entry: &plist::Dictionary) -> Option<TestTarget> {
         Some(app) => Some(resolve(&app)),
         None => host.filter(|h| h.extension().is_some_and(|x| x == "app")),
     };
-    let needs = entry
-        .get("DependentProductPaths")
-        .and_then(|v| v.as_array())
-        .into_iter()
-        .flatten()
+    let listed = entry.get("DependentProductPaths");
+    let listed = listed.and_then(|v| v.as_array()).into_iter().flatten();
+    let host = entry.get("TestHostPath");
+    let needs = listed
+        .chain(host)
         .filter_map(|p| p.as_string())
+        // Tests of a framework run in a tool of Xcode's.
+        .filter(|p| !p.starts_with("__PLATFORMS__"))
         .map(resolve)
         .collect();
     Some(TestTarget {
