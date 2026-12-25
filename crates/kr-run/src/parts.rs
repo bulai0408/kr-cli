@@ -105,6 +105,48 @@ impl<R> OpenItems<R> {
     }
 }
 
+/// How long a test without history is taken to last when none of its target has any.
+const UNKNOWN: Duration = Duration::from_secs(30);
+
+/// The test target of a filter or a test.
+pub fn target_of(name: &str) -> &str {
+    name.split('/').next().unwrap_or(name)
+}
+
+/// The class of a test: "Target/Class" for "Target/Class/test()".
+pub fn class_of(test: &str) -> &str {
+    test.rsplit_once('/').map_or(test, |(class, _)| class)
+}
+
+/// How long each test took when it passed, the latest last.
+#[derive(Debug, Clone, Default)]
+pub struct History(BTreeMap<String, Vec<Duration>>);
+
+impl History {
+    pub fn passed(&mut self, test: &str, took: Duration) {
+        self.0.entry(test.to_owned()).or_default().push(took);
+    }
+
+    fn known(&self, test: &str) -> Option<Duration> {
+        let passes = self.0.get(test)?;
+        let recent = &passes[passes.len().saturating_sub(5)..];
+        Some(recent.iter().sum::<Duration>() / recent.len() as u32)
+    }
+
+    /// How long a test should take: the mean of its last five passes; without any, the
+    /// median of its target's tests. Not of the whole project's: unit tests take
+    /// milliseconds, UI tests many seconds.
+    pub fn estimate(&self, test: &str) -> Duration {
+        let alike = || {
+            let alike = self.0.keys().filter(|t| target_of(t) == target_of(test));
+            let mut known: Vec<Duration> = alike.filter_map(|t| self.known(t)).collect();
+            known.sort();
+            known.get(known.len() / 2).copied()
+        };
+        self.known(test).or_else(alike).unwrap_or(UNKNOWN)
+    }
+}
+
 /// The shortest part worth a device of its own. Another device costs about 18 s before its
 /// first test (boot, first launch, xcodebuild), so it runs tests three quarters of the time.
 pub const MIN_PART: Duration = Duration::from_secs(60);
@@ -122,8 +164,13 @@ pub struct Planned<T> {
 /// up, so that others find a slot; no more than there are of its kind, and none that would
 /// have less than [`MIN_PART`] to do (ADR 0035 §3). At least one.
 pub fn most_lanes(capacity: usize, devices: usize, total: Duration) -> usize {
+    lanes_up_to(capacity.div_ceil(2), devices, total)
+}
+
+/// The same with another bound than half the capacity, for `kr simulate`.
+pub fn lanes_up_to(most: usize, devices: usize, total: Duration) -> usize {
     let worth = total.div_duration_f64(MIN_PART) as usize;
-    capacity.div_ceil(2).min(devices).min(worth).max(1)
+    most.min(devices).min(worth).max(1)
 }
 
 /// Splits items into parts for `lanes` devices, longest first. `items` are the tests of
@@ -376,5 +423,21 @@ mod tests {
             let total = Duration::from_secs(seconds);
             assert_eq!(most_lanes(8, 9, total), lanes, "{seconds} s");
         }
+    }
+
+    #[test]
+    fn a_test_should_take_what_it_took_lately_or_what_its_target_does() {
+        let secs = Duration::from_secs;
+        let mut history = History::default();
+        assert_eq!(history.estimate("UI/A/one()"), UNKNOWN);
+        for took in [600, 10, 10, 20, 30, 30] {
+            history.passed("UI/A/one()", secs(took));
+        }
+        assert_eq!(history.estimate("UI/A/one()"), secs(20), "the last five");
+        history.passed("UI/B/two()", secs(40));
+        history.passed("UI/B/three()", secs(90));
+        history.passed("Unit/C/fast()", secs(0));
+        assert_eq!(history.estimate("UI/D/new()"), secs(40), "the median");
+        assert_eq!(history.estimate("Other/D/new()"), UNKNOWN);
     }
 }

@@ -2,7 +2,7 @@
 //! what the filters select; kr splits that into parts and reports one item per class.
 //! Every test named must run and pass: nothing is run again, nothing is left to decide.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -13,7 +13,9 @@ use kr_config::{DEFAULT_DEVICE, DEFAULT_TIMEOUT, ProjectConfig};
 use kr_events::{Event, EventKind};
 use kr_resource::Resource;
 use kr_run::Final;
-use kr_run::parts::{PartEnd, PartOf, most_lanes, split, unaccounted};
+use kr_run::parts::{
+    History, PartEnd, PartOf, class_of, most_lanes, split, target_of, unaccounted,
+};
 use kr_sim::{Simctl, existing_and_planned};
 use kr_xcode::{Enumeration, XcTestRun, selects};
 use serde_json::json;
@@ -25,9 +27,6 @@ use crate::{Ctx, Loaded};
 
 /// The `kind` of an item of named tests, next to "scenario" and "suite".
 pub(crate) const KIND: &str = "tests";
-
-/// How long a test without history is taken to last when none of its target has any.
-const UNKNOWN: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Default, Args)]
 pub struct NamedArgs {
@@ -285,16 +284,6 @@ impl Named {
     }
 }
 
-/// The test target of a filter or a test.
-fn target_of(name: &str) -> &str {
-    name.split('/').next().unwrap_or(name)
-}
-
-/// The class of a test: "Target/Class" for "Target/Class/test()".
-fn class_of(test: &str) -> &str {
-    test.rsplit_once('/').map_or(test, |(class, _)| class)
-}
-
 /// The classes that `only` names tests of, in its order, each with all its tests that any
 /// filter selects from the `listed` ones, in their order. A filter that selects none
 /// stands for itself, with no tests.
@@ -365,20 +354,15 @@ pub(super) fn plan(
         .flat_map(|list| &list.disabled)
         .cloned()
         .collect();
-    let history = durations(s, device.0);
-    let estimate = |test: &String| {
-        let known = history.get(test).copied();
-        // Not of the whole project: unit tests take milliseconds, UI tests many seconds.
-        let alike = || {
-            history
-                .iter()
-                .filter(|(other, _)| target_of(other) == target_of(test))
-        };
-        known.unwrap_or_else(|| median(alike().map(|(_, d)| *d)).unwrap_or(UNKNOWN))
-    };
+    let history = history(s, device.0);
     let tests: Vec<Vec<(String, Duration)>> = items
         .iter()
-        .map(|item| item.only.iter().map(|t| (t.clone(), estimate(t))).collect())
+        .map(|item| {
+            item.only
+                .iter()
+                .map(|t| (t.clone(), history.estimate(t)))
+                .collect()
+        })
         .collect();
     // Of one device that was asked for by name, the pool has just that; a real one has none.
     let pool = s.pool.get().map_or(&[][..], |pool| pool);
@@ -528,9 +512,9 @@ fn similar<'a>(filter: &str, listed: &'a [String]) -> Vec<&'a str> {
     found.into_iter().take(3).map(|(_, name)| name).collect()
 }
 
-/// Mean duration of each test's last five passes in the past 14 days, on devices like
+/// How long each test took when it passed in the past 14 days, on devices like
 /// `device`: of its kind for a pool device, that device itself for a real one.
-fn durations(s: &Shared<'_>, device: &str) -> BTreeMap<String, Duration> {
+fn history(s: &Shared<'_>, device: &str) -> History {
     let kind_of = |name: &str| {
         let kinds = &s.project.simulators.devices;
         kinds
@@ -540,7 +524,7 @@ fn durations(s: &Shared<'_>, device: &str) -> BTreeMap<String, Duration> {
     let alike =
         |other: &str| other == device || kind_of(device).is_some_and(|k| kind_of(other) == Some(k));
     let since = Timestamp::now() - jiff::SignedDuration::from_hours(24 * 14);
-    let mut all: BTreeMap<String, Vec<Duration>> = BTreeMap::new();
+    let mut all = History::default();
     for e in s.loaded.events().read_since(since).unwrap_or_default() {
         if e.kind != EventKind::ItemEnd
             || e.fields["products_changed"].is_string()
@@ -554,22 +538,11 @@ fn durations(s: &Shared<'_>, device: &str) -> BTreeMap<String, Duration> {
                 && let (Some(id), Some(took)) = (case["id"].as_str(), case["duration_s"].as_f64())
                 && let Ok(took) = Duration::try_from_secs_f64(took)
             {
-                all.entry(id.to_owned()).or_default().push(took);
+                all.passed(id, took);
             }
         }
     }
-    all.into_iter()
-        .map(|(id, passes)| {
-            let recent = &passes[passes.len().saturating_sub(5)..];
-            (id, recent.iter().sum::<Duration>() / recent.len() as u32)
-        })
-        .collect()
-}
-
-fn median(values: impl Iterator<Item = Duration>) -> Option<Duration> {
-    let mut values: Vec<Duration> = values.collect();
-    values.sort();
-    values.get(values.len() / 2).copied()
+    all
 }
 
 /// Fails an item that passed if its parts together did not run exactly the tests the
