@@ -264,3 +264,23 @@ fn attachments_belong_to_their_test() {
     assert!(files[0].name.starts_with("root_") && files[0].name.ends_with(".png"));
     assert!(files[1].file.extension().is_some_and(|x| x == "mp4"));
 }
+
+#[test]
+fn attachments_belong_to_their_test_whatever_its_target_is_called() {
+    let manifest = |target: &str| {
+        read("xcresult/named-attachments-manifest.json").replace(
+            "/KrSampleUITests/AttachUITests",
+            &format!("/{target}/AttachUITests"),
+        )
+    };
+    for (escaped, target) in [
+        ("Odd%20UI%20Tests", "Odd UI Tests"),
+        ("%E7%95%8C%E9%9D%A2%E6%B5%8B%E8%AF%95", "界面测试"),
+        ("100%", "100%"),
+        ("A%2FB", "A/B"),
+    ] {
+        let all = parse_attachments(&manifest(escaped)).unwrap();
+        let test = format!("{target}/AttachUITests/testKeepsAPicture()");
+        assert!(all.contains_key(&test), "{test}: {:?}", all.keys());
+    }
+}

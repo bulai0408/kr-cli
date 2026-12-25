@@ -413,7 +413,6 @@ impl WorkItem {
     fn concluded(&self, mut r: ItemResult, named: Option<&Named>) -> ItemResult {
         if let Some(tests) = &self.tests {
             r = named::all_listed_ran(r, tests);
-            evidence::account_for(&mut r, tests);
         }
         if let Some(named) = named {
             named.advise(&mut r);
@@ -501,9 +500,8 @@ struct Shared<'a> {
     lane_errors: Mutex<BTreeMap<String, String>>,
     /// The tests the run was asked for by name.
     named: Option<&'a Named>,
-    /// The items they turned out to be, once a device has listed them, and the tests among
-    /// them that are disabled.
-    listed: OnceLock<(Vec<String>, Vec<String>)>,
+    /// What they turned out to be, once a device has listed them.
+    listed: OnceLock<named::Listed>,
     /// The real device the run's items run on (`kr run --device`).
     device: Option<kr_device::Device>,
 }
@@ -961,7 +959,7 @@ fn execute_run(
         disabled: shared
             .listed
             .get()
-            .map(|(_, disabled)| disabled.clone())
+            .map(|listed| listed.disabled.clone())
             .unwrap_or_default(),
     });
 
@@ -1237,7 +1235,7 @@ fn run_command_suite_once(
 
 /// The items the run was asked for. Of named tests: their classes, once they are listed.
 fn selected(s: &Shared<'_>, sel: &Selection) -> Vec<String> {
-    let listed = s.listed.get().map(|(items, _)| items.clone());
+    let listed = s.listed.get().map(|listed| listed.items.clone());
     listed.unwrap_or_else(|| sel.names())
 }
 
@@ -1272,6 +1270,7 @@ fn fail_unaccounted(s: &Shared<'_>, sel: &Selection, results: &mut Vec<ItemResul
         let error = s.lane_errors.lock().unwrap().get(&name).cloned();
         let error = error.unwrap_or_else(|| "no lane reported an error".to_owned());
         let mut r = ItemResult::new(&name, kind).kr_failed(&error);
+        without_results(s, &mut r);
         s.quarantine.apply(&mut r);
         item_event(s, &r)?;
         results.push(r);
@@ -1906,6 +1905,14 @@ fn end_part(s: &Shared<'_>, part: &Part, end: PartEnd<ItemResult>) -> Result<Opt
         items.lock().unwrap().push(part.item.name.clone());
         Ok(None)
     };
+    let end = match end {
+        PartEnd::Done(mut r) if part.item.tests.is_some() => {
+            let dir = evidence::part_dir(s.run_id, &part.item.name, part.of);
+            evidence::account_for(&mut r, &s.root.join(dir), part.of, &part.only);
+            PartEnd::Done(r)
+        }
+        end => end,
+    };
     let end = s.open_items.lock().unwrap().end(part.of, end);
     let mut r = match end {
         None => return Ok(None),
@@ -1929,14 +1936,26 @@ fn end_part(s: &Shared<'_>, part: &Part, end: PartEnd<ItemResult>) -> Result<Opt
     if r.unverified_reason.is_none() {
         r = r.kr_failed(&format!("{e:#}"));
     }
-    if let Some(tests) = &part.item.tests {
-        evidence::account_for(&mut r, tests);
-    }
+    without_results(s, &mut r);
     s.quarantine.apply(&mut r);
     // The saved verdict may be what could not be written; the event says enough.
     let _ = super::quarantine::save_state(&r);
     item_end(s, &r)?;
     Ok(Some(r))
+}
+
+/// Adds the tests of every part of an item of named tests to its result, which has lost
+/// what they came to.
+fn without_results(s: &Shared<'_>, r: &mut ItemResult) {
+    let Some(listed) = s.listed.get().filter(|_| r.is_named()) else {
+        return;
+    };
+    for (of, tests) in &listed.parts {
+        if listed.items[of.item] == r.name {
+            let dir = evidence::part_dir(s.run_id, &r.name, *of);
+            evidence::account_for(r, &s.root.join(dir), *of, tests);
+        }
+    }
 }
 
 /// The failed result of an item for an error that kept it from finishing.
@@ -2074,7 +2093,8 @@ fn run_part(s: &Shared<'_>, part: &Part, device: Option<(&str, &str)>) -> Result
             s.root
                 .join(evidence::run_dir(s.run_id))
                 .join("enumerate.log"),
-        );
+        )
+        .filter(|log| log.exists());
         return Ok(r);
     }
     let began = Timestamp::now();
@@ -2435,7 +2455,7 @@ fn run_part_once(
     std::fs::create_dir_all(cwd.join(&dir))?;
     let logs = s.loaded.run_dir(s.run_id).join(&name);
     let run_log = |attempt: &str| match &item.tests {
-        Some(_) => cwd.join(&dir).join("xcodebuild.log"),
+        Some(_) => cwd.join(&dir).join(evidence::LOG),
         None => logs.join(format!("{attempt}.log")),
     };
     let filters: Vec<String> = part
@@ -2640,14 +2660,31 @@ fn run_part_once(
     if item.tests.is_some() {
         let mut attached = BTreeMap::new();
         if saved.first.results.is_some() {
-            let bundle = dir.join("run.xcresult");
-            match evidence::export(&run, &bundle, &dir.join("attachments")) {
-                Ok(all) => attached = all,
+            let bundle = dir.join(evidence::BUNDLE);
+            let files = dir.join("attachments");
+            match evidence::export(&run, &bundle, &files) {
+                Ok(all) => {
+                    let known = |id: &String| verdict.tests.iter().any(|t| t.id == *id);
+                    let stray: Vec<&str> = all
+                        .keys()
+                        .filter(|id| !known(id))
+                        .map(String::as_str)
+                        .collect();
+                    if !stray.is_empty() {
+                        r.notes.push(format!(
+                            "attachments of what kr knows no test of: {}; they are in {}",
+                            stray.join(", "),
+                            cwd.join(&files).display()
+                        ));
+                    }
+                    attached = all;
+                }
                 Err(e) => r
                     .notes
                     .push(format!("its attachments were not exported: {e:#}")),
             }
         }
+        r.xcresult.take_if(|bundle| !bundle.exists());
         r.proof = evidence::proofs(&r, part.of, verdict, attached);
     }
     r.duration_ms = started.elapsed().as_millis() as u64;
@@ -2777,6 +2814,8 @@ pub(crate) fn report(
     let label = summary.label;
     let elapsed = summary.elapsed;
     let passed = results.iter().filter(|r| r.passed).count();
+    // Of named tests: what `--json` prints, which is also what a person is told.
+    let mut document = None;
     if ctx.json || summary.evidence.is_some() {
         let items = match summary.evidence {
             Some(_) => {
@@ -2803,15 +2842,17 @@ pub(crate) fn report(
             out["evidence"] = json!(evidence.dir);
             out["disabled"] = json!(evidence.disabled);
             out = crate::output::document(&out)?;
-            evidence.write(&out);
+            evidence.write(&mut out);
         }
         if ctx.json {
             crate::output::print_json(&out)?;
             return Ok(());
         }
+        evidence::print_items(&out, None);
+        document = Some(out);
     }
     let undecided = |r: &ItemResult| conclusions.iter().any(|d| r.decisions.contains(&d.id));
-    for r in results {
+    for r in results.iter().filter(|_| document.is_none()) {
         let dur = human_duration(Duration::from_millis(r.duration_ms));
         let counts = r.tests.as_ref().map(|t| {
             let mut parts = vec![format!("{} tests", t.values().sum::<usize>())];
@@ -2874,9 +2915,7 @@ pub(crate) fn report(
             for line in r.summary.iter().take(3) {
                 println!("  {line}");
             }
-            if let Some(evidence) = summary.evidence.filter(|_| !r.parts.is_empty()) {
-                evidence.print_under(r);
-            } else if let Some(x) = &r.xcresult {
+            if let Some(x) = &r.xcresult {
                 println!("  xcresult: {}", x.display());
             } else if let Some(log) = &r.log {
                 println!("  log: {}", log.display());
@@ -2888,8 +2927,8 @@ pub(crate) fn report(
     }
     if let Some(stop) = stopped {
         println!("{}", stop.line(label));
-        if let Some(evidence) = summary.evidence {
-            evidence.print_after();
+        if let Some(document) = &document {
+            evidence::print_after(document, None);
         }
         return Ok(());
     }
@@ -2943,8 +2982,8 @@ pub(crate) fn report(
         summary.build_text,
         human_duration(elapsed)
     );
-    if let Some(evidence) = summary.evidence {
-        evidence.print_after();
+    if let Some(document) = &document {
+        evidence::print_after(document, None);
     }
     Ok(())
 }

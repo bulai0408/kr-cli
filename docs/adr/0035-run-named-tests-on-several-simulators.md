@@ -176,10 +176,11 @@ build/kr/evidence/<run id>/
 ```
 
 - 目录按运行 ID 分，同一个 worktree 里同时跑两次也不会互相覆盖。场景现在的 `build/kr/results/<名字>` 每次覆盖，不能用在这里。
-- `result.json` 的每条测试带 `outcome`、`failure`、`device`、`part`、`xcresult`、`log`、`attachments`（名字和文件）。没有结果的测试也在里面，`outcome` 是 `not_run`，`failure` 是原因。顶层有 `evidence`（目录）和 `disabled`。这些不写进事件，事件要反复读。agent 找失败的那条：`.items[].cases[] | select(.outcome == "failed")`。
-- 人读输出每个类最多写三条失败，超过时写明还有几条、去 `result.json` 看。下面写这一份的目录，结果包、日志、附件都在里面；最后一行写整次运行的目录。被中断的运行也写。
+- `result.json` 先写成临时文件再改名，看得到它就是完整的。它写不成时只提醒，不改结论，输出里也不指向它。每条测试带 `outcome`、`failure`、`device`、`part`、`xcresult`、`log`、`attachments`（名字和文件）。没有结果的测试也在里面，`outcome` 是 `not_run`，`failure` 是原因，`log`、`xcresult` 指到它那一份留下的文件；没留下就是 null。kr 自己崩溃时正在跑的那个类也一样列出。顶层有 `evidence`（目录）和 `disabled`。这些不写进事件，事件要反复读。agent 找失败的那条：`.items[].cases[] | select(.outcome == "failed")`。
+- 人读输出每个类最多写三行原因，没写到的失败还有几条、有几条没跑或没跑完，都写明数目、去 `result.json` 看。印出的重跑命令包含没跑的那几条。下面写这一份的目录，结果包、日志、附件都在里面；最后一行写整次运行的目录。被中断的运行也写。
 - 构建失败，或排队前核对没过时，什么都没跑，没有这个目录。
-- 附件导不出来只在这一项下面注明，不影响结论。
+- 附件导不出来，或对不上任何测试，只在这一项下面注明，不影响结论。
+- 点名运行的人读输出只有一处来写，照 `--json` 的文档印，本机和 `--remote` 共用；远程的路径写明在哪台机器上。远程的结果记进本机事件时，也只留有结果的测试，不带这些路径。
 - 附件每份导出一次，162 MB 的结果包约 0.4 秒。
 - kr 不清理，和现在一样；保留多久由项目定。
 

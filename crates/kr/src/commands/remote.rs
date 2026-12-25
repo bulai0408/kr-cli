@@ -8,7 +8,7 @@
 
 use std::path::Path;
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Result, bail};
 use kr_config::{ProjectConfig, Remote};
@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 
 use super::check::{self, Selection};
 use super::human_duration;
+use super::run::evidence;
 use crate::output::Refused;
 use crate::{Ctx, Loaded};
 
@@ -401,13 +402,17 @@ impl RemoteRun<'_> {
                 "unverified_reason",
                 "kr_error",
                 "xcresult",
-                "cases",
                 "decisions",
                 "parts",
             ] {
                 if let Some(v) = item.get(key) {
                     fields[key] = v.clone();
                 }
+            }
+            // As this kr records them: tests that have a result, without where it shows.
+            if let Some(cases) = item["cases"].as_array() {
+                let case = |c: &Value| serde_json::from_value::<kr_run::Case>(c.clone()).ok();
+                fields["cases"] = json!(cases.iter().filter_map(case).collect::<Vec<_>>());
             }
             self.event(EventKind::ItemEnd, fields)?;
         }
@@ -467,9 +472,21 @@ impl RemoteRun<'_> {
             }
             return Ok(ExitCode::FAILURE);
         }
-        self.print_items(&items);
+        // Only a run of named tests says so, also when it could keep none.
+        let named = result.get("evidence").is_some();
+        let after = || {
+            if named {
+                evidence::print_after(&result, Some(self.name));
+            }
+        };
+        if named {
+            evidence::print_items(&result, Some(self.name));
+        } else {
+            self.print_items(&items);
+        }
         if let Some(signal) = result["aborted"]["signal"].as_str() {
             println!("ABORTED: {} ({signal} on {})", self.label, self.name);
+            after();
             return Ok(code);
         }
         println!(
@@ -479,6 +496,7 @@ impl RemoteRun<'_> {
             items.len(),
             human_duration(self.started.elapsed())
         );
+        after();
         Ok(code)
     }
 
@@ -619,25 +637,6 @@ impl RemoteRun<'_> {
     fn print_items(&self, items: &[Value]) {
         for r in items {
             let name = r["name"].as_str().unwrap_or_default();
-            let dur = human_duration(Duration::from_millis(
-                r["duration_ms"].as_u64().unwrap_or(0),
-            ));
-            let counts = r["tests"].as_object().map(|t| {
-                let n = |k: &str| t.get(k).and_then(Value::as_u64).unwrap_or(0);
-                let total: u64 = t.values().filter_map(Value::as_u64).sum();
-                let mut parts = vec![format!("{total} tests")];
-                for k in ["flaky", "skipped", "unverified"] {
-                    if n(k) > 0 {
-                        parts.push(format!("{} {k}", n(k)));
-                    }
-                }
-                parts.join(", ")
-            });
-            let detail = [counts, r["device"].as_str().map(str::to_owned), Some(dur)]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join(", ");
             let unverified = r["tests"]["unverified"].as_u64().unwrap_or(0) > 0;
             let verdict = if r["blocking"] == false
                 && r["quarantined"].as_array().is_some_and(|q| !q.is_empty())
@@ -650,7 +649,7 @@ impl RemoteRun<'_> {
                     (false, false) => "FAIL",
                 }
             };
-            println!("{verdict}: {name} ({detail})");
+            println!("{verdict}: {name} ({})", evidence::detail(r));
             for f in r["flaky"].as_array().into_iter().flatten() {
                 println!("  flaky: {}", f.as_str().unwrap_or_default());
             }

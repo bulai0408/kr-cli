@@ -293,6 +293,22 @@ pub fn attachments_command(xcresult: &Path, dir: &Path) -> Command {
     ])
 }
 
+/// `text` of a URL as it was before it was put there. What is no valid escape stays.
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let escaped = (bytes[at] == b'%')
+            .then(|| text.get(at + 1..at + 3))
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        out.push(escaped.unwrap_or(bytes[at]));
+        at += if escaped.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
+}
+
 /// The attachments of each test ("Target/Class/method()") in the `manifest.json` that
 /// [`attachments_command`] writes, with file names as they are there.
 pub fn parse_attachments(manifest: &str) -> Result<BTreeMap<String, Vec<Attachment>>> {
@@ -322,7 +338,7 @@ pub fn parse_attachments(manifest: &str) -> Result<BTreeMap<String, Vec<Attachme
             .and_then(|url| url.strip_prefix("test://"))
             .and_then(|url| url.split('/').nth(2));
         let id = match target {
-            Some(target) => format!("{target}/{}", of.test_identifier),
+            Some(target) => format!("{}/{}", percent_decoded(target), of.test_identifier),
             None => of.test_identifier,
         };
         let files = of.attachments.into_iter().map(|a| Attachment {

@@ -65,6 +65,14 @@ fn named(case: &str) -> Vec<Recording> {
         .collect();
     recs.extend(recordings("named/symbols"));
     recs.extend(recordings(&format!("named/{case}")));
+    // xcodebuild leaves the bundle, which was not recorded.
+    for r in recs.iter_mut().filter(|r| runs(r)) {
+        r.writes.push(kr_exec::Written {
+            into: "-resultBundlePath".to_owned(),
+            name: "Info.plist".to_owned(),
+            text: String::new(),
+        });
+    }
     recs
 }
 
@@ -381,6 +389,14 @@ fn a_skipped_test_fails_its_class_with_the_reason() {
     assert!(!item.contains("note:"), "nothing to run again: {item}");
     assert!(ran.item(LAUNCH).starts_with("PASS: "));
     assert!(ran.out.contains("run: 1/2 PASS"), "{}", ran.out);
+    // The index has the reason with the test.
+    let result = read_json(&evidence(&s).join("result.json"));
+    let skipped = case(&result, &format!("{SKIPPED}/testOnlyOnIPad()"));
+    assert_eq!(skipped["outcome"], "skipped");
+    assert_eq!(
+        skipped["failure"],
+        "skipped: Test skipped - only on an iPad"
+    );
 
     // Judged again later, it is still what it was.
     let again = s.kr(&[], &["--json", "rejudge"]).json();
@@ -442,6 +458,16 @@ fn a_run_without_results_or_with_too_few_fails() {
     let ran = s.kr(&none, &["run", "--only", CRASH]);
     assert_eq!(ran.code, Some(1), "{}{}", ran.out, ran.err);
     assert!(ran.item(CRASH).contains("no test results: "), "{}", ran.out);
+
+    // Not even a bundle: nothing points to one.
+    let s = Sample::new();
+    let none = edited(none, runs, |r| r.writes.clear());
+    s.kr(&none, &["run", "--only", CRASH]);
+    let result = read_json(&evidence(&s).join("result.json"));
+    let item = &result["items"][0];
+    assert_eq!(item["xcresult"], Value::Null);
+    assert_eq!(item["parts"][0]["xcresult"], Value::Null);
+    assert!(Path::new(item["log"].as_str().unwrap()).is_file());
 }
 
 #[test]
@@ -1164,7 +1190,7 @@ fn a_test_without_a_result_is_in_the_index_too() {
         case(&result, &format!("{CRASH}/testBAfterIt()"))["outcome"],
         "passed"
     );
-    // No bundle.
+    // A bundle nobody can read.
     let result = without(|r| r.status = Some(1));
     for test in ["testACrash()", "testBAfterIt()"] {
         let lost = case(&result, &format!("{CRASH}/{test}"));
@@ -1289,5 +1315,136 @@ fn a_stopped_run_leaves_its_index() {
     assert_eq!(
         result["aborted"]["not_started"].as_array().unwrap().len(),
         2
+    );
+}
+
+#[test]
+fn a_part_that_runs_out_of_time_says_how_many_tests_it_did_not_get_to() {
+    // The bundle has the results so far: A failed, D and E did not run.
+    let recs = edited(named("many"), runs, |r| r.timed_out = true);
+    let recs = edited(
+        recs,
+        |r| r.args.starts_with(&["xcresulttool".into(), "get".into()]),
+        |r| {
+            for test in ["testD()", "testE()"] {
+                r.stdout = r.stdout.replace(test, "gone");
+            }
+            let lost = r#""nodeType":"Lost","name":"gone""#;
+            r.stdout = r
+                .stdout
+                .replace(r#""name":"gone","nodeType":"Test Case""#, lost);
+        },
+    );
+    let s = Sample::new();
+    let ran = s.kr(&recs, &["run", "--only", MANY, "--only", ATTACH]);
+    assert_eq!(ran.code, Some(1), "{}{}", ran.out, ran.err);
+    let index = evidence(&s).join("result.json");
+    let result = read_json(&index);
+    let outcome =
+        |letter: &str| case(&result, &format!("{MANY}/test{letter}()"))["outcome"].clone();
+    assert_eq!(
+        ["A", "D", "E"].map(outcome),
+        ["failed", "not_run", "not_run"]
+    );
+    // What the part left says more than kr can.
+    let late = case(&result, &format!("{MANY}/testD()"));
+    assert_eq!(
+        (&late["part"], &late["failure"]),
+        (&json!(1), &json!("timed out"))
+    );
+    for file in ["log", "xcresult"] {
+        let file = Path::new(late[file].as_str().unwrap());
+        assert!(file.exists(), "{}", file.display());
+    }
+    let item = ran.item(MANY);
+    assert!(item.contains("\n  timed out\n"), "{item}");
+    let lost = format!(
+        "\n  2 of its tests did not run or finish: see {}\n",
+        index.display()
+    );
+    assert!(item.contains(&lost), "{item}");
+    // All that has not passed is run again.
+    let again = run_again(&ran);
+    for letter in ["A", "B", "C", "D", "E"] {
+        let test = format!("{MANY}/test{letter}()");
+        assert!(again.contains(&test), "{test}: {again:?}");
+    }
+}
+
+#[test]
+fn a_crash_of_kr_while_a_class_runs_still_lists_its_tests() {
+    let s = Sample::new();
+    let recs = edited(named("many"), runs, |r| {
+        r.panics = r.args.iter().any(|a| a.contains("ManyUITests"));
+    });
+    let ran = s.kr(&recs, &["run", "--only", MANY, "--only", ATTACH]);
+    assert_eq!(ran.code, Some(1), "{}{}", ran.out, ran.err);
+    let item = ran.item(MANY);
+    assert!(item.contains("kr failed while it ran this item"), "{item}");
+    assert!(
+        item.contains("5 of its tests did not run or finish: see /"),
+        "{item}"
+    );
+    let result = read_json(&evidence(&s).join("result.json"));
+    for letter in ["A", "B", "C", "D", "E"] {
+        let case = case(&result, &format!("{MANY}/test{letter}()"));
+        assert_eq!(case["outcome"], "not_run");
+        assert!(case["failure"].as_str().unwrap().starts_with("kr failed"));
+        // No bundle came to be, so none is named.
+        assert_eq!(case["xcresult"], Value::Null);
+    }
+}
+
+#[test]
+fn attachments_of_no_test_kr_knows_are_mentioned() {
+    let recs = edited(
+        named("many"),
+        |r| r.args.iter().any(|a| a == "export"),
+        |r| {
+            for file in &mut r.writes {
+                file.text = file
+                    .text
+                    .replace("AttachUITests/testKeepsAPicture", "Other/test");
+            }
+        },
+    );
+    let s = Sample::new();
+    let ran = s.kr(&recs, &["run", "--only", ATTACH, "--only", MANY]);
+    let item = ran.item(ATTACH);
+    let dir = evidence(&s).join("KrSampleUITests.AttachUITests/part-1/attachments");
+    let note = format!(
+        "note: attachments of what kr knows no test of: KrSampleUITests/Other/test(); they are in {}",
+        dir.display()
+    );
+    assert!(item.contains(&note), "{item}");
+    assert!(!ran.item(MANY).contains("knows no test"), "{}", ran.out);
+}
+
+#[test]
+fn an_index_that_cannot_be_written_is_not_pointed_to() {
+    let s = Sample::new();
+    let slow = edited(named("many"), runs, |r| r.duration_ms = Some(700));
+    let args = ["run", "--only", MANY, "--only", ATTACH];
+    let child = s.command(&slow, &args).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while s.of("item_start").is_empty() {
+        assert!(Instant::now() < deadline, "no item started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let index = evidence(&s).join("result.json");
+    std::fs::create_dir_all(index.join("in the way")).unwrap();
+    let ran = finish(child);
+    assert_eq!(ran.code, Some(1), "{}{}", ran.out, ran.err);
+    assert!(ran.err.contains("warning: cannot write "), "{}", ran.err);
+    assert!(!ran.out.contains("result.json"), "{}", ran.out);
+    let last = ran.out.lines().last().unwrap();
+    assert!(
+        last.starts_with("run: 0/2 PASS") || last.starts_with("run: 1/2 PASS"),
+        "{last}"
+    );
+    assert!(
+        ran.item(MANY).contains("  and 2 more that did not pass\n"),
+        "{}",
+        ran.out
     );
 }

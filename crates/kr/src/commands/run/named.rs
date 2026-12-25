@@ -11,7 +11,7 @@ use jiff::Timestamp;
 use kr_config::{DEFAULT_DEVICE, DEFAULT_TIMEOUT, ProjectConfig};
 use kr_events::{Event, EventKind};
 use kr_run::Final;
-use kr_run::parts::{PartEnd, split, unaccounted};
+use kr_run::parts::{PartEnd, PartOf, split, unaccounted};
 use kr_sim::{Simctl, existing_and_planned};
 use kr_xcode::{Enumeration, selects};
 use serde_json::json;
@@ -219,22 +219,16 @@ impl Named {
         if r.passed || r.parts.is_empty() || r.kr_error.is_some() {
             return;
         }
-        let failed: Vec<&str> = r
-            .cases
-            .iter()
-            .filter(|c| c.outcome == Final::Failed)
-            .map(|c| c.id.as_str())
-            .collect();
-        let had: usize = r.parts.iter().map(|p| p.tests).sum();
-        let again = if failed.is_empty() {
-            // All ran, so some were skipped: running them there again changes nothing.
-            if r.cases.len() == had {
-                return;
-            }
-            vec![r.name.as_str()]
-        } else {
-            failed
-        };
+        let failed = r.cases.iter().filter(|c| c.outcome == Final::Failed);
+        let mut again: Vec<&str> = failed.map(|c| c.id.as_str()).collect();
+        let lost = r.proof.iter().filter(|p| !p.ran);
+        let lost: Vec<&str> = lost.map(|p| p.test.as_str()).collect();
+        match (again.is_empty(), lost.is_empty()) {
+            // Some were skipped: running them there again changes nothing.
+            (true, true) => return,
+            (true, false) => again.push(&r.name),
+            (false, _) => again.extend(lost),
+        }
         let only: Vec<String> = again
             .iter()
             .map(|id| format!("--only {}", quoted(id)))
@@ -248,7 +242,8 @@ impl Named {
                 .push("the load was not high while it ran".to_owned());
         }
         r.notes.push(format!(
-            "run it again: kr run {}{}",
+            "{}{}{}",
+            evidence::AGAIN,
             only.join(" "),
             self.place
         ));
@@ -287,6 +282,17 @@ fn classes<'a>(only: &'a [String], listed: &'a [String]) -> Vec<(&'a str, Vec<St
     classes
 }
 
+/// What the names turned out to be, once a device has listed them.
+#[derive(Debug)]
+pub(super) struct Listed {
+    /// The classes, in the order of the names.
+    pub(super) items: Vec<String>,
+    /// The tests of each part of them.
+    pub(super) parts: Vec<(PartOf, Vec<String>)>,
+    /// The tests named with their class or target that the scheme or test plan leaves out.
+    pub(super) disabled: Vec<String>,
+}
+
 /// Lists the named tests on `device` and splits them into parts. A filter that selects
 /// nothing, or a list kr cannot get, becomes an item that fails and says so. Empty after
 /// a stop signal.
@@ -320,10 +326,6 @@ pub(super) fn plan(s: &Shared<'_>, named: &Named, device: (&str, &str)) -> Resul
         .flat_map(|list| &list.disabled)
         .cloned()
         .collect();
-    let names = items.iter().map(|i| i.name.clone()).collect();
-    let once = s.listed.set((names, disabled.clone()));
-    once.expect("a run lists its tests once");
-
     let history = durations(s, device.0);
     let estimate = |test: &String| {
         let known = history.get(test).copied();
@@ -343,6 +345,12 @@ pub(super) fn plan(s: &Shared<'_>, named: &Named, device: (&str, &str)) -> Resul
             .collect(),
         lanes,
     );
+    let once = s.listed.set(Listed {
+        items: items.iter().map(|i| i.name.clone()).collect(),
+        parts: planned.iter().map(|p| (p.of, p.tests.clone())).collect(),
+        disabled: disabled.clone(),
+    });
+    once.expect("a run lists its tests once");
     s.loaded.events().append(&Event::now(
         s.run_id,
         s.loaded.project(),
@@ -463,7 +471,12 @@ fn similar<'a>(filter: &str, listed: &'a [String]) -> Vec<&'a str> {
             .collect()
     } else {
         let classes: BTreeSet<&str> = listed.iter().map(|id| class_of(id)).collect();
-        let class = |name: &&str| near(name, filter).max(near(name, class_of(filter)));
+        // Without the target, which they share: a long one makes any two classes alike.
+        let own = |name: &str| name.split_once('/').map_or("", |(_, own)| own).to_owned();
+        let class = |name: &&str| {
+            let near = |filter: &str| near(&own(name), &own(filter));
+            near(filter).max(near(class_of(filter)))
+        };
         let same_test = listed.iter().filter(|id| last(id) == last(filter));
         same_test
             .map(|id| (1.0, id.as_str()))
@@ -556,6 +569,8 @@ mod tests {
             "T/LaunchUITests/testFlakyOnce()",
             "T/SettingsUITests/testShowsVersion()",
             "T/Param/fails(n:)",
+            "LongTargetName-iOS/Music/testPlays()",
+            "LongTargetName-iOS/Photos/testOpens()",
         ]);
         for (filter, like) in [
             (
@@ -568,6 +583,9 @@ mod tests {
                 vec!["T/SettingsUITests/testShowsVersion()"],
             ),
             ("T/LaunchUITest", vec!["T/LaunchUITests"]),
+            ("LongTargetName-iOS/Zebra", vec![]),
+            ("LongTargetName-iOS/Zebra/testRuns", vec![]),
+            ("LongTargetName-iOS/Musik", vec!["LongTargetName-iOS/Music"]),
             ("T/LaunchUITests/testSomethingElseEntirely", vec![]),
             ("T/Zebra", vec![]),
         ] {

@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use kr_events::RunId;
@@ -14,10 +15,15 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::{ItemResult, XctestRun, with_xcode};
+use crate::commands::human_duration;
 
 /// Relative to the repo root. kr never cleans it: how long evidence stays is the project's
 /// to decide.
 const DIR: &str = "build/kr/evidence";
+
+/// What each part has in its directory, besides `attachments/`.
+pub(super) const BUNDLE: &str = "run.xcresult";
+pub(super) const LOG: &str = "xcodebuild.log";
 
 /// `build/kr/evidence/<run id>`, relative to the repo root.
 pub(super) fn run_dir(run_id: RunId) -> PathBuf {
@@ -36,10 +42,10 @@ pub(super) fn part_dir(run_id: RunId, item: &str, of: PartOf) -> PathBuf {
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct Proof {
     #[serde(skip)]
-    test: String,
+    pub(super) test: String,
     /// False for a test that was to run and has no result.
     #[serde(skip)]
-    ran: bool,
+    pub(super) ran: bool,
     /// Why it did not pass.
     #[serde(skip_serializing_if = "Option::is_none")]
     failure: Option<String>,
@@ -98,25 +104,30 @@ pub(super) fn export(
     Ok(attached)
 }
 
-/// Adds the tests in `listed` that have no result, with the item's reason.
-pub(super) fn account_for(r: &mut ItemResult, listed: &[String]) {
+/// Adds the `tests` of a part that have no result, with the reason of `r`. What the part
+/// left in `dir` before it ended is still where to look.
+pub(super) fn account_for(r: &mut ItemResult, dir: &Path, of: PartOf, tests: &[String]) {
     let why = r.summary.first();
     let why = why.map_or("it did not run", String::as_str).to_owned();
-    for test in listed {
+    let left = |name: &str| Some(dir.join(name)).filter(|path| path.exists());
+    for test in tests {
         if r.proof.iter().all(|p| p.test != *test) {
             r.proof.push(Proof {
                 test: test.clone(),
                 ran: false,
                 failure: Some(why.clone()),
-                part: None,
+                part: dir.is_dir().then_some(of.index + 1),
                 device: r.device.clone(),
-                xcresult: None,
-                log: None,
+                xcresult: left(BUNDLE),
+                log: left(LOG),
                 attachments: Vec::new(),
             });
         }
     }
 }
+
+/// The outcome of a test that was to run and has no result.
+const NOT_RUN: &str = "not_run";
 
 /// The item for `--json` and `result.json`: each case with its proof, and the tests without
 /// a result as cases with the outcome "not_run".
@@ -132,7 +143,7 @@ pub(super) fn item_json(r: &ItemResult) -> Result<Value> {
         let case = match known {
             Some(case) => case,
             None if !proof.ran => {
-                cases.push(json!({ "id": proof.test, "outcome": "not_run", "duration_s": 0.0 }));
+                cases.push(json!({ "id": proof.test, "outcome": NOT_RUN, "duration_s": 0.0 }));
                 cases.last_mut().expect("just added")
             }
             None => continue,
@@ -156,47 +167,136 @@ pub(crate) struct Evidence {
 
 impl Evidence {
     /// Writes `result`, the document `--json` prints, next to the evidence. A run whose
-    /// index cannot be written keeps its verdict.
-    pub(super) fn write(&self, result: &Value) {
-        let file = self.dir.join("result.json");
+    /// index cannot be written keeps its verdict; the document then names no evidence.
+    pub(super) fn write(&self, result: &mut Value) {
+        let file = self.dir.join(INDEX);
         let write = || -> Result<()> {
             std::fs::create_dir_all(&self.dir)?;
-            Ok(std::fs::write(&file, serde_json::to_vec_pretty(result)?)?)
+            // Whoever finds the file finds all of it.
+            let partial = self.dir.join(format!("{INDEX}.tmp"));
+            std::fs::write(&partial, serde_json::to_vec_pretty(result)?)?;
+            Ok(std::fs::rename(&partial, &file)?)
         };
         if let Err(e) = write() {
             eprintln!("warning: cannot write {}: {e:#}", file.display());
+            result["evidence"] = Value::Null;
         }
     }
+}
 
-    /// Under a failed item: how many of its tests the report leaves out, and where the
-    /// evidence of the parts that did not pass is.
-    pub(super) fn print_under(&self, r: &ItemResult) {
-        let shown = |p: &&super::evidence::Proof| {
-            let named = |line: &String| line.starts_with(&p.test);
-            r.summary.iter().take(3).any(named)
+const INDEX: &str = "result.json";
+
+/// The items of a run of named tests for a person, from the document `--json` prints: the
+/// only place that words them, for a run here and for one on `host`. Every test that did
+/// not pass or has no result is in what it prints, by name or as one of a number.
+pub(crate) fn print_items(result: &Value, host: Option<&str>) {
+    let on = host.map(|host| format!(" on {host}")).unwrap_or_default();
+    let see = match result["evidence"].as_str() {
+        Some(dir) => format!(": see {dir}/{INDEX}{on}"),
+        None => String::new(),
+    };
+    for r in list(&result["items"]) {
+        let passed = r["passed"] == true;
+        let verdict = match r["tests"]["unverified"].as_u64() {
+            _ if passed => "PASS",
+            Some(1..) => "UNVERIFIED",
+            _ => "FAIL",
         };
-        let failed = r.proof.iter().filter(|p| p.ran && p.failure.is_some());
-        let more = failed.filter(|p| !shown(p)).count();
-        if more > 0 {
-            println!(
-                "  and {more} more that did not pass: see {}",
-                self.dir.join("result.json").display()
-            );
-        }
-        for part in r.parts.iter().filter(|p| !p.passed) {
-            if let Some(dir) = part.log.as_deref().and_then(Path::parent) {
-                println!("  evidence: {}", dir.display());
+        println!("{verdict}: {} ({})", text(&r["name"]), detail(r));
+        if passed {
+            if let Some(high) = r["high_load"].as_str() {
+                println!("  high load: {high}");
+            }
+        } else {
+            let lines: Vec<&str> = list(&r["summary"]).take(3).map(text).collect();
+            for line in &lines {
+                println!("  {line}");
+            }
+            let ended = |how: fn(&str) -> bool| {
+                let cases = list(&r["cases"]).filter(move |c| how(text(&c["outcome"])));
+                cases.map(|c| text(&c["id"]))
+            };
+            let failed = ended(|outcome| !["passed", NOT_RUN].contains(&outcome));
+            let more = failed.filter(|id| !lines.iter().any(|l| l.starts_with(id)));
+            let more = more.count();
+            if more > 0 {
+                println!("  and {more} more that did not pass{see}");
+            }
+            let lost = ended(|outcome| outcome == NOT_RUN);
+            let lost = lost.filter(|id| !lines.iter().any(|l| l.contains(id)));
+            let lost = lost.count();
+            if lost > 0 {
+                println!("  {lost} of its tests did not run or finish{see}");
+            }
+            let parts = list(&r["parts"]).filter(|p| p["passed"] != true);
+            let dirs = parts.filter_map(|p| Path::new(p["log"].as_str()?).parent());
+            for dir in dirs {
+                println!("  evidence{on}: {}", dir.display());
+            }
+            if list(&r["parts"]).next().is_none()
+                && let Some(log) = r["log"].as_str()
+            {
+                println!("  log{on}: {log}");
             }
         }
-    }
-
-    pub(super) fn print_after(&self) {
-        if !self.disabled.is_empty() {
-            println!(
-                "not run, disabled in the scheme or test plan: {}",
-                self.disabled.join(", ")
-            );
+        for note in list(&r["notes"]).map(text) {
+            // The host's kr does not know that it was asked from here.
+            let note = match host {
+                Some(host) => note.replacen(AGAIN, &format!("{AGAIN}--remote {host} "), 1),
+                None => note.to_owned(),
+            };
+            println!("  note: {note}");
         }
-        println!("evidence: {}", self.dir.display());
     }
+}
+
+/// Before the arguments that run something again.
+pub(super) const AGAIN: &str = "run it again: kr run ";
+
+/// What a person needs to know after the items: which tests were left out, and where
+/// everything is.
+pub(crate) fn print_after(result: &Value, host: Option<&str>) {
+    let on = host.map(|host| format!(" on {host}")).unwrap_or_default();
+    let disabled: Vec<&str> = list(&result["disabled"]).map(text).collect();
+    if !disabled.is_empty() {
+        println!(
+            "not run, disabled in the scheme or test plan: {}",
+            disabled.join(", ")
+        );
+    }
+    if let Some(dir) = result["evidence"].as_str() {
+        println!("evidence{on}: {dir}");
+    }
+}
+
+/// "2 tests, 1 skipped, KrSample-Verify-1, 3s" for an item of a `--json` document.
+pub(crate) fn detail(item: &Value) -> String {
+    let counts = item["tests"].as_object().map(|tests| {
+        let n = |outcome: &str| tests.get(outcome).and_then(Value::as_u64).unwrap_or(0);
+        let total: u64 = tests.values().filter_map(Value::as_u64).sum();
+        let some = ["flaky", "skipped", "unverified"]
+            .into_iter()
+            .filter(|outcome| n(outcome) > 0)
+            .map(|outcome| format!("{} {outcome}", n(outcome)));
+        let parts = std::iter::once(format!("{total} tests")).chain(some);
+        parts.collect::<Vec<_>>().join(", ")
+    });
+    let took = Duration::from_millis(item["duration_ms"].as_u64().unwrap_or(0));
+    [
+        counts,
+        item["device"].as_str().map(str::to_owned),
+        Some(human_duration(took)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(", ")
+}
+
+fn list(value: &Value) -> impl Iterator<Item = &Value> {
+    value.as_array().into_iter().flatten()
+}
+
+fn text(value: &Value) -> &str {
+    value.as_str().unwrap_or_default()
 }
