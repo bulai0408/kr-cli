@@ -26,6 +26,9 @@ pub struct Saved {
     pub first: Attempt,
     pub reruns: Vec<Option<Attempt>>,
     pub verdict: Verdict,
+    /// Its tests were named one by one ([`Verdict::with_every_test_required`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub named: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quarantine: Option<QuarantineState>,
 }
@@ -40,11 +43,18 @@ pub struct QuarantineState {
 }
 
 impl Saved {
+    /// The verdict by `rules`, and by those for named tests if these are.
+    pub fn judge(&self, rules: Rules<'_>) -> Verdict {
+        let verdict = rules(&self.enumeration, &self.first, &self.reruns);
+        if self.named {
+            verdict.with_every_test_required(&self.first)
+        } else {
+            verdict
+        }
+    }
+
     pub fn rejudge(&self, rules: Rules<'_>) -> Option<Change> {
-        compare(
-            &self.verdict,
-            &rules(&self.enumeration, &self.first, &self.reruns),
-        )
+        compare(&self.verdict, &self.judge(rules))
     }
 }
 

@@ -105,6 +105,63 @@ impl<R> OpenItems<R> {
     }
 }
 
+/// The shortest part worth a device of its own. Another device costs about 18 s before its
+/// first test (boot, first launch, xcodebuild), so it runs tests three quarters of the time.
+pub const MIN_PART: Duration = Duration::from_secs(60);
+
+/// A part to run: some tests of one item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Planned<T> {
+    pub of: PartOf,
+    pub tests: Vec<T>,
+    /// The sum of its tests' estimates.
+    pub estimate: Duration,
+}
+
+/// Splits items into parts for `lanes` devices, longest first. `items` are the tests of
+/// each item with how long each should take. An item longer than an even share of the
+/// lanes becomes several parts, of neighbouring tests in their order; none is planned
+/// shorter than [`MIN_PART`], unless the item itself is.
+pub fn split<T>(items: Vec<Vec<(T, Duration)>>, lanes: usize) -> Vec<Planned<T>> {
+    let sum = |tests: &[(T, Duration)]| tests.iter().map(|t| t.1).sum::<Duration>();
+    let total: Duration = items.iter().map(|tests| sum(tests)).sum();
+    let share = total / u32::try_from(lanes.max(1)).unwrap_or(u32::MAX);
+    let mut parts = Vec::new();
+    for (item, tests) in items.into_iter().enumerate() {
+        let all = sum(&tests);
+        let wanted = all.div_duration_f64(share).ceil() as usize;
+        let most = all.div_duration_f64(MIN_PART) as usize;
+        let count = wanted.min(most).min(tests.len()).max(1);
+        let mut chunks: Vec<(Vec<T>, Duration)> = vec![(Vec::new(), Duration::ZERO)];
+        let mut before = Duration::ZERO;
+        for (test, takes) in tests {
+            // A test belongs to the chunk its middle falls into.
+            let end = all.mul_f64(chunks.len() as f64 / count as f64);
+            let last = chunks.last().expect("at least one chunk");
+            if chunks.len() < count && !last.0.is_empty() && before + takes / 2 > end {
+                chunks.push((Vec::new(), Duration::ZERO));
+            }
+            let last = chunks.last_mut().expect("at least one chunk");
+            last.0.push(test);
+            last.1 += takes;
+            before += takes;
+        }
+        let count = chunks.len();
+        parts.extend(
+            chunks
+                .into_iter()
+                .enumerate()
+                .map(|(index, (tests, estimate))| Planned {
+                    of: PartOf { item, index, count },
+                    tests,
+                    estimate,
+                }),
+        );
+    }
+    parts.sort_by_key(|p| std::cmp::Reverse(p.estimate));
+    parts
+}
+
 /// The names in `selected` that `accounted` has no entry for. A name selected twice needs
 /// two: a run must be able to say of every item it was asked for how it ended.
 pub fn unaccounted<'a>(
@@ -194,6 +251,86 @@ mod tests {
             item(vec![(0, NotStarted), (1, NotStarted)]),
             ItemEnd::NotStarted
         );
+    }
+
+    /// One item per list of seconds; its tests are named by item and place: "1.0".
+    fn items(seconds: &[&[u64]]) -> Vec<Vec<(String, Duration)>> {
+        let item = |(i, tests): (usize, &&[u64])| {
+            let test = |(t, s): (usize, &u64)| (format!("{i}.{t}"), Duration::from_secs(*s));
+            tests.iter().enumerate().map(test).collect()
+        };
+        seconds.iter().enumerate().map(item).collect()
+    }
+
+    /// (item, index, count, tests, seconds) of each part.
+    fn plan(seconds: &[&[u64]], lanes: usize) -> Vec<(usize, usize, usize, Vec<String>, u64)> {
+        split(items(seconds), lanes)
+            .into_iter()
+            .map(|p| {
+                let PartOf { item, index, count } = p.of;
+                (item, index, count, p.tests, p.estimate.as_secs())
+            })
+            .collect()
+    }
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| (*n).to_owned()).collect()
+    }
+
+    #[test]
+    fn one_lane_runs_every_item_whole_longest_first() {
+        assert_eq!(
+            plan(&[&[20], &[300, 200], &[50]], 1),
+            [
+                (1, 0, 1, names(&["1.0", "1.1"]), 500),
+                (2, 0, 1, names(&["2.0"]), 50),
+                (0, 0, 1, names(&["0.0"]), 20),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_item_longer_than_a_lanes_share_is_split_between_neighbours() {
+        // 480 s on 4 lanes: 120 s each.
+        assert_eq!(
+            plan(&[&[60, 60, 60, 60, 60, 60], &[120]], 4),
+            [
+                (0, 0, 3, names(&["0.0", "0.1"]), 120),
+                (0, 1, 3, names(&["0.2", "0.3"]), 120),
+                (0, 2, 3, names(&["0.4", "0.5"]), 120),
+                (1, 0, 1, names(&["1.0"]), 120),
+            ]
+        );
+    }
+
+    #[test]
+    fn no_part_is_planned_shorter_than_worth_a_device() {
+        // Just over a minute would be two halves; twice that is two parts, not four.
+        assert_eq!(plan(&[&[31, 31]], 4).len(), 1);
+        assert_eq!(plan(&[&[30, 30, 30, 30]], 4).len(), 2);
+        // One test cannot be split, however long.
+        assert_eq!(plan(&[&[600]], 4).len(), 1);
+    }
+
+    #[test]
+    fn the_parts_of_an_item_have_all_its_tests_once_and_in_order() {
+        let uneven: &[u64] = &[5, 200, 3, 3, 90, 1, 70, 44, 0, 130, 12];
+        let long_first: &[u64] = &[400, 50, 50];
+        let all = [uneven, long_first, &[10], &[]];
+        for lanes in 1..8 {
+            let mut parts = split(items(&all), lanes);
+            parts.sort_by_key(|p| (p.of.item, p.of.index));
+            for (item, tests) in items(&all).into_iter().enumerate() {
+                let of_item: Vec<_> = parts.iter().filter(|p| p.of.item == item).collect();
+                for (n, p) in of_item.iter().enumerate() {
+                    assert_eq!((p.of.index, p.of.count), (n, of_item.len()));
+                    assert!(!p.tests.is_empty() || tests.is_empty());
+                }
+                let ran: Vec<&String> = of_item.iter().flat_map(|p| &p.tests).collect();
+                let expected: Vec<&String> = tests.iter().map(|t| &t.0).collect();
+                assert_eq!(ran, expected, "{lanes} lanes");
+            }
+        }
     }
 
     #[test]

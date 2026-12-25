@@ -90,7 +90,7 @@ pub enum Action<I> {
 
 /// How an action ended.
 #[derive(Debug)]
-pub enum Done<O> {
+pub enum Done<I, O> {
     Taken(LaneId),
     /// Not an end: the lane's `Take` goes on, but it waits for a device now and not for a
     /// slot, so the next lane may queue.
@@ -101,6 +101,9 @@ pub enum Done<O> {
     /// An item ran; `None` when it has no result (yet): a stop signal ended it midway,
     /// or it is a part of something whose other parts are not done.
     Ran(LaneId, Option<O>),
+    /// What ran was not work itself but found some: these items join the lane's queue, in
+    /// this order, before anything else in it.
+    Found(LaneId, Vec<I>),
     Released(LaneId),
     /// The action failed. A lane that fails while taking a slot or leasing holds
     /// nothing afterwards; one that fails running an item still holds its device.
@@ -113,7 +116,7 @@ pub trait Executor {
     /// Starts an action; it must not wait for it to end.
     fn start(&mut self, action: Action<Self::Item>);
     /// Waits for the next action to end.
-    fn wait(&mut self) -> Done<Self::Output>;
+    fn wait(&mut self) -> Done<Self::Item, Self::Output>;
     /// True after a stop signal: no new item starts.
     fn stopped(&self) -> bool;
     /// The scheduler is about to run `item` on `lane`; `queue` is its kind's queue before
@@ -299,6 +302,13 @@ pub fn drive<E: Executor>(
                 done.extend(output);
                 d.next_item(lane);
             }
+            Done::Found(lane, items) => {
+                let queue = d.queues.entry(d.order[lane].clone()).or_default();
+                for item in items.into_iter().rev() {
+                    queue.push_front(item);
+                }
+                d.next_item(lane);
+            }
             Done::Released(lane) => d.end(lane, now),
             Done::Failed(lane, error) => {
                 errors.push((d.order[lane].clone(), error));
@@ -428,7 +438,7 @@ pub struct Virtual<I> {
     boot: Duration,
     duration: Box<dyn Fn(&I) -> Duration>,
     /// (time, sequence, event): the earliest first, ties in the order they came.
-    pending: Vec<(Duration, u64, Done<I>)>,
+    pending: Vec<(Duration, u64, Done<I, I>)>,
     seq: u64,
 }
 
@@ -450,7 +460,7 @@ impl<I> Virtual<I> {
         }
     }
 
-    fn at(&mut self, after: Duration, event: Done<I>) {
+    fn at(&mut self, after: Duration, event: Done<I, I>) {
         self.seq += 1;
         self.pending
             .push((self.clock.now() + after, self.seq, event));
@@ -490,7 +500,7 @@ impl<I: Clone> Executor for Virtual<I> {
         }
     }
 
-    fn wait(&mut self) -> Done<I> {
+    fn wait(&mut self) -> Done<I, I> {
         let next = self
             .pending
             .iter()
@@ -593,7 +603,7 @@ mod tests {
                     a => self.0.start(a),
                 }
             }
-            fn wait(&mut self) -> Done<u64> {
+            fn wait(&mut self) -> Done<u64, u64> {
                 self.0.wait()
             }
             fn stopped(&self) -> bool {
@@ -634,7 +644,7 @@ mod tests {
                 a => self.inner.start(a),
             }
         }
-        fn wait(&mut self) -> Done<u64> {
+        fn wait(&mut self) -> Done<u64, u64> {
             self.inner.wait()
         }
         fn stopped(&self) -> bool {
@@ -681,6 +691,72 @@ mod tests {
         assert_eq!(outcome.done, [5, 5, 7]);
         assert_eq!(outcome.timeline.lanes[2].granted, Some(secs(0)));
         assert_eq!(outcome.timeline.lanes[0].granted, Some(secs(100)));
+    }
+
+    /// Running the item 0 takes 3 s and finds the items 5 and 4.
+    struct Finds(Virtual<u64>);
+
+    impl Executor for Finds {
+        type Item = u64;
+        type Output = u64;
+        fn start(&mut self, action: Action<u64>) {
+            match action {
+                Action::Run(lane, 0) => self.0.at(secs(3), Done::Found(lane, vec![5, 4])),
+                a => self.0.start(a),
+            }
+        }
+        fn wait(&mut self) -> Done<u64, u64> {
+            self.0.wait()
+        }
+        fn stopped(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_lane_runs_the_items_it_found_before_the_rest_of_its_queue() {
+        let clock = VirtualClock::default();
+        let mut exec = Finds(Virtual::new(clock.clone(), 1, secs(2), |s| secs(*s)));
+        let lanes = Lanes {
+            order: vec!["default".into()],
+            queues: BTreeMap::from([("default".to_owned(), VecDeque::from([0, 7]))]),
+        };
+        let outcome = drive(lanes, &mut exec, &clock);
+        assert_eq!(outcome.done, [5, 4, 7], "finding them is no result");
+        assert!(outcome.left.is_empty() && outcome.errors.is_empty());
+        // Boot 2, find 3, then the items.
+        assert_eq!(outcome.timeline.lanes[0].ended, Some(secs(2 + 3 + 16)));
+        assert_eq!(outcome.timeline.items.len(), 3);
+    }
+
+    #[test]
+    fn a_lane_that_found_nothing_ends() {
+        struct FindsNothing(Finds);
+        impl Executor for FindsNothing {
+            type Item = u64;
+            type Output = u64;
+            fn start(&mut self, action: Action<u64>) {
+                match action {
+                    Action::Run(lane, 0) => self.0.0.at(secs(3), Done::Found(lane, vec![])),
+                    a => self.0.start(a),
+                }
+            }
+            fn wait(&mut self) -> Done<u64, u64> {
+                self.0.wait()
+            }
+            fn stopped(&self) -> bool {
+                false
+            }
+        }
+        let clock = VirtualClock::default();
+        let virt = Virtual::new(clock.clone(), 1, secs(0), |s| secs(*s));
+        let lanes = Lanes {
+            order: vec!["default".into()],
+            queues: BTreeMap::from([("default".to_owned(), VecDeque::from([0]))]),
+        };
+        let outcome = drive(lanes, &mut FindsNothing(Finds(virt)), &clock);
+        assert!(outcome.done.is_empty() && outcome.left.is_empty());
+        assert_eq!(outcome.timeline.lanes[0].ended, Some(secs(3)));
     }
 
     #[test]
