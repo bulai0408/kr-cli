@@ -496,9 +496,9 @@ fn pool_lease_waits_for_the_selected_device_and_queue_names_it() {
                 .unwrap(),
         );
         wait_until(|| {
-            std::fs::read_to_string(&stderr_path)
-                .unwrap()
-                .contains("current-owner")
+            // Stderr is unbuffered, so a notice arrives in pieces: wait for the whole line.
+            let text = std::fs::read_to_string(&stderr_path).unwrap();
+            text.contains("current-owner") && text.ends_with('\n')
         });
         assert!(
             !root.join("selected").exists(),
@@ -798,7 +798,10 @@ fn a_wait_for_a_kind_is_announced_shown_and_recorded_apart_from_the_boot() {
     let mut owner = repo.spawn_lease(IPAD_1, "2", "owner", &["--kind", "iPad"]);
     wait_until(|| repo.ready("owner"));
     let mut waiter = repo.spawn_lease(IPAD_1, "2", "waiter", &["--kind", "iPad"]);
-    wait_until(|| repo.log("waiter").contains("waiting for a `iPad`"));
+    wait_until(|| {
+        let log = repo.log("waiter");
+        log.contains("waiting for a `iPad`") && log.ends_with('\n')
+    });
     let log = repo.log("waiter");
     assert!(log.contains("Krill-Verify-iPad-1 by owner"), "{log}");
 
