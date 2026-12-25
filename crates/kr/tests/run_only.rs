@@ -948,6 +948,10 @@ fn given_products(s: &Sample) -> (PathBuf, PathBuf) {
     // Not recorded: the executables.
     std::fs::create_dir_all(dir.join("Debug-iphonesimulator/KrSampleUITests-Runner.app")).unwrap();
     std::fs::write(app(&dir), "built once").unwrap();
+    // As an XCFramework that is linked and not embedded: only dyld is told of it.
+    let extra = dir.join("Debug-iphonesimulator/Extra.framework");
+    std::fs::create_dir(&extra).unwrap();
+    std::fs::write(extra.join("Extra"), "built once").unwrap();
     let file = dir.join("KrSample_iphonesimulator27.1-arm64-x86_64.xctestrun");
     (dir, file)
 }
@@ -1047,7 +1051,14 @@ const REBUILT: Change = |dir| std::fs::write(app(dir), "built twice").unwrap();
 
 #[test]
 fn products_that_change_while_a_part_runs_fail_it_and_the_ones_after_it() {
-    let ways: [(Change, &str); 2] = [
+    let ways: [(Change, &str); 3] = [
+        (
+            |dir| {
+                let extra = dir.join("Debug-iphonesimulator/Extra.framework/Extra");
+                std::fs::write(extra, "built twice").unwrap();
+            },
+            "Extra.framework/Extra was written again",
+        ),
         (REBUILT, "KrSample.app/KrSample was written again"),
         (|dir| std::fs::remove_dir_all(dir).unwrap(), "cannot read /"),
     ];
@@ -1197,6 +1208,20 @@ fn given_products_need_no_scheme_and_are_checked_for_isolation() {
         "{}",
         ran.out
     );
+}
+
+#[test]
+fn an_xctestrun_that_is_none_inside_is_a_bad_argument() {
+    let s = Sample::new();
+    let file = s.home.path().join("repo/broken.xctestrun");
+    let empty = r#"<plist version="1.0"><dict/></plist>"#;
+    for content in ["not a property list", empty] {
+        std::fs::write(&file, content).unwrap();
+        let args = ["run", "--only", LAUNCH, "--xctestrun", "broken.xctestrun"];
+        let ran = s.kr(&[], &args);
+        assert_eq!(ran.code, Some(2), "{}{}", ran.out, ran.err);
+        assert!(ran.err.contains("is no .xctestrun file"), "{}", ran.err);
+    }
 }
 
 #[test]

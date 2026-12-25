@@ -14,7 +14,7 @@ use kr_events::{Event, EventKind};
 use kr_run::Final;
 use kr_run::parts::{PartEnd, PartOf, split, unaccounted};
 use kr_sim::{Simctl, existing_and_planned};
-use kr_xcode::{Enumeration, selects};
+use kr_xcode::{Enumeration, XcTestRun, selects};
 use serde_json::json;
 
 use super::{ItemResult, Part, Shared, WorkItem, XctestRun, end_part, ensure_products, evidence};
@@ -126,8 +126,9 @@ impl NamedArgs {
             }
         };
         if let Some(file) = &self.xctestrun {
-            let is = file.extension().is_some_and(|x| x == "xctestrun");
-            if !is || !cwd.join(file).is_file() {
+            let is = file.extension().is_some_and(|x| x == "xctestrun")
+                && XcTestRun::read(&cwd.join(file)).is_ok_and(|run| !run.targets.is_empty());
+            if !is {
                 return Err(BadArguments(format!(
                     "{} is no .xctestrun file; `xcodebuild build-for-testing` leaves one in its Build/Products",
                     file.display()

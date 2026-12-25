@@ -120,14 +120,20 @@ Krill 该用 `--xctestrun`。让 kr 编出它的签名产物，要补下面这�
 
 - **项目负责产物对不对**：怎么签名、是否过期、缺不缺权限。`verify.sh` 仍在调用 kr 之前拒绝过期的构建，这段判断留着。
 - **kr 负责跑的是同一份产物**：
-  - 开始时算产物的内容指纹：`.xctestrun` 本身，加上它的 `DependentProductPaths` 等列出的全部文件，按相对路径和内容算，产物搬到别处指纹不变。写进 `identity.products_hash`；`input_hash` 为 null，因为 kr 不知道它是从什么编出来的。开始时缺文件，或正在被写，直接报错，不跑。
-  - 每份开始前核对文件大小和修改时间。对不上时再算一次内容：内容相同就不算变（什么都没改的增量构建也会重写文件）。内容变了或被删掉，这一份不跑，判 FAIL，写明「the test products changed during the run」和是哪个文件。kr 不替项目重编。这条是切份后才需要的：各份开始的时间不同，不核对就可能一半跑旧的、一半跑新的。
+  - **指纹盖住这份 `.xctestrun` 运行时可能用到的全部文件**：
+    - `.xctestrun` 本身和它列出的产物（`DependentProductPaths`、测试包、被测 App）；
+    - 它各组环境变量里 `DYLD_FRAMEWORK_PATH`、`DYLD_LIBRARY_PATH` 等 dyld 变量指到的、落在产物目录下的框架与动态库。Xcode 把整个产物目录设成搜索路径，测试和 App 先从那里加载，没嵌进 App 的框架也不会列在产物里。协调者真跑出过一次：中途换掉这样一个框架，两份都通过，指纹没变。
+    - 符号链接按指向的内容算。
+    - 只有编译才用的（`.swiftmodule`、`.o`、`.a`、dSYM）不算，系统和 Xcode 自带的路径也不算。
+  - 按相对路径和内容算，产物搬到别处指纹不变。写进 `identity.products_hash`；`input_hash` 为 null，因为 kr 不知道它是从什么编出来的。开始时缺文件，或正在被写，直接报错，不跑。
+  - 每份开始前核对每个文件的大小、修改时间和 `ctime`。对不上的才重算内容：内容相同就不算变（什么都没改的增量构建也会重写文件）。内容变了、被删掉或多出一个，这一份不跑，判 FAIL，写明「the test products changed during the run」和内容真变了的那个文件。kr 不替项目重编。这条是切份后才需要的：各份开始的时间不同，不核对就可能一半跑旧的、一半跑新的。
   - 每份的 `xcodebuild` 一退出就再核对一次，在写结论之前。跑的过程中内容变了或被删掉，这一份判 FAIL，它里面的测试都通过也一样：kr 分不清它跑的是不是开始时那份，就不能算证明过。写明「the test products changed while this part ran」和是哪个文件。
     - 只作废这一份。已经跑完并核对过的份不受影响，没开始的照上一条不跑。
+    - 已知限制：一份跑的过程中改了又改回原样，核对不出来。kr 只在跑之前和跑完后各看一次。
     - 它不是测试失败：测试的结果照 `xcodebuild` 报的记，那一项另带 `products_changed`（发生了什么），和 `kr_error` 一样不进任何统计，单条测试的耗时也不用它。核对结果存进 `verdict.json`，`kr rejudge` 不会把它重新判成通过。
   - `[isolation]` 的检查照做。
 - 输出里写明用的是哪个 `.xctestrun`，不说「build cached」；`--json` 与 `result.json` 的 `build` 里有 `xctestrun` 和 `products_hash`。
-- 这时 `.kr.toml` 不必有 `[project].scheme`。`--xctestrun` 不和 `--remote`、`--device` 一起用；文件不存在或不是 `.xctestrun` 是参数错误，退出 2。
+- 这时 `.kr.toml` 不必有 `[project].scheme`。`--xctestrun` 不和 `--remote`、`--device` 一起用；文件不存在、扩展名不对，或内容不是带测试目标的 plist，是参数错误，退出 2。
 
 **`TEST_RUNNER_KRILL_REPO` 不用改 kr。** `man xcodebuild` 规定 `TEST_RUNNER_<VAR>` 会去掉前缀传给测试进程，kr 拉起 `xcodebuild` 时继承自己的环境，所以在 `kr run` 前面设上就行。写进 `kr skill`，并加一条测试钉住。`--remote` 不传环境变量，这一点也写明。
 

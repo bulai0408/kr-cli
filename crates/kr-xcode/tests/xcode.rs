@@ -116,6 +116,38 @@ fn xctestrun_lists_test_targets_with_resolved_paths() {
 }
 
 #[test]
+fn an_xctestrun_says_where_its_tests_load_from() {
+    let recorded = fixture("xcode/products/KrSample_iphonesimulator27.1-arm64-x86_64.xctestrun");
+    // Of the frameworks of the platform and of the simulator, nothing.
+    assert_eq!(
+        XcTestRun::read(&recorded).unwrap().searched,
+        [
+            PathBuf::from("Debug-iphonesimulator"),
+            PathBuf::from(
+                "Debug-iphonesimulator/KrSample.app/Frameworks/libXCTestBundleInject.dylib"
+            ),
+        ]
+    );
+    // By its own path, in another variable; for the app under test, which has its own.
+    let dir = tempfile::tempdir().unwrap();
+    let text = std::fs::read_to_string(&recorded).unwrap();
+    for of in [
+        "TestingEnvironmentVariables",
+        "UITargetAppEnvironmentVariables",
+    ] {
+        let own = format!("{}/Mine:/usr/lib:relative", dir.path().display());
+        let variable = format!("<key>DYLD_FALLBACK_LIBRARY_PATH</key><string>{own}</string>");
+        let (before, after) = text.split_once(&format!("<key>{of}</key>")).unwrap();
+        let after = after.replacen("<dict>", &format!("<dict>{variable}"), 1);
+        let file = dir.path().join("Changed.xctestrun");
+        std::fs::write(&file, format!("{before}<key>{of}</key>{after}")).unwrap();
+        let searched = XcTestRun::read(&file).unwrap().searched;
+        assert_eq!(searched.len(), 3, "{of}: {searched:?}");
+        assert_eq!(searched[2], PathBuf::from("Mine"));
+    }
+}
+
+#[test]
 fn symbols_answer_whether_a_filter_names_real_tests() {
     let mut symbols = TestSymbols::default();
     symbols.add(

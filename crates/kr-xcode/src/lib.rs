@@ -191,6 +191,9 @@ pub struct TestTarget {
 pub struct XcTestRun {
     pub path: PathBuf,
     pub targets: Vec<TestTarget>,
+    /// Where dyld is told to look first (`DYLD_FRAMEWORK_PATH` and the like), as far as it
+    /// is in the products dir: directories, and files to insert. Relative to it.
+    pub searched: Vec<PathBuf>,
 }
 
 impl XcTestRun {
@@ -248,14 +251,17 @@ impl XcTestRun {
         };
         let mut targets: Vec<TestTarget> = entries.iter().filter_map(target).collect();
         targets.sort_by(|a, b| a.name.cmp(&b.name));
+        let dir = path.parent().unwrap_or(Path::new(""));
+        let searched: BTreeSet<PathBuf> = entries.iter().flat_map(|e| searched(e, dir)).collect();
         Ok(Self {
             path: path.to_owned(),
             targets,
+            searched: searched.into_iter().collect(),
         })
     }
 
-    /// What running the tests uses of the products directory, without what is inside
-    /// something else of it.
+    /// The products the file lists, relative to its directory, without what is inside
+    /// another one. What the tests load besides is in [`XcTestRun::searched`].
     pub fn products(&self) -> Vec<&Path> {
         let all: BTreeSet<&Path> = self
             .targets
@@ -272,10 +278,45 @@ impl XcTestRun {
     }
 }
 
+/// A path of an entry relative to the products dir.
+fn resolve(path: &str) -> PathBuf {
+    PathBuf::from(path.trim_start_matches("__TESTROOT__/"))
+}
+
+/// What the `DYLD_…` variables of an entry name in the products dir `dir`, whichever process
+/// they are for. The system's and Xcode's own (`__PLATFORMS__`) are not among them.
+fn searched(entry: &plist::Dictionary, dir: &Path) -> Vec<PathBuf> {
+    let host = entry.get("TestHostPath").and_then(|v| v.as_string());
+    let host = host.map(resolve).unwrap_or_default();
+    let own = |path: &str| -> Option<PathBuf> {
+        if let Some(rest) = path.strip_prefix("__TESTROOT__") {
+            return Some(rest.trim_start_matches('/').into());
+        }
+        if let Some(rest) = path.strip_prefix("__TESTHOST__") {
+            return Some(host.join(rest.trim_start_matches('/')));
+        }
+        let path = Path::new(path).strip_prefix(dir);
+        path.ok().filter(|_| dir.is_absolute()).map(Path::to_owned)
+    };
+    [
+        "EnvironmentVariables",
+        "TestingEnvironmentVariables",
+        "UITargetAppEnvironmentVariables",
+    ]
+    .iter()
+    .filter_map(|key| entry.get(key)?.as_dictionary())
+    .flatten()
+    // Also "__XPC_DYLD_FRAMEWORK_PATH", which Xcode hands on to XPC services.
+    .filter(|(name, _)| name.contains("DYLD_"))
+    .filter_map(|(_, value)| value.as_string())
+    .flat_map(|paths| paths.split(':'))
+    .filter_map(own)
+    .collect()
+}
+
 fn target(entry: &plist::Dictionary) -> Option<TestTarget> {
     let text = |k: &str| entry.get(k).and_then(|v| v.as_string()).map(str::to_owned);
     let name = text("BlueprintName")?;
-    let resolve = |p: &str| PathBuf::from(p.trim_start_matches("__TESTROOT__/"));
     let host = text("TestHostPath").map(|h| resolve(&h));
     let bundle_raw = text("TestBundlePath")?;
     let bundle = match (&host, bundle_raw.strip_prefix("__TESTHOST__/")) {
