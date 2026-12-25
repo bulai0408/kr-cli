@@ -10,7 +10,9 @@
 - stable 最新版，edition 2024。workspace：`crates/kr`（命令行入口）加按职责拆分的库 crate。
 - clap derive、figment、tracing、miette（配置错误）、anyhow（其余错误）、serde。依赖要有理由，优先成熟、维护活跃的 crate。
 - 测试先行。外部命令一律经过可替换的命令执行器；单元测试回放录制的真实输出（ADR 0008）。
-- 提交前：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test` 全部通过。
+- 提交前：`scripts/check.sh` 通过（依次跑 fmt、clippy、test）。它先经已安装的 kr 拿一个 `light` 名额；不要直接跑 `cargo test`、`cargo clippy`，kr 看不见它们，会继续往外放名额。
+- 只跑一部分：`scripts/check.sh test -p kr --test lock <用例名>`，`test` 后面的参数原样交给 `cargo test`；`fmt`、`clippy` 也能单独跑。
+- 起 kr 的测试先 `env_clear`，再给它自己的 `HOME` 和 `KR_STATE_DIR`：测试可能在 kr 的名额或模拟器租约里跑，外层的 `KR_*` 不能传进去。
 
 ## 命令行体验
 - 命令名、`--help`、错误信息、JSON 字段用英文；README 和 docs 用中文。

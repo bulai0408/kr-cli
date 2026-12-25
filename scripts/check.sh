@@ -1,0 +1,37 @@
+#!/bin/bash
+# 提交前的检查：
+#   scripts/check.sh                                  依次跑 fmt、clippy、test
+#   scripts/check.sh fmt | clippy | test              只跑一项
+#   scripts/check.sh test -p kr --test lock <用例名>  test 后面的参数原样交给 cargo test
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+case "${1-all} $#" in
+    "all "[01] | "fmt 1" | "clippy 1" | "test "*) ;;
+    *)
+        echo "usage: scripts/check.sh [fmt | clippy | test [cargo test arguments]]" >&2
+        exit 2
+        ;;
+esac
+
+# 编译和测试能占满机器：先经已安装的 kr 拿一个 light 名额，拿到后 kr 再起一遍这个脚本。
+# 外层已经拿着 light 时，kr 不再排队，直接跑。没有 kr 的机器（CI）也直接跑。
+if [[ -z "${CHECK_SH_QUEUED:-}" ]]; then
+    if command -v kr >/dev/null; then
+        export CHECK_SH_QUEUED=1
+        exec kr lock light --task "kr-cli check${*:+ $*}" -- "$BASH" scripts/check.sh "$@"
+    fi
+    echo "scripts/check.sh: kr is not on PATH, running without a light slot" >&2
+fi
+unset CHECK_SH_QUEUED
+
+run() {
+    echo "==> $*" >&2
+    "$@"
+}
+
+step=${1-all}
+[[ $# -eq 0 ]] || shift
+if [[ $step == all || $step == fmt ]]; then run cargo fmt --check; fi
+if [[ $step == all || $step == clippy ]]; then run cargo clippy --all-targets -- -D warnings; fi
+if [[ $step == all || $step == test ]]; then run cargo test "$@"; fi
