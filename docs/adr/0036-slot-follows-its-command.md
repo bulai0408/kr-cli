@@ -127,7 +127,7 @@
 
 **「外层是不是我」也看占用号**：`KR_HELD` 写成 `sim:1:<占用号>`，**和记录里的一样，并且这个名额此刻被占着**，就是我的外层，不再往上找祖先。带旧号的后台程序，在名额空着或已换人时必须排队，所以拿到名额后先写记录，再写事件。没有采用「看手里有没有继承来的锁」：Python 和 Node 起子进程时默认不传描述符，里层会等自己。它不防同一用户故意冒充。
 
-- **代价：每条 kr 命令第一次读 Swift 包时多花约 0.5 到 1 秒。** SwiftPM 缓存 `Package.swift` 的结果时把环境变量也算进去，只排除一张写死的名单（[`EnvironmentKey.swift`](https://github.com/swiftlang/swift-package-manager/blob/main/Sources/Basics/Environment/EnvironmentKey.swift)），所以占用号一变就要重新算一遍。实测 6 个小的本地包：`swift build` 0.6 秒变 1.1 秒，`xcodebuild` 1.4 秒变 2.3 秒。Swift 文件不重编，声明了输入输出的脚本阶段也不重跑。没有在有很多远程依赖的真实项目上量过，可能更久。0.1.10 里只有 `kr lock` 和 `kr pool lease` 的命令有 `KR_HELD`，只写名额的序号，多半和上次一样；`kr check`、`kr run`、`kr gate` 的编译根本没有它。所以都是新增的。要认出是哪一次占用，号就必须每次不同，所以接受它。
+- **代价：每条 kr 命令第一次读 Swift 包时多花约 0.5 到 2 秒。** SwiftPM 缓存 `Package.swift` 的结果时把环境变量也算进去，只排除一张写死的名单（[`EnvironmentKey.swift`](https://github.com/swiftlang/swift-package-manager/blob/main/Sources/Basics/Environment/EnvironmentKey.swift)），所以占用号一变就要重新算一遍。实测 6 个小的本地包：`swift build` 0.6 秒变 1.1 秒，`xcodebuild` 1.4 秒变 2.3 秒。Swift 文件不重编，声明了输入输出的脚本阶段也不重跑。在 Krill 上读 Features 的整个包图（`swift package show-dependencies`，带远程依赖，每种 5 次）：环境不变 0.35 到 0.49 秒，只换 `KR_HELD` 2.24 到 2.47 秒，只换 `TMPDIR` 2.30 到 2.90 秒，两个都换 2.20 到 3.02 秒。Krill 的包测试和 `verify.sh` 的编译本来就每次换一个新的 `TMPDIR`，这份缓存早就用不上，所以换号基本不多花；一条命令里连跑几个包、共用一个 `TMPDIR` 的，以后每多一个包可能多约 2 秒，这是推算。Krill 的 `xcodebuild` 没有单独量。0.1.10 里只有 `kr lock` 和 `kr pool lease` 的命令有 `KR_HELD`，只写名额的序号，多半和上次一样；`kr check`、`kr run`、`kr gate` 的编译根本没有它。所以都是新增的。要认出是哪一次占用，号就必须每次不同，所以接受它。
 
 **状态目录中途被删（#153）**：写记录、删记录、关机之前，先核对路径上的锁文件还是自己锁着的那个（设备号和 inode，同 `find_ticket`）。不是就都跳过，那已经是别人的。路径上什么都没有时，记录照样跳过，关机照做：没有别人在用，不关就再没人关。
 
