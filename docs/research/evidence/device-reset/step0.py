@@ -68,7 +68,8 @@ def claim(root):
 
 def over(root):
     """Whether no new job may start."""
-    return (root / "stop").exists() or time.time() > float((root / "deadline").read_text())
+    pause = root / "pause_at"
+    return (root / "stop").exists() or (pause.exists() and time.time() > float(pause.read_text())) or time.time() > float((root / "deadline").read_text())
 
 
 class Batch:
@@ -129,7 +130,10 @@ class Batch:
                 d.sim(*args)
             d.sim("pbcopy", u, text="left")
             got = d.read()
-            return all(got[k] != CLEAN[k] for k in CLEAN), None
+            # From 20:45 on `simctl pbcopy` returned 0 and wrote nothing on this Mac, also to a new device
+            # that was never reset. So the pasteboard only gets a note whether it was made dirty.
+            self.row["pasteboard_made"] = got["pasteboard"] == "left"
+            return all(got[k] != CLEAN[k] for k in CLEAN if k != "pasteboard"), None
         return True, None
 
     def do(self, job):
@@ -189,7 +193,8 @@ class Batch:
         """No test ran on a reset device: the same job once more, right after. Ends the lease."""
         self.write(row)
         folder = self.root / ("urgent" if job.get("again") else "jobs")
-        (folder / f"{job['id']}x.json").write_text(json.dumps(job | {"id": job["id"] + "x"}))
+        late = "zz-" if row.get("made") is False else ""  # a mess that did not come about is tried again at the end
+        (folder / f"{late}{job['id']}x.json").write_text(json.dumps(job | {"id": job["id"] + "x"}))
         return "end"
 
     def run(self):
