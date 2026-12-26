@@ -1,0 +1,30 @@
+{"ts": 1798272297.22, "phase": "first boot", "s": 45.1}
+{"ts": 1798272346.15, "phase": "first shutdown", "s": 3.7}
+{"ts": 1798272349.07, "phase": "boot", "s": 2.9, "since": 1798272346.15}
+{"ts": 1798272349.07, "phase": "idle begins"}
+{"ts": 1798272649.49, "phase": "idle ends"}
+{"ts": 1798272736.18, "phase": "test", "round": 0, "test": "PlayerControlLayerUITests/testTheControlsKeepTheirPlacesInLandscape", "exit": 0}
+{"ts": 1798272798.23, "phase": "test", "round": 0, "test": "SearchUITests/testMoviesAndLibraryMusicShareTheResults", "exit": 0}
+{"ts": 1798272801.68, "phase": "rest begins", "round": 0}
+{"ts": 1798272852.41, "phase": "rest ends", "round": 0}
+{"ts": 1798272909.25, "phase": "test", "round": 1, "test": "PlayerControlLayerUITests/testTheControlsKeepTheirPlacesInLandscape", "exit": 0}
+{"ts": 1798272953.25, "phase": "test", "round": 1, "test": "SearchUITests/testMoviesAndLibraryMusicShareTheResults", "exit": 0}
+{"ts": 1798272954.02, "phase": "rest begins", "round": 1}
+{"ts": 1798273004.62, "phase": "rest ends", "round": 1}
+{"ts": 1798273052.68, "phase": "test", "round": 2, "test": "PlayerControlLayerUITests/testTheControlsKeepTheirPlacesInLandscape", "exit": 0}
+{"ts": 1798273084.97, "phase": "test", "round": 2, "test": "SearchUITests/testMoviesAndLibraryMusicShareTheResults", "exit": 0}
+{"ts": 1798273085.92, "phase": "rest begins", "round": 2}
+{"ts": 1798273136.71, "phase": "rest ends", "round": 2}
+{"ts": 1798273174.82, "phase": "test", "round": 3, "test": "PlayerControlLayerUITests/testTheControlsKeepTheirPlacesInLandscape", "exit": 0}
+{"ts": 1798273202.62, "phase": "test", "round": 3, "test": "SearchUITests/testMoviesAndLibraryMusicShareTheResults", "exit": 0}
+{"ts": 1798273202.81, "phase": "rest begins", "round": 3}
+{"ts": 1798273253.59, "phase": "rest ends", "round": 3}
+{"ts": 1798273292.72, "phase": "test", "round": 4, "test": "PlayerControlLayerUITests/testTheControlsKeepTheirPlacesInLandscape", "exit": 0}
+{"ts": 1798273325.87, "phase": "test", "round": 4, "test": "SearchUITests/testMoviesAndLibraryMusicShareTheResults", "exit": 0}
+{"ts": 1798273326.34, "phase": "rest begins", "round": 4}
+{"ts": 1798273377.22, "phase": "rest ends", "round": 4}
+{"ts": 1798273429.25, "phase": "test", "round": 5, "test": "PlayerControlLayerUITests/testTheControlsKeepTheirPlacesInLandscape", "exit": 0}
+{"ts": 1798273476.38, "phase": "test", "round": 5, "test": "SearchUITests/testMoviesAndLibraryMusicShareTheResults", "exit": 0}
+{"ts": 1798273476.77, "phase": "rest begins", "round": 5}
+{"ts": 1798273527.99, "phase": "rest ends", "round": 5}
+{"ts": 1798273530.03, "phase": "shutdown", "s": 2.0}

@@ -1,0 +1,132 @@
+{
+ "boot_s": [
+  6.0,
+  15.0
+ ],
+ "shutdown_s": [
+  3.4,
+  5.3
+ ],
+ "simctl_reboot_s": 8.7,
+ "springboard_before": [
+  "Root/System/Library/CoreServices/SpringBoard.app/SpringBoard"
+ ],
+ "respring": "",
+ "respring_s": 4.0,
+ "springboard_after": [
+  "Root/System/Library/CoreServices/SpringBoard.app/SpringBoard"
+ ],
+ "springboard_label": [
+  "18802\t-15\tcom.apple.SpringBoard"
+ ],
+ "items": {
+  "app still running": {
+   "clean": [],
+   "put": [
+    "UIKitApplication:com.kami.krill"
+   ],
+   "later": [
+    "UIKitApplication:com.kami.krill"
+   ],
+   "reset_s": 0.99,
+   "reset": [],
+   "cold": []
+  },
+  "simctl spawn process": {
+   "clean": [],
+   "put": [
+    "log stream --level error"
+   ],
+   "later": [
+    "log stream --level error"
+   ],
+   "reset_s": 0.04,
+   "reset": [],
+   "cold": []
+  },
+  "status bar override": {
+   "clean": [
+    "============================="
+   ],
+   "put": [
+    "=============================",
+    "Time: 09:41",
+    "Battery State: 2, Battery Level: 7, Not Charging: 0"
+   ],
+   "later": [
+    "=============================",
+    "Time: 09:41",
+    "Battery State: 2, Battery Level: 7, Not Charging: 0"
+   ],
+   "reset_s": 0.58,
+   "reset": [
+    "============================="
+   ],
+   "cold": [
+    "============================="
+   ]
+  },
+  "appearance": {
+   "clean": "light",
+   "put": "dark",
+   "later": "dark",
+   "reset_s": 0.41,
+   "reset": "light",
+   "cold": "dark"
+  },
+  "increase contrast": {
+   "clean": "disabled",
+   "put": "enabled",
+   "later": "enabled",
+   "reset_s": 0.31,
+   "reset": "disabled",
+   "cold": "enabled"
+  },
+  "text size": {
+   "clean": "large",
+   "put": "accessibility-large",
+   "later": "accessibility-large",
+   "reset_s": 0.5,
+   "reset": "large",
+   "cold": "accessibility-large"
+  },
+  "pasteboard": {
+   "clean": "",
+   "put": "left by the task before",
+   "later": "left by the task before",
+   "reset_s": 0.52,
+   "reset": "",
+   "cold": "left by the task before"
+  },
+  "launchd environment": {
+   "clean": "",
+   "put": "1",
+   "later": "1",
+   "reset_s": 0.71,
+   "reset": "",
+   "cold": ""
+  },
+  "global defaults": {
+   "clean": "[exit 1] Error: Could not find key 'KrExpLeft' in domain 'kCFPreferencesAnyAppli",
+   "put": "1",
+   "later": "1",
+   "reset_s": 0.78,
+   "reset": "[exit 1] Error: Could not find key 'KrExpLeft' in domain 'kCFPreferencesAnyAppli",
+   "cold": "1"
+  },
+  "app defaults": {
+   "clean": "[exit 1] Error: Domain 'com.kami.krill' not found.",
+   "put": "1",
+   "later": "1",
+   "reset_s": 1.61,
+   "reset": "[exit 1] Error: Could not find key 'KrExpLeft' in domain 'com.kami.krill'.",
+   "cold": "1"
+  },
+  "installed app": {
+   "clean": true,
+   "put": true,
+   "later": true,
+   "cold": true
+  }
+ }
+}
