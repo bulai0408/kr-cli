@@ -1,0 +1,24 @@
+{"t": 1798272180.5, "step": "boot", "s": 8.0}
+{"t": 1798272213.6, "step": "clean", "test": "testProbe", "exit": 0, "s": 33.1, "probe": {"alerts": [], "dark": 1, "keyboards": 0, "krill_state": 1, "orientation": 0, "springboard_frame": "(402.0, 874.0)"}}
+{"t": 1798272234.4, "step": "mess: landscape", "test": "testLeaveLandscape", "exit": 0, "s": 20.8}
+{"t": 1798272249.3, "step": "landscape, nothing done", "test": "testProbe", "exit": 0, "s": 14.9, "probe": {"alerts": [], "dark": 1, "keyboards": 0, "krill_state": 1, "orientation": 3, "springboard_frame": "(402.0, 874.0)"}}
+{"t": 1798272286.2, "step": "landscape, nothing done", "test": "testAWidePictureFillsTheWidthAndTheControlsKeepTheirPlaces", "exit": 65, "s": 36.9, "error": "-[KrillUITests_iOS.PlayerControlLayerUITests testAWidePictureFillsTheWidthAndTheControlsKeepTheirPlaces] : XCTAssertEqualWithAccuracy failed: (\"79.66666666666666\") is not equal to (\"0.0\") +/- (\"1.0\") "}
+{"t": 1798272312.8, "step": "mess: landscape", "test": "testLeaveLandscape", "exit": 0, "s": 26.6}
+{"t": 1798272319.9, "step": "cheap reset", "s": 6.3, "stop": ""}
+{"t": 1798272341.2, "step": "landscape, cheap reset", "test": "testProbe", "exit": 0, "s": 21.4, "probe": {"alerts": [], "dark": 1, "keyboards": 0, "krill_state": 1, "orientation": 0, "springboard_frame": "(402.0, 874.0)"}}
+{"t": 1798272363.9, "step": "mess: landscape", "test": "testLeaveLandscape", "exit": 0, "s": 22.6}
+{"t": 1798272371.9, "step": "shutdown and boot", "off_s": 4.2, "boot_s": 3.8}
+{"t": 1798272405.3, "step": "landscape, cold", "test": "testProbe", "exit": 0, "s": 33.4, "probe": {"alerts": [], "dark": 1, "keyboards": 0, "krill_state": 1, "orientation": 0, "springboard_frame": "(402.0, 874.0)"}}
+{"t": 1798272419.0, "step": "mess: alert", "test": "testLeaveAlert", "exit": 0, "s": 13.7}
+{"t": 1798272426.7, "step": "alert, nothing done", "test": "testProbe", "exit": 0, "s": 7.7, "probe": {"alerts": [], "dark": 1, "keyboards": 0, "krill_state": 4, "orientation": 0, "springboard_frame": "(402.0, 874.0)"}}
+{"t": 1798272445.9, "step": "alert, nothing done", "test": "WrongPasswordUITests", "exit": 0, "s": 19.3}
+{"t": 1798272457.4, "step": "mess: alert", "test": "testLeaveAlert", "exit": 0, "s": 11.5}
+{"t": 1798272458.7, "step": "cheap reset", "s": 1.0, "stop": ""}
+{"t": 1798272472.6, "step": "alert, cheap reset", "test": "testProbe", "exit": 0, "s": 13.9, "probe": {"alerts": [], "dark": 1, "keyboards": 0, "krill_state": 1, "orientation": 0, "springboard_frame": "(402.0, 874.0)"}}
+{"t": 1798272487.5, "step": "stopped midway with SIGTERM", "was_running": true, "ended_s": 0.0, "left": ["testmanagerd", "Fixture Stations -AppleLanguages (en)"]}
+{"t": 1798272493.7, "step": "SIGTERM, nothing done", "test": "testProbe", "exit": 0, "s": 6.2, "probe": {"alerts": [], "dark": 1, "keyboards": 0, "krill_state": 4, "orientation": 3, "springboard_frame": "(402.0, 874.0)"}}
+{"t": 1798272515.7, "step": "SIGTERM, nothing done", "test": "testAWidePictureFillsTheWidthAndTheControlsKeepTheirPlaces", "exit": 65, "s": 22.0, "error": "-[KrillUITests_iOS.PlayerControlLayerUITests testAWidePictureFillsTheWidthAndTheControlsKeepTheirPlaces] : XCTAssertEqualWithAccuracy failed: (\"79.66666666666666\") is not equal to (\"0.0\") +/- (\"1.0\") "}
+{"t": 1798272531.3, "step": "stopped midway with SIGKILL", "was_running": true, "ended_s": 0.0, "left": ["testmanagerd", "Fixture Stations -AppleLanguages (en)"]}
+{"t": 1798272538.1, "step": "SIGKILL, nothing done", "test": "testProbe", "exit": 0, "s": 6.8, "probe": {"alerts": [], "dark": 1, "keyboards": 0, "krill_state": 4, "orientation": 3, "springboard_frame": "(402.0, 874.0)"}}
+{"t": 1798272558.1, "step": "SIGKILL, nothing done", "test": "testAWidePictureFillsTheWidthAndTheControlsKeepTheirPlaces", "exit": 65, "s": 20.1, "error": "-[KrillUITests_iOS.PlayerControlLayerUITests testAWidePictureFillsTheWidthAndTheControlsKeepTheirPlaces] : XCTAssertEqualWithAccuracy failed: (\"79.66666666666666\") is not equal to (\"0.0\") +/- (\"1.0\") "}
+{"t": 1798272561.7, "step": "end"}
