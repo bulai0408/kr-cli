@@ -1,0 +1,6 @@
+20:00:41.330 Df SpringBoard[26555:3bc9aa1] FrontBoard:Process] Asked to bootstrap a new process for handle: [app<com.kami.krill((null))>:26132]
+20:00:42.677 Df SpringBoard[26555:3bc9aa1] FrontBoard:ProcessWorkspace] [app<com.kami.krill>:26132] Registered new scene: <FBWorkspaceScene: 0x12b431800; (FBSceneManager):sceneID:com.kami.krill-<uuid>> (fromRemnant = 1)
+20:00:42.682 Df SpringBoard[26555:3bc9de1] FrontBoard:ProcessScene] [0x12b431800:(FBSceneManager):sceneID:com.kami.krill-<uuid>] Sending scene reconnect.
+20:00:42.689 Df SpringBoard[26555:3bc9de1] FrontBoard:ProcessWorkspace] [app<com.kami.krill>:26132] Workspace state did change: FV-Focal[100] --> FG-Active[90] (assertion acquired).
+20:00:43.351 Df CoreSimulatorBridge[18337:3bc5919] FrontBoard:Common] FBSSystemAppProxy: Sending request to terminate application com.kami.krill
+20:00:43.357 E  CoreSimulatorBridge[18337:3bca269] FrontBoard:Common] FBSSystemAppProxy: Error reported for termination request: <NSError: 0x1067488a0; domain: NSPOSIXErrorDomain; code: 64 ("host down"); "The request to terminate "com.kami.krill" failed. The system shell (SpringBoard:23513) probably crashed
