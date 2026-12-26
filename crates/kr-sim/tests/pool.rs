@@ -200,7 +200,9 @@ fn a_lease_boots_the_first_free_device_and_shuts_it_down_on_release() {
     let lease = lease(&simctl, &locks, &pool, "ratings").unwrap();
     assert_eq!((lease.name(), lease.udid()), ("Krill-Verify-1", KRILL_1));
     assert_eq!(locks.holder(KRILL_1).unwrap().task, "ratings");
-    lease.release().unwrap();
+    let released = lease.release();
+    released.shutdown.unwrap();
+    released.freed.unwrap();
 
     assert!(locks.holder(KRILL_1).is_none());
     assert_eq!(
@@ -258,8 +260,41 @@ fn a_device_left_booted_by_a_crashed_holder_is_shut_down_before_reuse() {
     ]);
     let simctl = Simctl::new(&runner, None);
     let lease = lease(&simctl, &locks, &pool, "x").unwrap();
-    lease.release().unwrap();
+    let released = lease.release();
+    released.shutdown.unwrap();
+    released.freed.unwrap();
     assert_eq!(runner.calls().len(), 3);
+}
+
+/// Whatever goes wrong with one half of giving a device back, the other half is done.
+#[test]
+fn a_device_is_shut_down_and_freed_as_far_as_each_is_possible() {
+    let dir = tempfile::tempdir().unwrap();
+    let locks = DeviceLocks::new(dir.path());
+    let pool = plan(&krill(2), &runtimes(), &devices()).unwrap();
+    let down = || rec_for("simctl/shutdown.json", RECORDED_UDID, KRILL_1);
+    let boot = || rec_for("simctl/bootstatus.json", RECORDED_UDID, KRILL_1);
+    let mut stuck = down();
+    (stuck.status, stuck.stderr) = (Some(1), "cannot shut down".into());
+    let runner = ReplayRunner::new(vec![down(), boot(), stuck, down(), boot(), down()]);
+    let simctl = Simctl::new(&runner, None);
+
+    let released = lease(&simctl, &locks, &pool, "a").unwrap().release();
+    assert!(released.shutdown.is_err() && released.freed.is_ok());
+    assert!(locks.is_free(KRILL_1));
+
+    let lease = lease(&simctl, &locks, &pool, "b").unwrap();
+    let mut command = std::process::Command::new("sleep");
+    let grace = std::time::Duration::from_secs(5);
+    let using = std::slice::from_ref(lease.lock());
+    let child =
+        kr_process::OwnChild::spawn(&kr_process::Machine, command.arg("30"), using, grace).unwrap();
+    let released = lease.release();
+    assert!(released.shutdown.is_ok() && released.freed.is_err());
+    assert_eq!(locks.holder(KRILL_1).unwrap().task, "b");
+    drop(child);
+    assert!(locks.is_free(KRILL_1));
+    assert_eq!(runner.calls().len(), 6, "and it is shut down once only");
 }
 
 #[test]

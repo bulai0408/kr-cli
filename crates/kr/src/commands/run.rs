@@ -21,13 +21,14 @@ use kr_config::{
 };
 use kr_events::{Event, EventKind, RunId};
 use kr_exec::{Command, Output, Runner};
+use kr_process::{Lock, Uncollected};
 use kr_resource::Resource;
 use kr_run::decision::{Affects, Decision};
 use kr_run::parts::{ItemEnd, OpenItems, PartEnd, PartOf, unaccounted};
 use kr_run::rejudge::{self, Saved};
 use kr_run::schedule::{self, Action, Done, Executor, LaneId, Order, WallClock};
 use kr_run::{Attempt, Final, Verdict, judge, longest_first};
-use kr_sim::{DeviceLocks, Lease, PoolDevice, Simctl};
+use kr_sim::{DeviceLocks, PoolDevice, Simctl};
 use kr_xcode::{Enumeration, Xcodebuild, only_testing_id, parse_test_results, results_command};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -38,7 +39,9 @@ use super::decide;
 use super::human_duration;
 use super::quarantine::Quarantine;
 use super::remote;
-use crate::lease::{Granted, Request, Unneeded};
+use crate::lease::{Granted, Leased, Request, Unneeded};
+use crate::output::warn;
+use crate::slots::End;
 use crate::{Ctx, Loaded, slots};
 
 #[derive(Debug, Args)]
@@ -887,14 +890,11 @@ fn execute_run(
             &todo,
             runner.as_ref(),
             developer_dir.as_deref(),
+            &taken.slot,
             &mut steps,
         );
-        slots::give_back(
-            loaded,
-            run_id,
-            taken,
-            Some(if matches!(result, Ok(true)) { 0 } else { 1 }),
-        )?;
+        let end = End::ok(matches!(result, Ok(true)));
+        slots::give_back(ctx, loaded, run_id, taken, None, end)?;
         built = result?;
     }
     if built {
@@ -1459,36 +1459,82 @@ fn run_on_device(
         None => format!("run on {}", device.name),
     };
     let taken = slots::take_device(s.ctx, s.loaded, s.runner, s.run_id, udid, &task)?;
+    let on = On {
+        name: &device.name,
+        udid,
+        locks: std::slice::from_ref(taken.slot.lock()),
+    };
+    let ok = run_all_on_device(s, on, work, results);
+    let end = match &ok {
+        Ok(ok) => End::ok(*ok),
+        Err(_) => End::exit(None),
+    };
+    // As for a lane: what it kept from running has failed already.
+    if let Err(e) = slots::give_back(s.ctx, s.loaded, s.run_id, taken, None, end) {
+        warn(format!("{e:#}"));
+    }
+    ok.map(|_| ())
+}
+
+/// Whether all passed.
+fn run_all_on_device(
+    s: &Shared<'_>,
+    device: On<'_>,
+    work: Vec<Work>,
+    results: &mut Vec<ItemResult>,
+) -> Result<bool> {
     let mut ok = true;
     let mut parts = Vec::new();
     for work in work {
         parts.extend(match work {
             Work::List(named) if kr_exec::stop_signal().is_none() && device_lost(s)?.is_none() => {
-                named::plan(s, &named, (&device.name, udid))?.0
+                named::plan(s, &named, device)?.0
             }
             other => other.parts(),
         });
     }
     for part in &parts {
+        let not_run = |why: String| {
+            let start = Start::Never(why);
+            let mut r = ItemResult::new(&part.item.name, part.item.kind, start);
+            r.device = Some(device.name.to_owned());
+            r.job = Some(part.item.job);
+            r
+        };
         let result = if kr_exec::stop_signal().is_some() {
             end_part(s, part, PartEnd::NotStarted)?
+        } else if let Err(why) = device.check() {
+            let r = not_run(format!("not run: {} cannot be used: {why}", device.name));
+            end_part(s, part, PartEnd::Done(r))?
         } else if let Some(why) = device_lost(s)? {
             let why = format!("{why}; the item did not start");
-            let start = Start::Never(why.clone());
-            let mut r = ItemResult::new(&part.item.name, part.item.kind, start);
-            r.device = Some(device.name.clone());
-            r.job = Some(part.item.job);
-            let r = r.unverified(why);
+            let r = not_run(why.clone()).unverified(why);
             end_part(s, part, PartEnd::Done(r))?
         } else {
-            run_part_or_fail(s, part, Some((&device.name, udid)))?
+            run_part_or_fail(s, part, Some(device))?
         };
         if let Some(r) = result {
             ok &= r.passed;
             results.push(r);
         }
     }
-    slots::give_back(s.loaded, s.run_id, taken, Some(if ok { 0 } else { 1 }))
+    Ok(ok)
+}
+
+/// Where a part runs, and what it uses there: the slot and, of a lane, its simulator. The
+/// commands of the part are started with these locks (ADR 0036).
+#[derive(Clone, Copy)]
+struct On<'a> {
+    name: &'a str,
+    udid: &'a str,
+    locks: &'a [Lock],
+}
+
+impl On<'_> {
+    /// Fails if something that ran there could not be ended: nothing more may run there.
+    fn check(&self) -> Result<(), Uncollected> {
+        self.locks.iter().try_for_each(Lock::check)
+    }
 }
 
 /// For a run on a real device: why the device cannot be reached now, or `None` if it
@@ -1587,30 +1633,39 @@ impl<'scope, 'env, 'data> RealLanes<'scope, 'env, 'data> {
 /// What a lane holds between its actions.
 #[derive(Default)]
 struct Held<'a> {
-    taken: Option<slots::Taken>,
+    /// Before the slot, as it goes back first, should this be dropped.
+    leased: Option<Leased<'a>>,
     /// Taken with the slot, not booted yet.
     device: Option<Granted>,
-    lease: Option<(Lease<'a>, Instant)>,
+    taken: Option<slots::Taken>,
     /// The items it is running or listing.
     items: Vec<String>,
+}
+
+impl<'a> Held<'a> {
+    /// What a lane that runs something has.
+    fn of_its_own(&self) -> (&Leased<'a>, &slots::Taken) {
+        let both = self.leased.as_ref().zip(self.taken.as_ref());
+        both.expect("a lane runs leased")
+    }
 }
 
 /// An action's end, with what the lane now holds.
 struct Report<'a> {
     done: Done<Work, ItemResult>,
-    taken: Option<slots::Taken>,
+    leased: Option<Leased<'a>>,
     /// Taken with the slot, not booted yet.
     device: Option<Granted>,
-    lease: Option<(Lease<'a>, Instant)>,
+    taken: Option<slots::Taken>,
 }
 
 impl<'a> Report<'a> {
     fn done(done: Done<Work, ItemResult>) -> Self {
         Self {
             done,
-            taken: None,
+            leased: None,
             device: None,
-            lease: None,
+            taken: None,
         }
     }
 }
@@ -1698,12 +1753,17 @@ impl<'scope, 'env, 'data> Executor for RealLanes<'scope, 'env, 'data> {
                 self.spawn(lane, move || boot(s, simctl, lane, taken, device));
             }
             Action::Run(lane, work) => {
-                let (lease, _) = self.held[lane].lease.as_ref().expect("a lane runs leased");
-                let (name, udid) = (lease.name().to_owned(), lease.udid().to_owned());
+                let (leased, taken) = self.held[lane].of_its_own();
+                let (name, udid) = (leased.name().to_owned(), leased.udid().to_owned());
+                let locks = [taken.slot.lock().clone(), leased.lock().clone()];
                 let items = work.clone().parts();
                 self.held[lane].items = items.into_iter().map(|p| p.item.name).collect();
                 self.spawn(lane, move || {
-                    let device = (name.as_str(), udid.as_str());
+                    let device = On {
+                        name: &name,
+                        udid: &udid,
+                        locks: &locks,
+                    };
                     let done = match &work {
                         Work::List(named) => {
                             named::plan(s, named, device).map(|(parts, lanes)| Done::Found {
@@ -1721,18 +1781,15 @@ impl<'scope, 'env, 'data> Executor for RealLanes<'scope, 'env, 'data> {
             }
             Action::Release(lane, ok) => {
                 let held = std::mem::take(&mut self.held[lane]);
-                let end = if ok { End::Done } else { End::Failed };
-                self.spawn(lane, move || Report::done(release(s, lane, held, end)));
+                let why = if ok { Why::Done } else { Why::Failed };
+                self.spawn(lane, move || Report::done(release(s, lane, held, why)));
             }
             Action::Yield(lane) => {
                 let held = std::mem::take(&mut self.held[lane]);
-                let device = held
-                    .lease
-                    .as_ref()
-                    .map(|(lease, _)| lease.udid().to_owned());
+                let device = held.leased.as_ref().map(|l| l.udid().to_owned());
                 self.yielding.extend(device.map(|udid| (lane, udid)));
                 self.spawn(lane, move || {
-                    Report::done(release(s, lane, held, End::Yielded))
+                    Report::done(release(s, lane, held, Why::Yielded))
                 });
             }
             Action::GiveBack(lane) => {
@@ -1741,7 +1798,8 @@ impl<'scope, 'env, 'data> Executor for RealLanes<'scope, 'env, 'data> {
                 let device = held.device.map_or(Ok(()), |device| {
                     device.give_back(s.loaded, s.run_id, &taken.task)
                 });
-                let back = slots::give_back(s.loaded, s.run_id, taken, Some(0));
+                let end = End::ok(true);
+                let back = slots::give_back(s.ctx, s.loaded, s.run_id, taken, None, end);
                 let done = match device.and(back) {
                     Ok(()) => Done::Released(lane),
                     Err(e) => Done::Failed(lane, e),
@@ -1774,8 +1832,8 @@ impl<'scope, 'env, 'data> Executor for RealLanes<'scope, 'env, 'data> {
         if report.device.is_some() {
             self.held[lane].device = report.device;
         }
-        if report.lease.is_some() {
-            self.held[lane].lease = report.lease;
+        if report.leased.is_some() {
+            self.held[lane].leased = report.leased;
         }
         report.done
     }
@@ -1788,8 +1846,14 @@ impl<'scope, 'env, 'data> Executor for RealLanes<'scope, 'env, 'data> {
         self.unneeded[lane].store(true, Ordering::Relaxed);
     }
 
+    fn check(&self, lane: LaneId) -> Result<()> {
+        let (leased, taken) = self.held[lane].of_its_own();
+        leased.lock().check()?;
+        Ok(taken.slot.lock().check()?)
+    }
+
     fn wanted(&mut self, lane: LaneId) -> bool {
-        let Some((lease, _)) = &self.held[lane].lease else {
+        let Some(leased) = &self.held[lane].leased else {
             return false;
         };
         let coming: Vec<String> = self.yielding.values().cloned().collect();
@@ -1797,7 +1861,7 @@ impl<'scope, 'env, 'data> Executor for RealLanes<'scope, 'env, 'data> {
         let look = || {
             let is_free = |udid: &str| self.locks.is_free(udid);
             let (sim, capacity) = (Resource::Sim, self.capacity);
-            let wanted = pool.is_wanted(sim, capacity, lease.udid(), &coming, is_free);
+            let wanted = pool.is_wanted(sim, capacity, leased.udid(), &coming, is_free);
             wanted.unwrap_or_else(|e| {
                 tracing::warn!("cannot tell whether anybody waits for a simulator: {e:#}");
                 false
@@ -1855,25 +1919,22 @@ fn boot<'a>(
 ) -> Report<'a> {
     let leased = device.boot(s.loaded, s.run_id, simctl, &taken.task, taken.slot.index());
     match leased {
-        Ok(lease) => Report {
+        Ok(leased) => Report {
             done: Done::Leased(lane),
-            taken: Some(taken),
+            leased: Some(leased),
             device: None,
-            lease: Some((lease, Instant::now())),
+            taken: Some(taken),
         },
         Err(e) => {
-            let done = match slots::give_back(s.loaded, s.run_id, taken, None) {
-                Ok(()) => Done::Failed(lane, e),
-                Err(back) => Done::Failed(lane, back),
-            };
-            Report::done(done)
+            let back = slots::give_back(s.ctx, s.loaded, s.run_id, taken, None, End::exit(None));
+            Report::done(Done::Failed(lane, back.err().unwrap_or(e)))
         }
     }
 }
 
 /// Why a lane gives its device back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum End {
+enum Why {
     Done,
     Failed,
     /// Somebody else waits.
@@ -1881,32 +1942,13 @@ enum End {
 }
 
 /// Shuts the lane's device down and gives it and the slot back.
-fn release(s: &Shared<'_>, lane: LaneId, held: Held<'_>, end: End) -> Done<Work, ItemResult> {
-    let mut result = Ok(());
-    if let Some((lease, since)) = held.lease {
-        let (name, udid) = (lease.name().to_owned(), lease.udid().to_owned());
-        let released = lease.release();
-        result = s
-            .loaded
-            .events()
-            .append(&Event::now(
-                s.run_id,
-                s.loaded.project(),
-                EventKind::SimReleased,
-                json!({ "device": name, "udid": udid, "held_ms": since.elapsed().as_millis() as u64 }),
-            ))
-            .and(released);
-    }
-    if let Some(taken) = held.taken {
-        let code = i32::from(end == End::Failed);
-        let more = match end {
-            End::Yielded => json!({ "yielded": true }),
-            End::Done | End::Failed => json!({}),
-        };
-        let back = slots::give_back_with(s.loaded, s.run_id, taken, Some(code), more);
-        result = back.and(result);
-    }
-    match result {
+fn release(s: &Shared<'_>, lane: LaneId, held: Held<'_>, why: Why) -> Done<Work, ItemResult> {
+    let end = match why {
+        Why::Done | Why::Failed => End::ok(why == Why::Done),
+        Why::Yielded => End::ok(true).with("yielded", json!(true)),
+    };
+    let taken = held.taken.expect("a lane gives back a slot");
+    match slots::give_back(s.ctx, s.loaded, s.run_id, taken, held.leased, end) {
         Ok(()) => Done::Released(lane),
         Err(e) => Done::Failed(lane, e),
     }
@@ -2051,11 +2093,11 @@ impl Shared<'_> {
 fn run_part_or_fail(
     s: &Shared<'_>,
     part: &Part,
-    device: Option<(&str, &str)>,
+    device: Option<On<'_>>,
 ) -> Result<Option<ItemResult>> {
     let end = match run_part(s, part, device) {
         Ok(r) => PartEnd::Done(r),
-        Err(e) => end_on_error(s, part, device.map(|d| d.0), &e)?,
+        Err(e) => end_on_error(s, part, device.map(|d| d.name), &e)?,
     };
     end_part(s, part, end)
 }
@@ -2220,14 +2262,11 @@ fn ensure_products(s: &Shared<'_>, item: &WorkItem) -> Result<Option<String>, St
             &todo,
             s.runner,
             s.developer_dir,
+            &taken.slot,
             &mut steps,
         );
-        slots::give_back(
-            s.loaded,
-            s.run_id,
-            taken,
-            Some(if matches!(result, Ok(true)) { 0 } else { 1 }),
-        )?;
+        let end = End::ok(matches!(result, Ok(true)));
+        slots::give_back(s.ctx, s.loaded, s.run_id, taken, None, end)?;
         result
     })();
     let ok = matches!(built, Ok(true)) && present();
@@ -2261,7 +2300,7 @@ fn ensure_products(s: &Shared<'_>, item: &WorkItem) -> Result<Option<String>, St
 /// the whole item runs once more; if it passes then, the item counts as flaky. A solo
 /// rerun that failed with normal load measured before and after it already proves a
 /// persistent failure (ADR 0003).
-fn run_part(s: &Shared<'_>, part: &Part, device: Option<(&str, &str)>) -> Result<ItemResult> {
+fn run_part(s: &Shared<'_>, part: &Part, device: Option<On<'_>>) -> Result<ItemResult> {
     let started = Instant::now();
     let item = &part.item;
     let first = s.open_items.lock().unwrap().start(part.of);
@@ -2273,14 +2312,14 @@ fn run_part(s: &Shared<'_>, part: &Part, device: Option<(&str, &str)>) -> Result
             json!({
                 "item": item.name,
                 "kind": item.kind,
-                "device": device.map(|d| d.0),
+                "device": device.map(|d| d.name),
                 "concurrency": slots::concurrency(s.loaded),
             }),
         ))?;
     }
     if let Some(why) = &item.missing {
         let mut r = ItemResult::new(&item.name, item.kind, Start::Never(why.clone()));
-        r.device = device.map(|d| d.0.to_owned());
+        r.device = device.map(|d| d.name.to_owned());
         r.log = Some(
             s.root
                 .join(evidence::run_dir(s.run_id))
@@ -2318,7 +2357,7 @@ fn run_part(s: &Shared<'_>, part: &Part, device: Option<(&str, &str)>) -> Result
                 if shared {
                     ""
                 } else {
-                    device.map(|d| d.1).unwrap_or("")
+                    device.map(|d| d.udid).unwrap_or("")
                 }
                 .into(),
             ),
@@ -2398,7 +2437,7 @@ fn run_part(s: &Shared<'_>, part: &Part, device: Option<(&str, &str)>) -> Result
     r.preparation = reports;
     if !steps.is_empty() {
         r.job = Some(item.job);
-        r.device = device.map(|d| d.0.to_owned());
+        r.device = device.map(|d| d.name.to_owned());
     }
     if let Some(why) = r.preparation.iter().find_map(|p| p.reason.clone()) {
         r.log = r.preparation.first().map(|p| p.log.clone());
@@ -2426,14 +2465,14 @@ fn run_part(s: &Shared<'_>, part: &Part, device: Option<(&str, &str)>) -> Result
     Ok(r)
 }
 
-fn run_part_tests(s: &Shared<'_>, part: &Part, device: Option<(&str, &str)>) -> Result<ItemResult> {
+fn run_part_tests(s: &Shared<'_>, part: &Part, device: Option<On<'_>>) -> Result<ItemResult> {
     let started = Instant::now();
     let item = &part.item;
     let rebuilt = match ensure_products(s, item) {
         Ok(note) => note,
         Err(why) => {
             let mut r = ItemResult::new(&item.name, item.kind, Start::Never(why));
-            r.device = device.map(|d| d.0.to_owned());
+            r.device = device.map(|d| d.name.to_owned());
             r.job = Some(item.job);
             r.duration_ms = started.elapsed().as_millis() as u64;
             return Ok(r);
@@ -2563,6 +2602,8 @@ struct XctestRun<'s, 'data> {
     cwd: PathBuf,
     xctestrun: PathBuf,
     destination: String,
+    /// What it uses there.
+    locks: Vec<Lock>,
     timeout: Duration,
 }
 
@@ -2570,7 +2611,7 @@ impl<'s, 'data> XctestRun<'s, 'data> {
     fn new(
         s: &'s Shared<'data>,
         job: &BuildJob,
-        device: Option<(&str, &str)>,
+        device: Option<On<'_>>,
         timeout: Duration,
     ) -> Result<Self> {
         // Paths relative to the job's directory keep command lines independent of where
@@ -2586,9 +2627,10 @@ impl<'s, 'data> XctestRun<'s, 'data> {
             cwd: s.root.join(&job.dir),
             xctestrun,
             destination: match device {
-                Some((_, udid)) => format!("id={udid}"),
+                Some(on) => format!("id={}", on.udid),
                 None => "platform=macOS".to_owned(),
             },
+            locks: device.map_or_else(Vec::new, |on| on.locks.to_vec()),
             timeout,
         })
     }
@@ -2597,6 +2639,15 @@ impl<'s, 'data> XctestRun<'s, 'data> {
         Xcodebuild::new("test-without-building")
             .xctestrun(&self.xctestrun)
             .destination(&self.destination)
+    }
+
+    /// Runs `xcodebuild` there.
+    fn run(&self, xcodebuild: Xcodebuild, log: &Path) -> Result<Output> {
+        let cmd = with_xcode(xcodebuild.command(), self.s.developer_dir)
+            .current_dir(&self.cwd)
+            .timeout(self.timeout)
+            .holding(&self.locks);
+        self.s.runner.run_logged(&cmd, log)
     }
 
     /// The tests `filters` select there, and how xcodebuild ended.
@@ -2610,14 +2661,8 @@ impl<'s, 'data> XctestRun<'s, 'data> {
                 "-test-enumeration-format",
                 "json",
             ])
-            .args(filters.iter().cloned())
-            .command();
-        let out = self.s.runner.run_logged(
-            &with_xcode(cmd, self.s.developer_dir)
-                .current_dir(&self.cwd)
-                .timeout(self.timeout),
-            log,
-        )?;
+            .args(filters.iter().cloned());
+        let out = self.run(cmd, log)?;
         // The whole log: the JSON of a big project is larger than the in-memory tail.
         let text = std::fs::read_to_string(log).unwrap_or_default();
         let enumeration = json_tail(&text)
@@ -2632,7 +2677,7 @@ impl<'s, 'data> XctestRun<'s, 'data> {
 fn run_part_once(
     s: &Shared<'_>,
     part: &Part,
-    device: Option<(&str, &str)>,
+    device: Option<On<'_>>,
     round: &str,
 ) -> Result<ItemResult> {
     let started = Instant::now();
@@ -2698,13 +2743,9 @@ fn run_part_once(
         let cmd = run
             .xcodebuild()
             .args(extra)
-            .args(["-resultBundlePath".to_owned(), bundle.display().to_string()])
-            .command();
-        let cmd = with_xcode(cmd, s.developer_dir)
-            .current_dir(cwd)
-            .timeout(item.timeout);
-        let run = || s.runner.run_logged(&cmd, &run_log(name));
-        let out = s.starting(&item.name, part.of, run)?;
+            .args(["-resultBundlePath".to_owned(), bundle.display().to_string()]);
+        let start = || run.run(cmd, &run_log(name));
+        let out = s.starting(&item.name, part.of, start)?;
         let changed = s.given.as_ref().and_then(|given| given.check().err());
         let read = s
             .runner
@@ -2833,7 +2874,7 @@ fn run_part_once(
         Start::Never(why.unwrap_or_else(|| "no test has a result".to_owned()))
     };
     let mut r = ItemResult::new(&item.name, item.kind, start);
-    r.device = device.map(|d| d.0.to_owned());
+    r.device = device.map(|d| d.name.to_owned());
     r.job = Some(item.job);
     r.notes = notes;
     r.persistent_failure = persistent_failure;

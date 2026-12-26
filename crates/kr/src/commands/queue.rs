@@ -6,7 +6,7 @@ use anyhow::Result;
 use clap::Args;
 use jiff::Timestamp;
 use kr_events::{Event, EventKind, EventLog};
-use kr_resource::hold::{Probe, SystemProbe, no_progress_for};
+use kr_resource::hold::no_progress_for;
 use kr_resource::{Holder, Resource, Status, estimate_waits};
 use serde_json::{Value, json};
 
@@ -141,9 +141,13 @@ fn alive(event: &Event) -> bool {
     else {
         return false;
     };
-    // SAFETY: signal 0 only tests existence/permission; it sends no signal.
-    (unsafe { libc::kill(pid, 0) == 0 })
-        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    // SAFETY: plain kill(2).
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "signal 0 only tests existence/permission; it sends no signal"
+    )]
+    let is_there = unsafe { libc::kill(pid, 0) == 0 };
+    is_there || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 /// Mean hold time of the last releases of `res` in the past 7 days.
@@ -204,12 +208,12 @@ fn view(status: &Status, avg: Option<Duration>, now: Timestamp) -> Value {
                 let limits = holder.limits.unwrap_or_default();
                 v["stall_after_seconds"] = json!(limits.stall_after_secs);
                 v["max_hold_seconds"] = json!(limits.max_hold_secs);
-                // Judged against a fresh sample: an orphan's record is only updated
-                // while someone waits, and a live holder writes at most every 5 s.
+                // Judged against a fresh sample: a holder writes at most every 5 s, and
+                // nobody writes the record of an orphan.
                 let still = holder.progress.as_ref().map(|p| {
                     let sample = holder
                         .child_pid
-                        .and_then(|pgid| SystemProbe.sample(pgid, Some(&p.sample)));
+                        .and_then(|pgid| kr_process::sample(pgid, Some(&p.sample)));
                     no_progress_for(p, sample.as_ref(), now, limits.min_cpu())
                 });
                 v["no_progress_seconds"] = json!(still.map(|d| d.as_secs()));
@@ -280,12 +284,14 @@ fn print_human(v: &Value) {
         };
         let stall = if h["suspected_stall"] == true {
             let limit = if h["stall_after_seconds"].is_null() {
-                "no stall limit".to_owned()
+                " (no stall limit)".to_owned()
+            } else if h["orphan"] == true {
+                String::new()
             } else {
-                format!("taken back at {}", secs(&h["stall_after_seconds"]))
+                format!(" (its kr ends it at {})", secs(&h["stall_after_seconds"]))
             };
             format!(
-                " · SUSPECTED STALL: no CPU progress for {} ({limit})",
+                " · SUSPECTED STALL: no CPU progress for {}{limit}",
                 secs(&h["no_progress_seconds"])
             )
         } else {

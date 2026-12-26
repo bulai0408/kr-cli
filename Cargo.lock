@@ -685,6 +685,7 @@ dependencies = [
  "kr-events",
  "kr-exec",
  "kr-machine",
+ "kr-process",
  "kr-remote",
  "kr-resource",
  "kr-run",
@@ -746,6 +747,7 @@ name = "kr-exec"
 version = "0.1.9"
 dependencies = [
  "anyhow",
+ "kr-process",
  "libc",
  "serde",
  "serde_json",
@@ -769,6 +771,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kr-process"
+version = "0.1.9"
+dependencies = [
+ "libc",
+ "serde",
+]
+
+[[package]]
 name = "kr-remote"
 version = "0.1.9"
 dependencies = [
@@ -785,6 +795,7 @@ version = "0.1.9"
 dependencies = [
  "anyhow",
  "jiff",
+ "kr-process",
  "libc",
  "serde",
  "serde_json",
@@ -813,6 +824,7 @@ dependencies = [
  "kr-config",
  "kr-exec",
  "kr-machine",
+ "kr-process",
  "serde",
  "serde_json",
  "tempfile",

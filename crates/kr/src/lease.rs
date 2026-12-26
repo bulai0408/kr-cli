@@ -4,13 +4,14 @@
 //! with its `sim` slot (ADR 0034).
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use jiff::Timestamp;
 use kr_events::{Event, EventKind, RunId};
+use kr_process::Lock;
 use kr_resource::Wants;
-use kr_sim::{DeviceLocks, HeldDevice, Lease, LeaseHolder, PoolDevice, Simctl};
+use kr_sim::{DeviceLocks, HeldDevice, Lease, LeaseHolder, PoolDevice, Released, Simctl};
 use serde_json::{Value, json};
 
 use crate::{Ctx, Loaded};
@@ -276,7 +277,7 @@ impl Granted {
         simctl: &'s Simctl<'s>,
         task: &str,
         slot: u32,
-    ) -> Result<Lease<'s>> {
+    ) -> Result<Leased<'s>> {
         let lease = self.held.boot(simctl)?;
         let mut fields = json!({
             "device": lease.name(), "udid": lease.udid(), "kind": self.kind, "task": task,
@@ -284,8 +285,8 @@ impl Granted {
             "device_wait_ms": self.waited.as_millis() as u64,
             "boot_ms": lease.boot().as_millis() as u64,
         });
-        if let Some(selection) = self.selection {
-            fields["selection"] = selection;
+        if let Some(selection) = &self.selection {
+            fields["selection"] = selection.clone();
         }
         loaded.events().append(&Event::now(
             run_id,
@@ -293,6 +294,42 @@ impl Granted {
             EventKind::SimLeased,
             fields,
         ))?;
-        Ok(lease)
+        Ok(Leased {
+            lease,
+            since: Instant::now(),
+            selection: self.selection,
+        })
+    }
+}
+
+/// A booted device of a task, until [`crate::slots::give_back`]. Dropping it shuts the device
+/// down and frees it.
+pub struct Leased<'a> {
+    lease: Lease<'a>,
+    since: Instant,
+    selection: Option<Value>,
+}
+
+impl Leased<'_> {
+    pub fn name(&self) -> &str {
+        self.lease.name()
+    }
+
+    pub fn udid(&self) -> &str {
+        self.lease.udid()
+    }
+
+    pub fn lock(&self) -> &Lock {
+        self.lease.lock()
+    }
+
+    /// Shuts the device down and frees it. Also returns what the `sim_released` event says
+    /// about it, and since when it was leased.
+    pub(crate) fn release(self) -> (Released, Value, Instant) {
+        let mut fields = json!({ "device": self.name(), "udid": self.udid() });
+        if let Some(selection) = self.selection {
+            fields["selection"] = selection;
+        }
+        (self.lease.release(), fields, self.since)
     }
 }

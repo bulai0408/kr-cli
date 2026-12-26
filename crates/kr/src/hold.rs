@@ -1,10 +1,10 @@
 //! Limits on holding a slot and taking it back (ADR 0030): which limits apply, the
-//! `slot_reclaimed` event, and what kr tells the user.
+//! `slot_reclaimed` event, and what kr tells the user. Only the kr that has the slot takes it
+//! back, from the command it started (ADR 0036).
 
 use std::time::Duration;
 
 use anyhow::Result;
-use kr_events::{Event, EventKind, RunId};
 use kr_resource::hold::{Limits, Over};
 use kr_resource::{Holder, Resource};
 use serde_json::{Value, json};
@@ -12,8 +12,6 @@ use serde_json::{Value, json};
 use crate::Loaded;
 use crate::commands::human_duration;
 
-/// How long the tree gets to exit after SIGTERM before SIGKILL.
-pub const GRACE: Duration = Duration::from_secs(5);
 /// Exit code of `kr lock` and `kr pool lease` when kr took the slot back.
 pub const EXIT_RECLAIMED: i32 = 124;
 /// `kr queue` calls a holder a suspected stall after this long without CPU progress, or
@@ -96,13 +94,12 @@ pub fn limits(loaded: &Loaded, res: Resource, flags: &Flags) -> Result<Limits> {
     })
 }
 
-/// Who took the slot back.
+/// kr ended its command because it went over a limit.
 #[derive(Debug, Clone, Copy)]
-pub enum By {
-    /// The kr that held the slot, from its own command.
-    Holder,
-    /// A waiter, from a command whose kr was gone.
-    Waiter,
+pub struct Reclaim {
+    pub over: Over,
+    /// How many the command had then.
+    pub processes: usize,
 }
 
 /// The fields of a `slot_reclaimed` event, also printed with `--json`.
@@ -110,9 +107,7 @@ pub fn fields(
     res: Resource,
     slot: u32,
     holder: &Holder,
-    over: &Over,
-    processes: usize,
-    by: By,
+    Reclaim { over, processes }: &Reclaim,
 ) -> Value {
     json!({
         "resource": res,
@@ -123,32 +118,20 @@ pub fn fields(
         "held_seconds": over.held.as_secs(),
         "no_progress_seconds": over.no_progress.as_secs(),
         "processes": processes,
-        "by": match by { By::Holder => "holder", By::Waiter => "waiter" },
+        // Always now. kr 0.1.9 and older also had "waiter".
+        "by": "holder",
         "pid": holder.pid,
         "child_pid": holder.child_pid,
     })
 }
 
-/// Records the event and tells the user.
-pub fn report(
-    ctx: &crate::Ctx,
-    loaded: &Loaded,
-    run_id: RunId,
-    fields: Value,
-    project: Option<&str>,
-) -> Result<()> {
-    loaded.events().append(&Event::now(
-        run_id,
-        project,
-        EventKind::SlotReclaimed,
-        fields.clone(),
-    ))?;
+/// Tells the user.
+pub fn tell(ctx: &crate::Ctx, fields: Value) {
     if ctx.json {
         eprintln!("{}", json!({ "reclaimed": fields }));
     } else {
         eprintln!("{}", message(&fields));
     }
-    Ok(())
 }
 
 /// One paragraph: what was taken back, why, and how to change the limit.
@@ -156,11 +139,6 @@ pub fn message(f: &Value) -> String {
     let secs = |key: &str| human_duration(Duration::from_secs(f[key].as_u64().unwrap_or(0)));
     let res = f["resource"].as_str().unwrap_or("?");
     let task = f["task"].as_str().unwrap_or("?");
-    let whose = if f["by"] == "waiter" {
-        "an orphaned command (its kr is gone)"
-    } else {
-        "the command"
-    };
     let (verdict, why, flag, key) = if f["reason"] == "max_hold" {
         (
             "as over its hold limit",
@@ -186,7 +164,7 @@ pub fn message(f: &Value) -> String {
         )
     };
     format!(
-        "kr stopped task `{task}` {verdict} and took the {res} slot {} back: {why}. kr ended {whose} ({} processes) and gave the slot to the next waiter. If the task was still working, raise the limit with `kr lock {res} {flag} <duration|off>` or `{key}` under [hold.{res}] in ~/.config/kr/config.toml.",
+        "kr stopped task `{task}` {verdict} and took the {res} slot {} back: {why}. kr ended the command ({} processes) and gave the slot to the next waiter. If the task was still working, raise the limit with `kr lock {res} {flag} <duration|off>` or `{key}` under [hold.{res}] in ~/.config/kr/config.toml.",
         f["slot"], f["processes"]
     )
 }

@@ -2,6 +2,10 @@
 //! The old name must not come back in any tracked path or file: raw bytes, gzip and zip members,
 //! and base64 runs are all checked. The canaries build the old name at run time, so this file does
 //! not contain it either.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "a test may start programs, and signal those it started"
+)]
 
 use std::io::{Read, Write};
 use std::path::Path;

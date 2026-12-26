@@ -227,6 +227,7 @@ mod tests {
         let from =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/xcode/products");
         let dir = tempfile::tempdir().unwrap();
+        #[expect(clippy::disallowed_methods, reason = "a test copies files")]
         let copy = std::process::Command::new("cp")
             .arg("-R")
             .arg(from.join("."))

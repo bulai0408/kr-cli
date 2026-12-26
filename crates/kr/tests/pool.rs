@@ -1,4 +1,8 @@
 //! `kr pool` against recorded simctl outputs (KR_REPLAY).
+#![allow(
+    clippy::disallowed_methods,
+    reason = "a test may start programs, and signal those it started"
+)]
 
 use std::path::{Path, PathBuf};
 
@@ -1285,4 +1289,110 @@ fn a_waiter_keeps_its_claim_while_it_only_checks_the_load() {
     wait_until(|| repo.ready("second"));
     repo.release("second");
     ends(&mut second);
+}
+
+#[test]
+fn a_stopped_lease_keeps_its_device_until_the_last_of_its_command_is_gone() {
+    // ADR 0036. The leader goes at once; the rest ignores SIGTERM, for 40 s at most.
+    let repo = Repo::new();
+    let script = "(trap '' TERM; for i in $(seq 400); do : > ran-until; sleep 0.1; done) & wait";
+    let mut kr = Child(
+        repo.process(repo.lease_replay(KRILL_1))
+            // As in another kr: 5 s until SIGKILL.
+            .env("KR_INNER", "1")
+            .args([
+                "pool",
+                "lease",
+                "--name",
+                "Krill-Verify-1",
+                "--task",
+                "mine",
+            ])
+            .args(["--", "sh", "-c", script])
+            .spawn()
+            .unwrap(),
+    );
+    wait_until(|| repo.file("ran-until").exists());
+    let stopped = jiff::Timestamp::now();
+    // SAFETY: plain kill(2) on the kr this test started.
+    unsafe { libc::kill(kr.0.id() as i32, libc::SIGTERM) };
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let state = repo.home.path().join(".local/state/kr");
+    let locks = kr_sim::DeviceLocks::new(kr_sim::locks_dir(&state));
+    assert!(!locks.is_free(KRILL_1));
+    wait_until(|| kr.0.try_wait().unwrap().is_some());
+    assert_eq!(kr.0.wait().unwrap().code(), Some(128 + libc::SIGTERM));
+    assert!(locks.is_free(KRILL_1));
+
+    let ran_until = std::fs::metadata(repo.file("ran-until")).unwrap();
+    let ran_until = jiff::Timestamp::try_from(ran_until.modified().unwrap()).unwrap();
+    assert!(ran_until.duration_since(stopped).as_secs_f64() > 4.0);
+    let events = repo.events();
+    let released = |kind: &str| {
+        let event = events.iter().find(|e| e["type"] == kind).unwrap();
+        event["ts"].as_str().unwrap().parse::<jiff::Timestamp>()
+    };
+    assert!(released("sim_released").unwrap() > ran_until);
+    assert!(released("slot_released").unwrap() > ran_until);
+}
+
+#[test]
+fn a_lease_whose_device_does_not_shut_down_gives_both_back_and_fails() {
+    let repo = Repo::new();
+    let replay = repo.replay(&[
+        ("simctl/list-runtimes.json", "", ""),
+        ("simctl/list-devices.json", "", ""),
+        (
+            "simctl/shutdown-already-shutdown.json",
+            RECORDED_UDID,
+            KRILL_1,
+        ),
+        ("simctl/bootstatus.json", RECORDED_UDID, KRILL_1),
+        // No recording of the last shutdown, so it fails.
+    ]);
+    let args = [
+        "pool",
+        "lease",
+        "--name",
+        "Krill-Verify-1",
+        "--task",
+        "mine",
+    ];
+    let out = repo.kr(replay).args(args).args(["--", "true"]).output();
+    let out = out.unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("shutdown"), "{err}");
+    let kinds: Vec<_> = repo.events().iter().map(|e| e["type"].clone()).collect();
+    assert_eq!(kinds[kinds.len() - 2..], ["sim_released", "slot_released"]);
+}
+
+#[test]
+fn a_lease_that_cannot_boot_gives_both_back() {
+    let repo = Repo::new();
+    let replay = repo.replay(&[
+        ("simctl/list-runtimes.json", "", ""),
+        ("simctl/list-devices.json", "", ""),
+        (
+            "simctl/shutdown-already-shutdown.json",
+            RECORDED_UDID,
+            KRILL_1,
+        ),
+        // No recording of the boot, so it fails.
+    ]);
+    let args = [
+        "pool",
+        "lease",
+        "--name",
+        "Krill-Verify-1",
+        "--task",
+        "mine",
+    ];
+    let out = repo.kr(replay).args(args).args(["--", "true"]).output();
+    assert_eq!(out.unwrap().status.code(), Some(1));
+    let events = repo.events();
+    let released = events.iter().find(|e| e["type"] == "slot_released");
+    assert!(released.unwrap()["fields"]["exit_code"].is_null());
+    let state = repo.home.path().join(".local/state/kr");
+    assert!(kr_sim::DeviceLocks::new(kr_sim::locks_dir(&state)).is_free(KRILL_1));
 }

@@ -11,13 +11,14 @@ use clap::Args;
 use kr_config::{Destination, Platform, ProjectConfig, Suite};
 use kr_events::{Event, EventKind, RunId};
 use kr_exec::{Command, Runner};
-use kr_resource::Resource;
+use kr_resource::{Resource, Slot};
 use kr_xcode::{TestSymbols, XcTestRun, Xcodebuild, error_summary};
 use serde::Serialize;
 use serde_json::json;
 
 use super::human_duration;
 use super::run::named::Named;
+use crate::slots::End;
 use crate::{Ctx, Loaded, compilation_cache, slots};
 
 #[derive(Debug, Args)]
@@ -541,10 +542,11 @@ pub fn run(ctx: &Ctx, args: CheckArgs) -> Result<ExitCode> {
         runner.as_ref(),
         developer_dir.as_deref(),
         &loaded,
+        &taken.slot,
         &mut steps,
     );
     let ok = matches!(result, Ok(true));
-    slots::give_back(&loaded, run_id, taken, Some(if ok { 0 } else { 1 }))?;
+    slots::give_back(ctx, &loaded, run_id, taken, None, End::ok(ok))?;
     result?;
     report(ctx, &steps.results, ok)?;
     Ok(if ok {
@@ -578,6 +580,8 @@ pub fn with_xcode(cmd: Command, developer_dir: Option<&Path>) -> Command {
 
 /// The check steps; returns whether all passed. Stops at the first failing step.
 /// Builds whose inputs are unchanged since their last successful build are skipped.
+/// `slot` is the `build` slot they run under.
+#[allow(clippy::too_many_arguments)]
 pub fn check(
     project: &ProjectConfig,
     root: &Path,
@@ -585,41 +589,48 @@ pub fn check(
     runner: &dyn Runner,
     developer_dir: Option<&Path>,
     loaded: &Loaded,
+    slot: &Slot,
     steps: &mut Steps<'_>,
 ) -> Result<bool> {
     let hashes = job_hashes(project, root, jobs, runner, developer_dir);
     let todo = stale(jobs, &hashes, root, steps);
-    if !build(project, root, &todo, runner, developer_dir, steps)? {
+    if !build(project, root, &todo, runner, developer_dir, slot, steps)? {
         return Ok(false);
     }
     verify(project, root, jobs, runner, developer_dir, loaded, steps)
 }
 
 /// Generates the project (if anything needs building) and runs the builds, recording
-/// each successful build's input hash next to its products.
+/// each successful build's input hash next to its products. `slot` is the `build` slot they
+/// run under.
 pub fn build(
     project: &ProjectConfig,
     root: &Path,
     todo: &[(&BuildJob, Option<String>)],
     runner: &dyn Runner,
     developer_dir: Option<&Path>,
+    slot: &Slot,
     steps: &mut Steps<'_>,
 ) -> Result<bool> {
     if todo.is_empty() {
         return Ok(true);
     }
+    let locks = std::slice::from_ref(slot.lock());
     if let Some(generate) = &project.project.generate {
         let cmd = Command::new("sh")
             .args(["-c", generate.as_str()])
             .current_dir(root)
-            .timeout(GENERATE_TIMEOUT);
+            .timeout(GENERATE_TIMEOUT)
+            .holding(locks);
         if !steps.run_logged(runner, "generate", &cmd)? {
             return Ok(false);
         }
     }
     let cache = compilation_cache::dir(project, steps.loaded);
     for (job, hash) in todo {
-        let cmd = with_xcode(job.command(project, root), developer_dir).timeout(BUILD_TIMEOUT);
+        let cmd = with_xcode(job.command(project, root), developer_dir)
+            .timeout(BUILD_TIMEOUT)
+            .holding(locks);
         let step = format!("build {}", job.label());
         let built = match &cache {
             Some(dir) => {

@@ -1,3 +1,7 @@
+#![allow(
+    clippy::disallowed_methods,
+    reason = "a test may start programs, and signal those it started"
+)]
 use std::time::{Duration, Instant};
 
 use kr_exec::{Command, RealRunner, Runner};
@@ -6,17 +10,20 @@ use kr_exec::{Command, RealRunner, Runner};
 fn dropping_a_background_service_stops_its_descendants_even_after_the_leader_exits() {
     let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("survived");
-    let script = format!("(sleep 2; touch '{}') & exit 0", marker.display());
+    let script = format!("(sleep 4; touch '{}') & exit 0", marker.display());
     let mut process = RealRunner
         .start(
             &Command::new("sh").args(["-c", &script]),
             &dir.path().join("service.log"),
         )
         .unwrap();
-    std::thread::sleep(Duration::from_millis(100));
-    assert!(process.exited().unwrap());
+    let started = Instant::now();
+    while !process.exited().unwrap() {
+        assert!(started.elapsed() < Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(20));
+    }
     drop(process);
-    std::thread::sleep(Duration::from_secs(2));
+    std::thread::sleep(Duration::from_secs(4));
     assert!(
         !marker.exists(),
         "the descendant must not outlive its scope"
@@ -28,7 +35,7 @@ fn a_background_service_ignoring_term_is_killed_after_the_grace_period() {
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("pid");
     let script = format!(
-        "trap '' TERM; echo $$ > '{}'; while :; do sleep 1; done",
+        "trap '' TERM; echo $$ > '{}'; for i in $(seq 40); do sleep 1; done",
         pid_file.display()
     );
     let mut process = RealRunner

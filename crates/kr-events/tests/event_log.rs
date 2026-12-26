@@ -1,3 +1,7 @@
+#![allow(
+    clippy::disallowed_methods,
+    reason = "a test may start programs, and signal those it started"
+)]
 use std::process::{Command, Stdio};
 
 use jiff::Timestamp;

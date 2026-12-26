@@ -20,7 +20,9 @@ use kr_sim::{Simctl, existing_and_planned};
 use kr_xcode::{Enumeration, XcTestRun, selects};
 use serde_json::json;
 
-use super::{ItemResult, Part, Shared, WorkItem, XctestRun, end_part, ensure_products, evidence};
+use super::{
+    ItemResult, On, Part, Shared, WorkItem, XctestRun, end_part, ensure_products, evidence,
+};
 use crate::commands::pool;
 use crate::output::BadArguments;
 use crate::{Ctx, Loaded};
@@ -320,11 +322,7 @@ pub(super) struct Listed {
 /// Lists the named tests on `device` and splits them into parts. A filter that selects
 /// nothing, or a list kr cannot get, becomes an item that fails and says so. Empty after
 /// a stop signal. Also returns how many lanes the run may use for them.
-pub(super) fn plan(
-    s: &Shared<'_>,
-    named: &Named,
-    device: (&str, &str),
-) -> Result<(Vec<Part>, usize)> {
+pub(super) fn plan(s: &Shared<'_>, named: &Named, device: On<'_>) -> Result<(Vec<Part>, usize)> {
     let listed = match list(s, named, device) {
         Ok(listed) => listed,
         Err(_) if kr_exec::stop_signal().is_some() => {
@@ -354,7 +352,7 @@ pub(super) fn plan(
         .flat_map(|list| &list.disabled)
         .cloned()
         .collect();
-    let history = history(s, device.0);
+    let history = history(s, device.name);
     let tests: Vec<Vec<(String, Duration)>> = items
         .iter()
         .map(|item| {
@@ -405,11 +403,7 @@ pub(super) fn plan(
 }
 
 /// What the device lists for the filters, or why it lists nothing.
-fn list(
-    s: &Shared<'_>,
-    named: &Named,
-    device: (&str, &str),
-) -> Result<Result<Enumeration, String>> {
+fn list(s: &Shared<'_>, named: &Named, device: On<'_>) -> Result<Result<Enumeration, String>> {
     let item = named.item(&named.only[0], Vec::new(), None);
     if let Err(why) = ensure_products(s, &item) {
         return Ok(Err(why));

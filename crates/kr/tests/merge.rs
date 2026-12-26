@@ -1,3 +1,7 @@
+#![allow(
+    clippy::disallowed_methods,
+    reason = "a test may start programs, and signal those it started"
+)]
 use assert_cmd::Command;
 use serde_json::{Value, json};
 use std::ffi::OsString;
@@ -290,7 +294,18 @@ fn xcode_record(scheme: &str, mode: &str) -> Value {
         record["status"] = json!(65);
     }
     record["timed_out"] = json!(mode == "timeout");
+    if mode == "stays" {
+        record["really"] = json!("sleep 20");
+        record["stays"] = json!(true);
+        // It is there: kr ends the command at once.
+        record["until"] = json!(root());
+    }
     record
+}
+
+#[test]
+fn an_incremental_build_that_cannot_be_ended_keeps_its_slot() {
+    incremental_case("stays");
 }
 
 fn incremental_case(mode: &str) {
@@ -319,26 +334,24 @@ fn incremental_case(mode: &str) {
         .env("KR_RESOURCES__BUILD", "1")
         .args(["merge", "check", "--base", "HEAD~1", "--json"])
         .assert()
-        .code(if mode == "failed" || mode == "timeout" {
-            1
-        } else {
-            0
-        })
+        .code(i32::from(["failed", "timeout", "stays"].contains(&mode)))
         .get_output()
         .stdout
         .clone();
-    let v: Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(v["compiled"], mode != "failed" && mode != "timeout");
-    assert_eq!(v["builds"][0]["scheme"], "Foo");
-    assert_eq!(v["builds"].as_array().unwrap().len(), 1);
     let events = kr_events::EventLog::new(s.home.path().join("state/events"))
         .read_since("2026-01-01T00:00:00Z".parse().unwrap())
         .unwrap();
-    assert!(
-        events
-            .iter()
-            .any(|e| e.kind == kr_events::EventKind::SlotReleased)
-    );
+    let released = |e: &kr_events::Event| e.kind == kr_events::EventKind::SlotReleased;
+    assert_eq!(events.iter().any(released), mode != "stays");
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    if mode == "stays" {
+        let error = v["error"]["message"].as_str().unwrap();
+        assert!(error.contains("cannot give build slot 1 back"), "{error}");
+        return;
+    }
+    assert_eq!(v["compiled"], mode != "failed" && mode != "timeout");
+    assert_eq!(v["builds"][0]["scheme"], "Foo");
+    assert_eq!(v["builds"].as_array().unwrap().len(), 1);
 }
 
 fn resolution_case(mode: &str) {

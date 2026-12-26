@@ -13,6 +13,8 @@ fn recording(program: &str, args: &[&str], status: i32, stdout: &str) -> Recordi
         repeats: false,
         until: None,
         writes: Vec::new(),
+        really: None,
+        stays: false,
     }
 }
 

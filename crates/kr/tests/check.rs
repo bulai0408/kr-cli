@@ -468,3 +468,21 @@ fn a_compile_error_with_the_cache_on_is_not_built_again() {
             .all(|e| e["type"] != "compilation_cache_retry")
     );
 }
+
+#[test]
+fn a_build_that_cannot_be_ended_keeps_its_slot() {
+    let s = Sample::new(|c| c);
+    let (code, out) = s.check_edited("pass", &[], |mut r| {
+        if r.args.iter().any(|a| a == "build-for-testing") {
+            r.really = Some("sleep 20".into());
+            r.stays = true;
+            // It is there: kr ends the command at once.
+            r.until = Some(root());
+        }
+        vec![r]
+    });
+    assert_eq!(code, Some(1), "{out}");
+    let events = s.events();
+    let of = |kind: &str| events.iter().filter(|e| e["type"] == kind).count();
+    assert_eq!((of("slot_acquired"), of("slot_released")), (1, 0));
+}

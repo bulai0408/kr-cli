@@ -131,3 +131,10 @@ fn theme() -> miette::GraphicalTheme {
         miette::GraphicalTheme::unicode()
     }
 }
+
+/// Tells the user something that changes nothing about how kr goes on. Not `eprintln!`, which
+/// panics when stderr is gone or goes to a full disk.
+pub fn warn(text: impl std::fmt::Display) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "warning: {text}");
+}

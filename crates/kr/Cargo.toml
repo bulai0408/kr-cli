@@ -19,6 +19,7 @@ kr-device.workspace = true
 kr-events.workspace = true
 kr-exec.workspace = true
 kr-machine.workspace = true
+kr-process.workspace = true
 kr-remote.workspace = true
 kr-resource.workspace = true
 kr-run.workspace = true

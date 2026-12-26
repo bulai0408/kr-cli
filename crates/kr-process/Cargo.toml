@@ -1,0 +1,11 @@
+[package]
+name = "kr-process"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+libc.workspace = true
+serde.workspace = true

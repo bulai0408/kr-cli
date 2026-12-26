@@ -52,6 +52,8 @@ fn main() -> Result<()> {
         repeats: false,
         until: None,
         writes: Vec::new(),
+        really: None,
+        stays: false,
     };
     let home = std::env::var("HOME").unwrap_or_default();
     let user = std::env::var("USER").unwrap_or_default();

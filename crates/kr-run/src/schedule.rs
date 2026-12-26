@@ -140,6 +140,11 @@ pub trait Executor {
     /// Nothing is left for `lane`, which still queues. Its `Take` may end with
     /// [`Done::GaveUp`] now, or as before. May be called again until it ends.
     fn unneeded(&mut self, _lane: LaneId) {}
+    /// Why nothing more can run on `lane`'s device, if so: something of what just ran there
+    /// could not be ended (ADR 0036). Asked after each item.
+    fn check(&self, _lane: LaneId) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// Whether somebody else waits for what `lane` holds.
     fn wanted(&mut self, _lane: LaneId) -> bool {
         false
@@ -383,7 +388,9 @@ impl<I: Clone, O> Run<I, O> {
                     });
                 }
                 self.done.extend(output);
-                if self.goes_on_without(lane) && !exec.stopped() && exec.wanted(lane) {
+                if let Err(error) = exec.check(lane) {
+                    self.fail(lane, error, exec, now);
+                } else if self.goes_on_without(lane) && !exec.stopped() && exec.wanted(lane) {
                     self.owed += 1;
                     self.state[lane] = State::Releasing;
                     exec.start(Action::Yield(lane));
@@ -397,24 +404,36 @@ impl<I: Clone, O> Run<I, O> {
                 for item in items.into_iter().rev() {
                     queue.push_front(item);
                 }
-                self.next_item(lane, exec, now);
-            }
-            Done::Released(lane) => self.end(lane, now),
-            Done::Failed(lane, error) => {
-                self.failed = true;
-                self.errors.push((self.order[lane].clone(), error));
-                match self.state[lane] {
-                    // It still holds its device.
-                    State::Running(_) => {
-                        self.state[lane] = State::Releasing;
-                        exec.start(Action::Release(lane, false));
-                    }
-                    State::Waiting | State::Aside | State::Looking => {
-                        self.stop_queueing(lane, exec, now);
-                    }
-                    State::Leasing | State::Releasing | State::Over => self.end(lane, now),
+                match exec.check(lane) {
+                    Ok(()) => self.next_item(lane, exec, now),
+                    Err(error) => self.fail(lane, error, exec, now),
                 }
             }
+            Done::Released(lane) => self.end(lane, now),
+            Done::Failed(lane, error) => self.fail(lane, error, exec, now),
+        }
+    }
+
+    /// Ends a lane after an error; the other lanes of its kind do what is left.
+    fn fail(
+        &mut self,
+        lane: LaneId,
+        error: anyhow::Error,
+        exec: &mut impl Executor<Item = I, Output = O>,
+        now: Duration,
+    ) {
+        self.failed = true;
+        self.errors.push((self.order[lane].clone(), error));
+        match self.state[lane] {
+            // It still holds its device.
+            State::Running(_) => {
+                self.state[lane] = State::Releasing;
+                exec.start(Action::Release(lane, false));
+            }
+            State::Waiting | State::Aside | State::Looking => {
+                self.stop_queueing(lane, exec, now);
+            }
+            State::Leasing | State::Releasing | State::Over => self.end(lane, now),
         }
     }
 
@@ -975,6 +994,8 @@ mod tests {
         /// Lanes that cannot boot, or crash when they run something.
         broken: Vec<LaneId>,
         crashes: Vec<LaneId>,
+        /// A lane whose device cannot be used any more from a time on.
+        spoilt: Option<(LaneId, u64)>,
         /// A lane that looks has found something before it is told to stop.
         too_late: bool,
         yields: Vec<(LaneId, u64)>,
@@ -1023,6 +1044,13 @@ mod tests {
                 self.inner.unneeded(lane);
             }
         }
+        fn check(&self, lane: LaneId) -> anyhow::Result<()> {
+            let now = self.inner.clock.now();
+            match self.spoilt {
+                Some((l, from)) if l == lane && secs(from) <= now => anyhow::bail!("spoilt"),
+                _ => Ok(()),
+            }
+        }
         fn wanted(&mut self, _: LaneId) -> bool {
             let now = self.inner.clock.now();
             self.wanted_from.is_some_and(|from| secs(from) <= now)
@@ -1037,6 +1065,7 @@ mod tests {
             wanted_from: None,
             broken: Vec::new(),
             crashes: Vec::new(),
+            spoilt: None,
             too_late: false,
             yields: Vec::new(),
             takes: Vec::new(),
@@ -1165,6 +1194,36 @@ mod tests {
             let outcome = drive_spread(&mut exec);
             assert_eq!(outcome.done.len(), 3, "lane {crashes}");
             assert!(outcome.left.is_empty(), "lane {crashes}");
+        }
+    }
+
+    #[test]
+    fn a_lane_whose_device_is_spoilt_keeps_its_results_and_leaves_the_rest_to_the_others() {
+        for spoilt in [0, 1] {
+            let mut exec = spread(2, &[9, 8, 7, 6], 2);
+            exec.spoilt = Some((spoilt, 6));
+            // Not even for somebody who waits: nobody may have the device.
+            exec.wanted_from = Some(6);
+            let outcome = drive_spread(&mut exec);
+            assert_eq!(outcome.done, [6, 7, 8, 9]);
+            assert!(outcome.left.is_empty());
+            assert_eq!(outcome.errors.len(), 1);
+            let ran = outcome.timeline.items.iter().filter(|i| i.lane == spoilt);
+            assert_eq!(ran.count(), 1, "lane {spoilt}");
+            assert!(exec.yields.iter().all(|y| y.0 != spoilt));
+        }
+    }
+
+    #[test]
+    fn what_the_only_lane_cannot_run_on_its_spoilt_device_is_left() {
+        // While it found the items, or with the first of them.
+        for (from, done, left) in [(0, &[][..], &[9, 8, 7][..]), (6, &[9], &[8, 7])] {
+            let mut exec = spread(1, &[9, 8, 7], 1);
+            exec.spoilt = Some((0, from));
+            let outcome = drive_spread(&mut exec);
+            assert_eq!(outcome.done, done);
+            assert_eq!(outcome.left, [("default".to_owned(), left.to_vec())]);
+            assert_eq!(outcome.errors.len(), 1);
         }
     }
 

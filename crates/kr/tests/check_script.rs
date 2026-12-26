@@ -1,6 +1,10 @@
 //! `scripts/check.sh`, the checks to run before a commit: it takes a `light` slot through
 //! the installed kr, and runs cargo directly where there is no kr (CI). kr and cargo are
 //! stubs here, so nothing queues or compiles.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "a test may start programs, and signal those it started"
+)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

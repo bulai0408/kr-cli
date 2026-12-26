@@ -15,6 +15,7 @@ kr-device = { path = "crates/kr-device" }
 kr-events = { path = "crates/kr-events" }
 kr-exec = { path = "crates/kr-exec" }
 kr-machine = { path = "crates/kr-machine" }
+kr-process = { path = "crates/kr-process" }
 kr-remote = { path = "crates/kr-remote" }
 kr-resource = { path = "crates/kr-resource" }
 kr-run = { path = "crates/kr-run" }

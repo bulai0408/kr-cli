@@ -32,15 +32,16 @@ fn a_logged_run_past_its_timeout_kills_the_whole_process_group() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("t.log");
     let marker = dir.path().join("grandchild-survived");
-    // A grandchild that would write the marker if it outlived the timeout.
-    let script = format!("(sleep 2; touch {}) & sleep 30", marker.display());
+    // A grandchild that would write the marker if it outlived the timeout. That comes long after
+    // the shell started both: a process that is just being forked can miss the signal.
+    let script = format!("(sleep 5; touch {}) & sleep 30", marker.display());
     let start = Instant::now();
 
     let out = RealRunner
         .run_logged(
             &Command::new("sh")
                 .args(["-c", &script])
-                .timeout(Duration::from_millis(300)),
+                .timeout(Duration::from_secs(2)),
             &log,
         )
         .unwrap();
@@ -52,8 +53,25 @@ fn a_logged_run_past_its_timeout_kills_the_whole_process_group() {
         "{:?}",
         start.elapsed()
     );
-    std::thread::sleep(Duration::from_millis(2500));
+    std::thread::sleep(Duration::from_secs(6).saturating_sub(start.elapsed()));
     assert!(!marker.exists(), "the grandchild must be killed too");
+}
+
+#[test]
+fn a_logged_run_past_its_timeout_waits_for_a_descendant_in_a_group_of_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let done = dir.path().join("done");
+    // `set -m` gives it that group. It ignores SIGTERM and goes on for 3 s.
+    let script = format!(
+        "set -m; (trap '' TERM; for i in $(seq 30); do sleep 0.1; done; touch '{}') & wait",
+        done.display()
+    );
+    let command = Command::new("sh")
+        .args(["-c", &script])
+        .timeout(Duration::from_millis(500));
+    let out = RealRunner.run_logged(&command, &dir.path().join("t.log"));
+    assert!(out.unwrap().timed_out);
+    assert!(done.exists(), "it was not waited for");
 }
 
 #[test]
@@ -72,6 +90,8 @@ fn a_replayed_logged_run_writes_the_recorded_output_to_the_log() {
         repeats: false,
         until: None,
         writes: Vec::new(),
+        really: None,
+        stays: false,
     }]);
 
     let out = runner

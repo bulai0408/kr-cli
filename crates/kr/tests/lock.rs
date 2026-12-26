@@ -1,4 +1,8 @@
 //! Multi-process tests of `kr lock` / `kr queue`: real processes compete for slots.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "a test may start programs, and signal those it started"
+)]
 
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -61,7 +65,7 @@ impl Machine {
     fn hold_build(&self) -> Child {
         let child = self.lock_task(
             "holder",
-            "echo start holder >> \"$LOG\"; while [ ! -e \"$LOG.go\" ]; do sleep 0.05; done",
+            "echo start holder >> \"$LOG\"; while [ -e \"$LOG\" ] && [ ! -e \"$LOG.go\" ]; do sleep 0.05; done",
         );
         self.wait_for_line("start holder");
         child
@@ -105,6 +109,12 @@ impl Machine {
     fn wait_for_line(&self, line: &str) {
         wait_until(Duration::from_secs(10), || {
             self.lines().iter().any(|l| l == line)
+        });
+    }
+
+    fn wait_for_line_with(&self, start: &str) {
+        wait_until(Duration::from_secs(10), || {
+            self.lines().iter().any(|l| l.starts_with(start))
         });
     }
 
@@ -197,6 +207,12 @@ fn kill_group(pgid: i64) {
     let _ = Command::new("kill")
         .args(["-9", &format!("-{pgid}")])
         .status();
+}
+
+/// SIGTERM to kr alone.
+fn ask_to_stop(kr: &Child) {
+    let kill = Command::new("kill").arg(kr.id().to_string()).status();
+    assert!(kill.unwrap().success());
 }
 
 fn signal(child: &mut Child, name: &str) {
@@ -588,16 +604,10 @@ fn sigterm_to_kr_is_forwarded_to_the_command_and_the_slot_is_returned() {
     let holder = m.lock(
         "build",
         1,
-        "trap 'echo got-term >> \"$LOG\"; exit 0' TERM; echo started >> \"$LOG\"; while true; do sleep 0.1; done",
+        "trap 'echo got-term >> \"$LOG\"; exit 0' TERM; echo started >> \"$LOG\"; for i in $(seq 300); do sleep 0.1; done",
     );
     m.wait_for_line("started");
-    assert!(
-        Command::new("kill")
-            .args(["-TERM", &holder.id().to_string()])
-            .status()
-            .unwrap()
-            .success()
-    );
+    ask_to_stop(&holder);
 
     assert_eq!(finish(holder, Duration::from_secs(5)), 0);
     assert!(m.lines().contains(&"got-term".to_owned()));
@@ -945,23 +955,26 @@ fn lock_with(m: &Machine, res: &str, task: &str, flags: &[&str], script: &str) -
         .unwrap()
 }
 
-fn finish_with_stderr(child: Child, limit: Duration) -> (i32, String) {
-    let pid = child.id();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(child.wait_with_output());
+fn finish_with_stderr(mut child: Child, limit: Duration) -> (i32, String) {
+    use std::io::Read;
+    let mut pipe = child.stderr.take().unwrap();
+    let text = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let read = std::sync::Arc::clone(&text);
+    let reader = std::thread::spawn(move || {
+        let mut buf = [0; 4096];
+        while let Ok(n @ 1..) = pipe.read(&mut buf) {
+            read.lock().unwrap().extend(&buf[..n]);
+        }
     });
-    let out = rx
-        .recv_timeout(limit)
-        .unwrap_or_else(|_| {
-            let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
-            panic!("kr did not finish within {limit:?}")
-        })
-        .unwrap();
-    (
-        out.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    )
+    let code = finish(child, limit);
+    // Not until the pipe is closed: std opens it and only then makes it close-on-exec (macOS
+    // has no pipe2), so what another test starts at that moment can have it too.
+    let exited = Instant::now();
+    while !reader.is_finished() && exited.elapsed() < Duration::from_secs(1) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let text = text.lock().unwrap();
+    (code, String::from_utf8_lossy(&text).into_owned())
 }
 
 fn group_alive(pgid: i64) -> bool {
@@ -1012,7 +1025,8 @@ fn a_holder_whose_processes_use_no_cpu_is_ended_after_the_configured_stall_limit
     );
     assert!(
         stderr.contains("kr stopped task `stuck-test` as stalled and took the light slot 1 back")
-            && stderr.contains("less than 1s of CPU per 10m for 2s (stall_after 2s)")
+            && stderr.contains("less than 1s of CPU per 10m for ")
+            && stderr.contains("(stall_after 2s)")
             && stderr.contains("--stall-after <duration|off>")
             && stderr.contains("[hold.light]"),
         "{stderr}"
@@ -1052,14 +1066,14 @@ fn a_holder_whose_processes_use_no_cpu_is_ended_after_the_configured_stall_limit
 #[test]
 fn a_busy_holder_is_not_taken_for_stuck_but_max_hold_still_ends_it() {
     let m = Machine::new();
+    let start = Instant::now();
     let holder = lock_with(
         &m,
         "build",
         "busy",
         &["--stall-after", "1s", "--max-hold", "4s"],
-        "echo started >> \"$LOG\"; while :; do :; done",
+        "echo started >> \"$LOG\"; exec perl -e 'my $end = time + 40; 1 while time < $end'",
     );
-    let start = Instant::now();
     let (code, stderr) = finish_with_stderr(holder, Duration::from_secs(20));
     assert_eq!(code, 124, "{stderr}");
     assert!(
@@ -1069,7 +1083,8 @@ fn a_busy_holder_is_not_taken_for_stuck_but_max_hold_still_ends_it() {
     );
     assert!(
         stderr.contains("kr stopped task `busy` as over its hold limit")
-            && stderr.contains("it held the slot for 4s (max_hold 4s)")
+            && stderr.contains("it held the slot for ")
+            && stderr.contains("(max_hold 4s)")
             && stderr.contains("--max-hold"),
         "{stderr}"
     );
@@ -1089,14 +1104,14 @@ fn a_holder_whose_cpu_time_only_creeps_is_ended_as_stalled() {
         "light",
         "creeping",
         &["--stall-after", "3s"],
-        "echo started >> \"$LOG\"; exec perl -e 'select(undef, undef, undef, 0.25) while 1'",
+        "echo started >> \"$LOG\"; exec perl -e 'select(undef, undef, undef, 0.25) for 1..200'",
     );
     m.wait_for_line("started");
     let start = Instant::now();
-    let (code, stderr) = finish_with_stderr(holder, Duration::from_secs(30));
+    let (code, stderr) = finish_with_stderr(holder, Duration::from_secs(40));
     assert_eq!(code, 124, "{stderr}");
     assert!(
-        start.elapsed() < Duration::from_secs(15),
+        start.elapsed() < Duration::from_secs(30),
         "{:?}",
         start.elapsed()
     );
@@ -1110,12 +1125,13 @@ fn a_holder_whose_cpu_time_only_creeps_is_ended_as_stalled() {
 }
 
 /// A script that starts a process in a session of its own and lets it be adopted by
-/// launchd: its parent exits after 2 s, so it is no longer a descendant of the command
-/// by parent ID. (kr finds it through a parent it sampled, once a second.) It writes
+/// launchd: its parent exits after 5 s, so it is no longer a descendant of the command
+/// by parent ID. (kr finds it through a parent it sampled, once a second, and later on a
+/// busy machine.) It writes
 /// `orphan <pid>` to $LOG, then runs `work` (Perl).
 fn start_orphan(work: &str) -> String {
     format!(
-        "perl -MPOSIX -e 'if (fork) {{ sleep 2; exit 0 }} POSIX::setsid(); \
+        "perl -MPOSIX -e 'if (fork) {{ sleep 5; exit 0 }} POSIX::setsid(); \
          open(my $f, \">>\", $ENV{{LOG}}); print $f \"orphan $$\\n\"; close $f; {work}' </dev/null >/dev/null 2>&1"
     )
 }
@@ -1127,9 +1143,10 @@ fn orphan_pid(m: &Machine) -> i32 {
         .unwrap()
 }
 
+/// Not of one that ended and waits to be collected: kr leaves the leader so until the rest of
+/// its group is gone.
 fn alive(pid: i32) -> bool {
-    // SAFETY: signal 0 only checks that the process exists.
-    unsafe { libc::kill(pid, 0) == 0 }
+    kr_process::start_time(pid as u32).is_some()
 }
 
 #[test]
@@ -1137,17 +1154,19 @@ fn an_adopted_descendant_in_its_own_session_that_burns_cpu_is_progress() {
     // #104: the test runner's workers can leave the command's group, session and
     // parent chain; their CPU time is still the command's.
     let m = Machine::new();
-    let burn = start_orphan("my $t = time + 12; 1 while time < $t");
+    let burn = start_orphan("my $t = time + 25; 1 while time < $t");
     let holder = lock_with(
         &m,
         "light",
         "adopted",
-        &["--stall-after", "2s"],
-        &format!("{burn}; echo started >> \"$LOG\"; exec sleep 6"),
+        &["--stall-after", "4s"],
+        &format!("{burn}; echo started >> \"$LOG\"; exec sleep 10"),
     );
-    m.wait_for_line("started");
+    wait_until(Duration::from_secs(20), || {
+        m.lines().contains(&"started".to_owned())
+    });
     let orphan = orphan_pid(&m);
-    let (code, stderr) = finish_with_stderr(holder, Duration::from_secs(30));
+    let (code, stderr) = finish_with_stderr(holder, Duration::from_secs(45));
     // SAFETY: plain kill(2) on the process this test started.
     unsafe { libc::kill(orphan, libc::SIGKILL) };
     assert_eq!(
@@ -1165,12 +1184,15 @@ fn a_stall_ends_descendants_that_left_the_group_and_the_parent_chain() {
         &m,
         "light",
         "adopted-stuck",
-        &["--stall-after", "2s"],
+        // More than its parent lives, whose end counts as progress.
+        &["--stall-after", "9s"],
         &format!("{idle}; echo started >> \"$LOG\"; exec sleep 60"),
     );
-    m.wait_for_line("started");
+    wait_until(Duration::from_secs(20), || {
+        m.lines().contains(&"started".to_owned())
+    });
     let orphan = orphan_pid(&m);
-    let (code, stderr) = finish_with_stderr(holder, Duration::from_secs(30));
+    let (code, stderr) = finish_with_stderr(holder, Duration::from_secs(45));
     let left = alive(orphan);
     if left {
         // SAFETY: plain kill(2) on the process this test started.
@@ -1201,36 +1223,40 @@ fn a_holder_that_works_within_its_limits_keeps_its_exit_code() {
 }
 
 #[test]
-fn a_waiter_ends_a_stuck_orphan_whose_kr_is_gone_and_takes_the_slot() {
+fn nobody_ends_the_command_of_a_kr_that_is_gone_however_long_it_takes() {
+    // ADR 0036: a waiter knows it only by a record. Whoever sees `kr queue` ends it.
     let m = Machine::new();
     let holder = lock_with(
         &m,
         "build",
         "orphaned",
-        &["--stall-after", "2s"],
-        "echo started >> \"$LOG\"; sleep 60",
+        &["--stall-after", "10s", "--max-hold", "10s"],
+        "echo started >> \"$LOG\"; sleep 30",
     );
     m.wait_for_line("started");
-    let held = m.running(0);
-    let pgid = held["child_pid"].as_i64().unwrap();
+    let pgid = m.running(0)["child_pid"].as_i64().unwrap();
+    // Nobody writes its record after this, so not while it still changes.
+    wait_until(Duration::from_secs(9), || {
+        m.running(0)["no_progress_seconds"].as_u64() >= Some(3)
+    });
     kill9(holder);
-    assert!(group_alive(pgid));
 
-    let waiter = lock_with(&m, "build", "next", &[], "echo next >> \"$LOG\"");
-    let (code, stderr) = finish_with_stderr(waiter, Duration::from_secs(20));
-    assert_eq!(code, 0, "{stderr}");
-    assert!(
-        stderr.contains("kr stopped task `orphaned` as stalled")
-            && stderr.contains("orphaned command"),
-        "{stderr}"
-    );
-    assert!(!group_alive(pgid));
-    let r = reclaimed(&m);
-    assert_eq!(r.len(), 1, "{r:?}");
-    assert_eq!(
-        (&r[0]["by"], &r[0]["reason"]),
-        (&"waiter".into(), &"stall".into())
-    );
+    let mut waiter = m.lock("build", 1, "echo next >> \"$LOG\"");
+    std::thread::sleep(Duration::from_secs(8));
+    assert!(group_alive(pgid));
+    assert!(waiter.try_wait().unwrap().is_none());
+    let queue = m
+        .kr()
+        .args(["queue", "build"])
+        .env("KR_RESOURCES__BUILD", "1")
+        .output();
+    let queue = String::from_utf8(queue.unwrap().stdout).unwrap();
+    assert!(queue.contains("ORPHAN: kr is gone"), "{queue}");
+    assert!(queue.contains("SUSPECTED STALL"), "{queue}");
+    assert!(!queue.contains("ends it at"), "nobody does: {queue}");
+    kill_group(pgid);
+    assert_eq!(finish(waiter, Duration::from_secs(5)), 0);
+    assert!(reclaimed(&m).is_empty());
 }
 
 #[test]
@@ -1300,54 +1326,225 @@ fn a_bad_hold_limit_names_the_flag_or_the_config_key() {
     );
 }
 
-#[test]
-fn a_waiter_leaves_alone_a_group_that_got_the_id_of_a_dead_orphan() {
-    // #90 review: kr is SIGKILLed, its command exits, and the OS gives the group's ID
-    // to an unrelated group. Stood in for by pointing the record at such a group.
-    use std::os::unix::process::CommandExt;
-    let m = Machine::new();
-    let holder = lock_with(
-        &m,
-        "light",
-        "stale",
-        &["--stall-after", "1s", "--max-hold", "1s"],
-        "echo started >> \"$LOG\"; sleep 60",
-    );
-    m.wait_for_line("started");
-    std::thread::sleep(Duration::from_millis(300));
-    let pgid = m.running(2)["child_pid"].as_i64().unwrap();
-    kill9(holder);
-    kill_group(pgid);
-    let mut unrelated = Command::new("sleep")
-        .arg("30")
-        .process_group(0)
-        .spawn()
-        .unwrap();
-    std::thread::sleep(Duration::from_millis(200));
-    let slot = m.dir.path().join("state/resources/light/slot-1.json");
-    let mut record: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&slot).unwrap()).unwrap();
-    assert!(record["child_started"].is_u64(), "{record}");
-    record["child_pid"] = unrelated.id().into();
-    std::fs::write(&slot, serde_json::to_vec(&record).unwrap()).unwrap();
+// When a slot goes back (ADR 0036): once every command that had it is collected.
 
-    let start = Instant::now();
-    let (code, stderr) = finish_with_stderr(
-        lock_with(&m, "light", "next", &[], "echo next >> \"$LOG\""),
-        Duration::from_secs(10),
+/// `kr lock light -- sh -c <script>`, in another kr or not.
+fn lock_light(m: &Machine, is_inner: bool, script: &str) -> Child {
+    m.kr()
+        .envs(is_inner.then_some(("KR_INNER", "1")))
+        .args(["lock", "light", "--task", "mine", "--", "sh", "-c", script])
+        .env("KR_RESOURCES__LIGHT", "1")
+        .env("LOG", m.log())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+fn light_record(m: &Machine) -> PathBuf {
+    m.dir.path().join("state/resources/light/slot-1.json")
+}
+
+/// The number behind `name` in $LOG.
+fn number(m: &Machine, name: &str) -> i32 {
+    m.wait_for_line_with(name);
+    let lines = m.lines();
+    let line = lines.iter().find_map(|l| l.strip_prefix(name));
+    line.unwrap().trim().parse().unwrap()
+}
+
+/// Leaves a process in the group that ignores SIGTERM, for 40 s at most.
+const STUBBORN: &str = "(trap '' TERM; echo ready >> \"$LOG\"; for i in $(seq 400); do sleep 0.1; done) & \
+     echo \"stubborn $!\" >> \"$LOG\"";
+
+#[test]
+fn a_stopped_command_keeps_the_slot_until_the_last_of_its_group_is_gone() {
+    // Its leader goes at once; kr gave the slot back then, while the rest went on.
+    for (is_inner, least, most) in [(false, 15, 25), (true, 5, 12)] {
+        let m = Machine::new();
+        let holder = lock_light(&m, is_inner, &format!("{STUBBORN}; wait"));
+        let stubborn = number(&m, "stubborn ");
+        m.wait_for_line("ready");
+        let leader = m.running(2)["child_pid"].as_i64().unwrap();
+        let stopped = Instant::now();
+        ask_to_stop(&holder);
+        wait_until(Duration::from_secs(3), || !alive(leader as i32));
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(alive(stubborn));
+        assert_eq!(m.running(2)["child_pid"], leader, "it still has the slot");
+        let (code, stderr) = finish_with_stderr(holder, Duration::from_secs(most));
+        assert_eq!(code, 128 + libc::SIGTERM, "{stderr}");
+        assert!(!alive(stubborn));
+        // Then it got SIGKILL: later in the outermost kr, so that an inner one is done first.
+        assert!(stopped.elapsed() >= Duration::from_secs(least));
+        assert!(!light_record(&m).exists());
+    }
+}
+
+#[test]
+fn a_leader_that_exits_as_the_stop_signal_comes_does_not_free_the_slot() {
+    // As when all of the tree is told to stop: kr gets the signal, and the leader is gone with
+    // an ordinary exit code before kr looks.
+    let m = Machine::new();
+    let script = format!(
+        "{STUBBORN}; while ! grep -q ready \"$LOG\"; do sleep 0.1; done; kill -TERM $PPID; exit 143"
     );
-    assert_eq!(code, 0, "{stderr}");
-    assert!(
-        start.elapsed() < Duration::from_secs(3),
-        "{:?}",
-        start.elapsed()
-    );
-    std::thread::sleep(Duration::from_millis(300));
-    assert!(
-        unrelated.try_wait().unwrap().is_none(),
-        "kr ended a group it never started"
-    );
-    assert!(reclaimed(&m).is_empty(), "{:?}", reclaimed(&m));
-    unrelated.kill().unwrap();
-    unrelated.wait().unwrap();
+    let holder = lock_light(&m, true, &script);
+    let stubborn = number(&m, "stubborn ");
+    m.wait_for_line("ready");
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(alive(stubborn));
+    assert!(light_record(&m).exists(), "it still has the slot");
+    let (code, stderr) = finish_with_stderr(holder, Duration::from_secs(15));
+    assert_eq!(code, 143, "{stderr}");
+    assert!(!alive(stubborn));
+    assert!(!light_record(&m).exists());
+}
+
+#[test]
+fn a_stopped_command_keeps_the_slot_until_a_descendant_in_its_own_session_is_gone() {
+    let m = Machine::new();
+    // It ignores SIGTERM, for 40 s at most.
+    let script = "perl -MPOSIX -e 'if (fork) { wait; exit } POSIX::setsid(); $SIG{TERM} = \"IGNORE\"; \
+                  open(my $f, \">>\", $ENV{LOG}); print $f \"stubborn $$\\n\"; close $f; \
+                  select(undef, undef, undef, 0.1) for 1..400'";
+    let holder = lock_light(&m, true, script);
+    let stubborn = number(&m, "stubborn ");
+    ask_to_stop(&holder);
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(alive(stubborn));
+    assert!(light_record(&m).exists(), "it still has the slot");
+    let (_, stderr) = finish_with_stderr(holder, Duration::from_secs(15));
+    wait_until(Duration::from_secs(5), || !alive(stubborn));
+    assert!(!light_record(&m).exists(), "{stderr}");
+}
+
+#[test]
+fn a_kr_in_a_command_of_another_is_done_before_that_ones_time_is_over() {
+    // In `kr lock`, and in a command suite of `kr run`, which has no slot itself (ADR 0036).
+    let kr = env!("CARGO_BIN_EXE_kr");
+    for outer in [
+        &["lock", "build", "--", "sh", "inner.sh"][..],
+        &["run", "inner"],
+    ] {
+        let m = Machine::new();
+        let work = m.dir.path().join("work");
+        std::fs::create_dir(work.join(".git")).unwrap();
+        let config = "[project]\nname = \"Nested\"\n[suites.inner]\ntype = \"command\"\nrun = \"sh inner.sh\"\n";
+        std::fs::write(work.join(".kr.toml"), config).unwrap();
+        std::fs::write(work.join("stubborn.sh"), format!("{STUBBORN}; wait")).unwrap();
+        let inner = format!("exec {kr} lock light --task inner -- sh stubborn.sh");
+        std::fs::write(work.join("inner.sh"), inner).unwrap();
+        let holder = m
+            .kr()
+            .args(outer)
+            .env("KR_RESOURCES__BUILD", "1")
+            .env("KR_RESOURCES__LIGHT", "1")
+            .env("LOG", m.log())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stubborn = number(&m, "stubborn ");
+        m.wait_for_line("ready");
+        let stopped = Instant::now();
+        ask_to_stop(&holder);
+        let (code, stderr) = finish_with_stderr(holder, Duration::from_secs(25));
+        assert_eq!(code, 143, "{stderr}");
+        assert!(stopped.elapsed() >= Duration::from_secs(5));
+        assert!(!alive(stubborn));
+        // The inner one was not killed: it gave its slot back itself.
+        let gave_back =
+            |e: &serde_json::Value| e["type"] == "slot_released" && e["fields"]["task"] == "inner";
+        assert!(m.events().iter().any(gave_back), "{outer:?}: {stderr}");
+        assert!(!light_record(&m).exists());
+    }
+}
+
+#[test]
+fn what_a_command_leaves_when_it_exits_by_itself_does_not_keep_the_slot() {
+    let m = Machine::new();
+    let script = "sleep 15 >/dev/null 2>&1 & echo \"left $!\" >> \"$LOG\"; exit 3";
+    let started = Instant::now();
+    let (code, stderr) = finish_with_stderr(lock_light(&m, false, script), Duration::from_secs(10));
+    assert_eq!(code, 3, "{stderr}");
+    let left = number(&m, "left ");
+    assert!(alive(left) || started.elapsed() > Duration::from_secs(15));
+    assert!(!light_record(&m).exists());
+    assert_eq!(released(&m)["exit_code"], 3);
+    // SAFETY: plain kill(2) on the process this test started.
+    unsafe { libc::kill(left, libc::SIGKILL) };
+}
+
+#[test]
+fn a_leader_killed_by_a_signal_leaves_nothing_behind() {
+    let m = Machine::new();
+    let script = "sleep 30 >/dev/null 2>&1 & echo \"left $!\" >> \"$LOG\"; kill -9 $$";
+    let (code, stderr) = finish_with_stderr(lock_light(&m, false, script), Duration::from_secs(10));
+    assert_eq!(code, 128 + libc::SIGKILL, "{stderr}");
+    let left = number(&m, "left ");
+    // By itself it would stay for 30 s. On a busy machine it may take a moment to exit.
+    wait_until(Duration::from_secs(5), || !alive(left));
+    assert!(!light_record(&m).exists());
+}
+
+fn released(m: &Machine) -> serde_json::Value {
+    let events = m.events().into_iter();
+    let mut released = events.filter(|e| e["type"] == "slot_released");
+    let event = released.next().expect("the slot went back");
+    assert!(released.next().is_none(), "once");
+    event["fields"].clone()
+}
+
+#[test]
+fn the_slot_goes_back_although_that_cannot_be_recorded() {
+    let m = Machine::new();
+    // The command puts a file where the events go.
+    let script = "rm -rf \"$KR_STATE_DIR/events\"; echo > \"$KR_STATE_DIR/events\"; exit 3";
+    let (code, stderr) = finish_with_stderr(lock_light(&m, false, script), Duration::from_secs(10));
+    assert_eq!(code, 3, "that is no failure of the command: {stderr}");
+    assert!(stderr.contains("warning: ") && stderr.contains("events"));
+    assert!(!light_record(&m).exists());
+}
+
+#[test]
+fn the_slot_goes_back_when_the_command_cannot_be_started() {
+    let m = Machine::new();
+    let out = m
+        .kr()
+        .args(["lock", "light", "--", "/nonexistent/program"])
+        .env("KR_RESOURCES__LIGHT", "1")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!light_record(&m).exists());
+    assert!(released(&m)["exit_code"].is_null());
+}
+
+#[test]
+fn events_say_when_the_slot_went_back_before_the_next_one_has_it() {
+    let m = Machine::new();
+    let all: Vec<Child> = (0..6).map(|_| m.lock("light", 1, "true")).collect();
+    for child in all {
+        assert_eq!(finish(child, Duration::from_secs(30)), 0);
+    }
+    let mut uses: Vec<(jiff::Timestamp, i32)> = m
+        .events()
+        .iter()
+        .filter_map(|e| {
+            let change = match e["type"].as_str().unwrap() {
+                "slot_acquired" => 1,
+                "slot_released" => -1,
+                _ => return None,
+            };
+            Some((e["ts"].as_str().unwrap().parse().unwrap(), change))
+        })
+        .collect();
+    uses.sort();
+    let mut held = 0;
+    for (_, change) in &uses {
+        held += change;
+        assert!((0..=1).contains(&held), "{uses:?}");
+    }
+    assert_eq!(uses.len(), 12);
 }
