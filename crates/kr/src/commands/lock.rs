@@ -445,8 +445,10 @@ mod tests {
         let command = ["sh", "-c", &script].map(str::to_owned);
         let ended = run_command(&command, Some(&mut slot), &[], &[], &[], limits).unwrap();
         assert_eq!(ended.code, hold::EXIT_RECLAIMED);
+        // By whether it still runs anything, which is what kr waits for. Its start time can be read
+        // for a moment longer, until the system is done with its exit.
         let left = std::fs::read_to_string(&pid).unwrap().trim().parse();
-        assert_eq!(kr_process::start_time(left.unwrap()), None);
+        assert_eq!(Machine.identity(left.unwrap()), None);
     }
 
     #[test]
