@@ -854,8 +854,12 @@ mod tests {
             json: false,
         };
         let loaded = ctx.load().unwrap();
-        let replay = Arc::new(kr_exec::ReplayRunner::new(Vec::new()));
-        let runner: Arc<dyn Runner> = replay.clone();
+        let fixtures =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let shutdown = fixtures.join("simctl/shutdown.json");
+        let mut shutdown = kr_exec::read_recording(&shutdown).unwrap();
+        *shutdown.args.last_mut().unwrap() = "udid-1".into();
+        let runner: Arc<dyn Runner> = Arc::new(kr_exec::ReplayRunner::new(vec![shutdown]));
         let take = |res| take(&ctx, &loaded, &runner, RunId::new(), res, "mine").unwrap();
         drop(take(Resource::Light));
         // One of its next steps would have to wait for this.
@@ -866,9 +870,10 @@ mod tests {
         std::fs::write(sims.join("udid-1.json"), left).unwrap();
         drop(take(Resource::Light));
         drop(take(Resource::Build));
-        let calls = replay.calls();
-        assert!(!calls.iter().any(|c| c.contains("simctl")), "{calls:?}");
         assert!(sims.join("udid-1.json").exists());
+        // It could have.
+        lease::shut_down_left(&ctx, &loaded, &runner, RunId::new()).unwrap();
+        assert!(!sims.join("udid-1.json").exists());
     }
 
     /// Two devices and `capacity` slots. Says which device is grabbed while `others` do what
