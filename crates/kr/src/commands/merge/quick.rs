@@ -364,7 +364,7 @@ pub(super) fn run(ctx: &Ctx, args: CheckArgs) -> Result<ExitCode> {
     let static_duration = started.elapsed().as_millis();
     let mut builds = Vec::new();
     if source_changed && problems.is_empty() {
-        builds = build::run(ctx, &*runner, &changed, &mut problems)?;
+        builds = build::run(ctx, &runner, &changed, &mut problems)?;
     }
     let compiled = !builds.is_empty() && builds.iter().all(|b| b["ok"] == true);
     let reconciliation = match (&args.decision, args.verification_run) {

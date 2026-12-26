@@ -103,6 +103,45 @@ fn pool_status_lists_pool_devices_only() {
 }
 
 #[test]
+fn pool_status_lists_what_nobody_leased_but_is_on_or_did_not_shut_down() {
+    let repo = Repo::new();
+    let sims = repo.home.path().join(".local/state/kr/sims");
+    std::fs::create_dir_all(&sims).unwrap();
+    let lease = r#"{"device":"Krill-Verify-1","project":"Krill","task":"ui test","pid":1000000,
+        "hold_id":7,"started":"2026-12-26T00:00:00Z"}"#;
+    std::fs::write(sims.join(format!("{KRILL_1}.json")), lease).unwrap();
+    std::fs::write(sims.join(format!("{KRILL_1}.failed")), "timed out").unwrap();
+    let run = |args: &[&str]| {
+        let replay = repo.replay(&[
+            ("simctl/list-runtimes.json", "", ""),
+            ("simctl/list-devices-booted.json", "", ""),
+        ]);
+        let out = repo.kr(replay).args(args).output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let text = run(&["pool", "status"]);
+    let (_, listed) = text.split_once("not leased, but not shut down:\n").unwrap();
+    let lines: Vec<&str> = listed.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    let krill = format!("  Krill-Verify-1 (iOS-18-6, {KRILL_1}) · Shutdown: left on by `ui test`");
+    assert!(lines[0].starts_with(&krill), "{text}");
+    assert!(lines[0].contains("did not shut down when kr asked it to at 20"));
+    // Outside this pool.
+    let other = "KrTest-Verify-1 (iOS-18-6, 2A3B86EB-E206-4C43-9C35-0F8124258FB6) · Booted: not started by kr, which leaves it alone";
+    assert_eq!(lines[1].trim(), other);
+
+    let json: serde_json::Value = serde_json::from_str(&run(&["pool", "--json"])).unwrap();
+    let found = &json["not_shut_down"];
+    assert_eq!(found[0]["left_by"]["task"], "ui test");
+    assert!(found[0]["shutdown_failed"].is_string());
+    assert_eq!(
+        (&found[1]["name"], &found[1]["left_by"]),
+        (&"KrTest-Verify-1".into(), &serde_json::Value::Null)
+    );
+}
+
+#[test]
 fn pool_list_is_pool_status() {
     let repo = Repo::new();
     let run = |args: &[&str]| {

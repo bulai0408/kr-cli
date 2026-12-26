@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -16,7 +17,7 @@ use crate::slots::End;
 
 pub(super) fn run(
     ctx: &Ctx,
-    runner: &dyn Runner,
+    runner: &Arc<dyn Runner>,
     changed: &BTreeSet<String>,
     problems: &mut Vec<Value>,
 ) -> Result<Vec<Value>> {

@@ -3,16 +3,20 @@
 //! boot, #108), and the boot. [`crate::slots::take_with_device`] gets the device together
 //! with its `sim` slot (ADR 0034).
 
+use std::io::Write;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use kr_events::{Event, EventKind, RunId};
+use kr_exec::Runner;
 use kr_process::Lock;
 use kr_resource::{Free, Resource, Wants};
 use kr_sim::{DeviceLocks, HeldDevice, Lease, LeaseHolder, PoolDevice, Released, Simctl};
 use serde_json::{Value, json};
 
+use crate::output::warn;
 use crate::without_kr::WithoutKr;
 use crate::{Ctx, Loaded};
 
@@ -36,6 +40,50 @@ pub fn is_free(locks: &DeviceLocks, udid: &str) -> Free {
         (true, true) => Free::LastChoice,
         (true, false) => Free::Yes,
     }
+}
+
+/// Shuts down the simulators that earlier leases left on, and says so (ADR 0036 §4).
+pub fn shut_down_left(
+    ctx: &Ctx,
+    loaded: &Loaded,
+    runner: &Arc<dyn Runner>,
+    run_id: RunId,
+) -> Result<()> {
+    let locks = DeviceLocks::new(kr_sim::locks_dir(&loaded.state_dir));
+    for left in locks.shut_down_left(runner) {
+        let (device, task) = (&left.lease.device, &left.lease.task);
+        match left.shutdown {
+            Ok(()) => {
+                record_left(loaded, run_id, &left.udid, &left.lease)?;
+                let text = match ctx.json {
+                    true => json!({ "shut_down_left": {
+                        "device": device, "udid": left.udid, "task": task,
+                    }})
+                    .to_string(),
+                    false => format!("shut down {device}, which `{task}` had left on"),
+                };
+                // Not `eprintln!`: it panics when stderr is gone.
+                let _ = writeln!(std::io::stderr(), "{text}");
+            }
+            // This kr was stopped, which says nothing about the device.
+            Err(_) if kr_exec::stop_signal().is_some() => {}
+            Err(e) => warn(format!("`{task}` left {device} on, and it stays on: {e:#}")),
+        }
+    }
+    Ok(())
+}
+
+/// Records that `left`, the lease that had the device before, did not shut it down.
+fn record_left(loaded: &Loaded, run_id: RunId, udid: &str, left: &LeaseHolder) -> Result<()> {
+    loaded.events().append(&Event::now(
+        run_id,
+        loaded.project(),
+        EventKind::SlotLeft,
+        json!({
+            "resource": "sim", "device": left.device, "udid": udid, "hold_id": left.hold_id,
+            "project": left.project, "task": left.task, "pid": left.pid,
+        }),
+    ))
 }
 
 /// What a task asks of the pool: any device of a kind, or one device.
@@ -295,16 +343,7 @@ impl Granted {
         let left = self.held.left().cloned();
         let lease = self.held.boot(simctl, loaded.project(), task)?;
         if let Some(left) = left {
-            loaded.events().append(&Event::now(
-                run_id,
-                loaded.project(),
-                EventKind::SlotLeft,
-                json!({
-                    "resource": "sim", "device": lease.name(), "udid": lease.udid(),
-                    "hold_id": left.hold_id, "project": left.project, "task": left.task,
-                    "pid": left.pid,
-                }),
-            ))?;
+            record_left(loaded, run_id, lease.udid(), &left)?;
         }
         let mut fields = json!({
             "device": lease.name(), "udid": lease.udid(), "kind": self.kind, "task": task,

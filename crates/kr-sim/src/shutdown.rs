@@ -1,5 +1,6 @@
-//! Shutting a leased device down (ADR 0036 §3). A [`crate::Lease`] is the only one that does, so
-//! nobody who runs something on the device has to think of it.
+//! Shutting a leased device down (ADR 0036 §3). A [`crate::Lease`] does that itself, so nobody who
+//! runs something on the device has to think of it. What a kr that was killed could not do any
+//! more, [`left`] does.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,12 +9,13 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
+use kr_exec::Output;
 use kr_process::{AtPath, Lock, stop};
 
 use crate::{Simctl, devices_in, ensure_ok};
 
 /// How long giving a device back may take, with both requests to shut it down. Also how long the
-/// request before a boot may take.
+/// request before a boot may take, and the one for a device that somebody else left on.
 const LIMIT: Duration = Duration::from_secs(30);
 /// How long after a stop signal the first request goes out. Whoever sent the signal may kill kr
 /// a second later, while a shutdown takes several. Once the request runs this long, CoreSimulator
@@ -47,6 +49,7 @@ impl Switch {
             udid,
             failed,
             lock,
+            goes_on: true,
         });
         Ok(Self {
             early: Early::watch(Arc::clone(&device))?,
@@ -89,15 +92,39 @@ impl Switch {
     }
 }
 
+/// Shuts down the device behind `lock` that its last lease left on. After a stop signal it lets go
+/// at once and notes nothing: that is not worth waiting for, and the next one asks again before it
+/// boots the device.
+pub(crate) fn left(simctl: Simctl, udid: String, failed: PathBuf, lock: Lock) -> Result<()> {
+    let device = Device {
+        simctl,
+        udid,
+        failed,
+        lock,
+        goes_on: false,
+    };
+    let asked = device.ask(LIMIT);
+    let left = LIMIT.saturating_sub(asked.took);
+    device.conclude(asked, left)
+}
+
 struct Device {
     simctl: Simctl,
     udid: String,
     /// Exists if kr could not shut it down; see [`crate::DeviceLocks::failed_lately`].
     failed: PathBuf,
     lock: Lock,
+    /// Whether a stop signal leaves the requests alone: the device is this kr's own to shut down.
+    goes_on: bool,
 }
 
 impl Device {
+    fn simctl<const N: usize>(&self, args: [&str; N], most: Duration) -> Result<Output> {
+        let mut command = self.simctl.command(args).timeout(most);
+        command.cleanup = self.goes_on;
+        self.simctl.runner.run(&command)
+    }
+
     /// Somebody deleted the state directory, and others may have the device since then (#153).
     /// While nobody started a new one, nobody else will shut it down either.
     fn is_anothers(&self) -> bool {
@@ -121,7 +148,7 @@ impl Device {
     /// One that is shut down already is fine.
     fn ask_once(&self, most: Duration) -> Asked {
         let started = Instant::now();
-        let out = self.simctl.clean_up(["shutdown", &self.udid], most);
+        let out = self.simctl(["shutdown", &self.udid], most);
         let timed_out = out.as_ref().is_ok_and(|out| out.timed_out);
         let killed = out.as_ref().is_ok_and(|out| out.killed);
         let done = out.and_then(|out| {
@@ -145,11 +172,12 @@ impl Device {
             self.forget_failure();
             return Ok(());
         };
-        if asked.killed && !asked.timed_out {
+        let stopped = !self.goes_on && stop::signal().is_some();
+        if stopped || asked.killed && !asked.timed_out {
             return Err(error);
         }
         let is_there = || -> Result<bool> {
-            let list = self.simctl.clean_up(["list", "devices", "-j"], left)?;
+            let list = self.simctl(["list", "devices", "-j"], left)?;
             Ok(devices_in(&list)?.has(&self.udid))
         };
         match asked.timed_out.then_some(true).or_else(|| is_there().ok()) {

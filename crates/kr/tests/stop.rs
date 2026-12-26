@@ -1,5 +1,5 @@
-//! What becomes of the simulator when `kr pool lease` is told to stop (ADR 0036 §3): real
-//! processes and signals, with a script in place of `xcrun`.
+//! What becomes of the simulator when `kr pool lease` is told to stop, or is killed (ADR 0036 §3
+//! and §4): real processes and signals, with a script in place of `xcrun`.
 #![allow(
     clippy::disallowed_methods,
     reason = "a test may start programs, and signal those it started"
@@ -216,6 +216,26 @@ impl Mac {
         read().trim().to_owned()
     }
 
+    /// `kr lock light` for a command that does nothing; what it said.
+    fn passes_by(&self) -> String {
+        let mut command = self.kr("passes by", 2);
+        command.args(["lock", "light", "--", "true"]);
+        let (code, said) = self.start(command).ends_within(SOON);
+        assert_eq!(code, Some(0), "{said}");
+        said
+    }
+
+    /// Its kr is killed and its command ends, so [`FIRST`] stays on.
+    fn leave_the_first_on(&self) {
+        let mut kr = self.lease("killed", 1, &["--udid", FIRST], PLAIN);
+        assert_eq!(self.device_of("killed"), FIRST);
+        kr.signal(libc::SIGKILL);
+        assert_eq!(kr.ends_within(SOON).0, None);
+        self.touch("killed.go");
+        until(SOON, "its command ends", || self.locks().is_free(FIRST));
+        assert!(self.is_on(FIRST));
+    }
+
     fn events(&self, kind: &str) -> usize {
         let dir = std::fs::read_dir(self.0.path().join("state/events")).into_iter();
         let files = dir.flatten().map(|f| f.unwrap().path());
@@ -410,4 +430,107 @@ fn a_second_stop_signal_ends_the_command_at_once_but_one_right_after_the_first_d
     // By itself that comes 15 s after the first.
     assert!(first.elapsed() < Duration::from_secs(8), "{said}");
     assert_eq!(code, Some(128 + libc::SIGKILL), "{said}");
+}
+
+#[test]
+fn a_device_that_a_killed_kr_left_on_is_shut_down_by_the_next_one_once_nobody_uses_it() {
+    let mac = Mac::new();
+    let mut kr = mac.lease("mine", 2, &[], STUBBORN);
+    assert_eq!(mac.device_of("mine"), FIRST);
+    let mut other = mac.lease("other", 2, &[], PLAIN);
+    assert_eq!(mac.device_of("other"), SECOND);
+    kr.signal(libc::SIGKILL);
+    assert_eq!(kr.ends_within(SOON).0, None);
+    // Its command goes on, and still uses the device.
+    let before = mac.calls();
+    assert_eq!(mac.passes_by(), "");
+    assert_eq!(mac.calls(), before);
+    assert!(mac.is_on(FIRST) && mac.is_on(SECOND));
+
+    mac.touch("mine.go");
+    until(SOON, "its command ends", || mac.locks().is_free(FIRST));
+    assert!(mac.is_on(FIRST));
+    let said = mac.passes_by();
+    assert_eq!(said, "shut down Stop-Verify-1, which `mine` had left on\n");
+    assert!(!mac.is_on(FIRST) && mac.is_on(SECOND));
+    let asked = ["shutdown UDID-1", "off UDID-1"].map(str::to_owned);
+    assert_eq!(mac.calls(), [&before[..], &asked].concat());
+    // The slot of that lease, and its device.
+    assert_eq!(mac.events("slot_left"), 1);
+
+    let before = mac.calls();
+    assert_eq!(mac.passes_by(), "");
+    assert_eq!(mac.calls(), before, "nothing is left to do");
+    mac.touch("other.go");
+    assert_eq!(other.ends_within(SOON).0, Some(0));
+}
+
+#[test]
+fn a_kr_killed_before_it_asked_again_leaves_that_to_the_next_one() {
+    let mac = Mac::new();
+    let mut kr = mac.lease("mine", 1, &[], STUBBORN);
+    assert_eq!(mac.device_of("mine"), FIRST);
+    kr.signal(libc::SIGTERM);
+    until(SOON, "it is shut down", || !mac.is_on(FIRST));
+    // The command boots it again.
+    mac.touch("UDID-1.on");
+    kr.signal(libc::SIGKILL);
+    assert_eq!(kr.ends_within(SOON).0, None);
+    mac.touch("mine.go");
+    until(SOON, "its command ends", || mac.locks().is_free(FIRST));
+    assert!(mac.is_on(FIRST));
+    mac.passes_by();
+    assert!(!mac.is_on(FIRST));
+}
+
+#[test]
+fn a_clean_up_that_hangs_delays_nobody_who_queues_and_lets_go_when_it_is_stopped() {
+    let mac = Mac::new();
+    let light = |task: &str| {
+        let mut command = mac.kr(task, 1);
+        command.args(["lock", "light", "--", "sh", "-c", PLAIN]);
+        mac.start(command)
+    };
+    let mut holder = light("holder");
+    mac.device_of("holder");
+    let mut queued = light("queued");
+    let said = || std::fs::read_to_string(&queued.stderr).unwrap();
+    until(SOON, "it queues", || said().contains("waiting for light"));
+    mac.leave_the_first_on();
+    mac.touch("UDID-1.shutdown-waits");
+    let before = mac.calls().len();
+    let mut cleaner = light("cleaner");
+    until(SOON, "it cleans up", || mac.calls().len() > before);
+
+    mac.touch("holder.go");
+    let freed = Instant::now();
+    mac.device_of("queued");
+    assert!(freed.elapsed() < Duration::from_secs(5));
+    assert_eq!(holder.ends_within(SOON).0, Some(0));
+    // Whoever wants the device waits for it as if it were leased.
+    let mut wants = mac.lease("wants", 1, &["--udid", FIRST], PLAIN);
+    until(SOON, "it waits for the device", || {
+        mac.events("device_wait") == 1
+    });
+    assert!(!mac.locks().is_free(FIRST) && !cleaner.is_over());
+
+    let stopped = Instant::now();
+    cleaner.signal(libc::SIGTERM);
+    let (code, said) = cleaner.ends_within(SOON);
+    assert!(stopped.elapsed() < Duration::from_secs(5));
+    assert_eq!(code, Some(128 + libc::SIGTERM), "{said}");
+    assert!(!said.contains("Stop-Verify-1"), "{said}");
+    assert!(!mac.locks().failed_lately(FIRST), "that says nothing");
+    until(SOON, "it is asked before it boots", || {
+        mac.calls().len() > before + 1
+    });
+    mac.forget("UDID-1.shutdown-waits");
+    assert_eq!(mac.device_of("wants"), FIRST);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(mac.is_on(FIRST), "nothing of the clean-up comes late");
+    for (kr, task) in [(&mut wants, "wants"), (&mut queued, "queued")] {
+        mac.touch(&format!("{task}.go"));
+        assert_eq!(kr.ends_within(SOON).0, Some(0));
+    }
+    assert!(!mac.is_on(FIRST));
 }

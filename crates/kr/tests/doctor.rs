@@ -57,7 +57,11 @@ fn doctor_with_args(
     args: &[&str],
 ) -> (Option<i32>, String) {
     std::fs::create_dir_all(home.join("repo/.git")).unwrap();
-    std::fs::write(home.join("repo/.kr.toml"), project).unwrap();
+    let file = home.join("repo/.kr.toml");
+    match project {
+        "" => drop(std::fs::remove_file(file)),
+        text => std::fs::write(file, text).unwrap(),
+    }
     if let Some(machine) = machine {
         std::fs::create_dir_all(home.join(".config/kr")).unwrap();
         std::fs::write(
@@ -238,4 +242,20 @@ fn doctor_shows_each_project_compilation_cache_and_the_size_limit() {
         "{text}"
     );
     assert!(text.contains("Krill 0.0 GB, last used 20"), "{text}");
+}
+
+#[test]
+fn doctor_lists_simulators_that_did_not_shut_down() {
+    let home = tempfile::tempdir().unwrap();
+    let sims = home.path().join(".local/state/kr/sims");
+    std::fs::create_dir_all(&sims).unwrap();
+    std::fs::write(sims.join("6BFDF46B-1778-4C7E-B901-4E825CB78C4D.failed"), "").unwrap();
+    let (code, text) = doctor_at(home.path(), PROJECT, None, true);
+    assert_eq!(code, Some(0), "{text}");
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(json["not_shut_down"][0]["name"], "Krill-Verify-1");
+    // Without a project too.
+    let (_, text) = doctor_at(home.path(), "", None, false);
+    let line = "unleased  Krill-Verify-1 (iOS-18-6, 6BFDF46B-1778-4C7E-B901-4E825CB78C4D) · Shutdown: did not shut down when kr asked it to at 20";
+    assert!(text.contains(line), "{text}");
 }
