@@ -14,7 +14,7 @@
 
 ## 决定
 
-- **采样时把 launchd 收养的、来自这棵树的进程算进来。** 每个进程有一个内核分配、开机期间不复用的 64 位唯一 ID，进程还记着 fork 它的父进程的唯一 ID。采样时除了 0030 的进程组和后代，再看本用户里父进程是 launchd 的进程：它自己的唯一 ID 或它父进程的唯一 ID 在上一次采样里，就算树里的进程，它的后代照常按父进程号找。每次采样记下树里所有进程的唯一 ID（`progress.ids`，存在槽位文件里），所以 kr 不在了时，`kr queue` 也用同一个判断。
+- **采样时把 launchd 收养的、来自这棵树的进程算进来。** 每个进程有一个内核分配、开机期间不复用的 64 位唯一 ID，进程还记着 fork 它的父进程的唯一 ID。采样时除了 0030 的进程组和后代，再看本用户里父进程是 launchd 的进程：它自己的唯一 ID 或它父进程的唯一 ID 在上一次采样里，就算树里的进程，它的后代照常按父进程号找。每次采样记下树里所有进程的唯一 ID（`progress.ids`，存在槽位文件里），所以 `kr queue` 也用同一个判断。kr 不在了以后，只有记录里的命令还带着这个名额的锁时才这样看（ADR 0036），否则它的号可能已经是别人的。
 - **收回时一起结束。** SIGTERM 和 SIGKILL 发给采样到的每个进程，包括收养来的，发之前核对唯一 ID（ADR 0036）。进程组只在组里还有进程时才发，因为树里还有收养的进程不代表组还在。
 - **只看本用户、只认这棵树。** 候选只取本用户的进程。唯一 ID 不复用，别的命令的进程对不上。
 - **唯一 ID 怎么读**：`proc_pidinfo(pid, PROC_PIDT_BSDINFOWITHUNIQID)` 一次给出 `proc_bsdinfo`（用户、父进程号）和 `proc_uniqidentifierinfo`（`p_uniqueid`、`p_puniqueid`）。这两个定义在 XNU 的 `bsd/sys/proc_info_private.h`，SDK 里没有，kr 照源码声明同样的结构（56 字节，源码里有静态断言）。`p_puniqueid` 只在 fork 时由 `pinsertchild` 写入（`bsd/kern/kern_proc.c`），收养时 `proc_reparentlocked`（`bsd/kern/kern_exit.c`）只改父进程指针和父进程号，所以收养后它仍指向原来的父进程。本机实测：父进程退出前后，子进程的 `p_puniqueid` 都是父进程的 `p_uniqueid`。
