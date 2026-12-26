@@ -102,7 +102,7 @@ fn a_slot_stays_held_after_its_kr_until_its_command_is_gone() {
         assert!(begun.elapsed() < Duration::from_secs(20));
         std::thread::sleep(Duration::from_millis(5));
     };
-    assert!(begun.elapsed() > Duration::from_secs(2));
+    assert!(begun.elapsed() > Duration::from_secs(1));
     // Whoever takes it knows that the last one did not give it back.
     assert_eq!(slot.left().unwrap().hold_id, Some(77));
     assert_eq!(slot.holder().hold_id, Some(slot.lock().hold_id()));

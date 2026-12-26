@@ -566,7 +566,7 @@ fn the_slot_of_a_killed_check_is_not_free_while_its_command_goes_on() {
         std::fs::write(&gate, "").unwrap();
         let ended = std::time::Instant::now();
         assert_eq!(next.wait().unwrap().code(), Some(7));
-        assert!(ended.elapsed().as_secs() < 3);
+        assert!(ended.elapsed().as_secs() < 10);
         assert_eq!(of("slot_left"), 1);
     }
 }

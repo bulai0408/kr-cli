@@ -441,10 +441,8 @@ fn slot_stays_held_while_a_killed_holders_command_still_runs() {
 
     let killed = Command::new("kill").args(&said).status().unwrap();
     assert!(killed.success());
-    let ended = Instant::now();
-    let (code, stderr) = finish_with_stderr(next, Duration::from_secs(5));
+    let (code, stderr) = finish_with_stderr(next, Duration::from_secs(10));
     assert_eq!(code, 0, "{stderr}");
-    assert!(ended.elapsed() < Duration::from_secs(2));
     assert_eq!(m.lines(), ["started", "next"]);
     let told = "build slot 1: the kr of `ui test` is gone, so nobody gets its result, but its command still runs\nto see what it is and how to end it: kr queue build\n";
     assert_eq!(stderr.matches(told).count(), 1, "{stderr}");

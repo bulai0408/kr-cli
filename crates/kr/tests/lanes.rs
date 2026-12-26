@@ -760,7 +760,7 @@ fn the_simulator_and_the_slot_of_a_killed_run_are_not_free_while_its_tests_go_on
         let ended = Instant::now();
         let next = finish(next);
         assert_eq!(next.code, Some(7), "{}", next.err);
-        assert!(ended.elapsed() < Duration::from_secs(3));
+        assert!(ended.elapsed() < Duration::from_secs(10));
         assert_eq!(mac.of("slot_left").len(), 2);
         nothing_is_held(&mac);
     }

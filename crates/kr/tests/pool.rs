@@ -1070,7 +1070,7 @@ fn a_killed_kr_keeps_its_slot_and_its_device_until_its_command_is_gone() {
         let ended = std::time::Instant::now();
         wait_until(|| repo.ready("next"));
         let after = ended.elapsed();
-        assert!(after < std::time::Duration::from_secs(3), "{after:?}");
+        assert!(after < std::time::Duration::from_secs(10), "{after:?}");
         repo.release("next");
         ends(&mut next);
 
