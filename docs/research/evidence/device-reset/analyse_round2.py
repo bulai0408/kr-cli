@@ -12,6 +12,8 @@ rows = [json.loads(x) for x in open(sys.argv[1], encoding="utf-8")]
 if len(sys.argv) > 2:
     with open(sys.argv[2], "w", encoding="utf-8") as f:
         for r in rows:
+            if (r.get("read") or {}).get("pasteboard", "left") != "left":  # the Mac's clipboard, which Device Hub copies into devices
+                r["read"]["pasteboard"] = "<other text>"
             f.write(re.sub(r"/Users/[^/\"]+/[^\" ]*", "<path>", json.dumps(r, ensure_ascii=False)) + "\n")
 mean = statistics.mean
 shares = [r for r in rows if r["kind"] == "share" and not r.get("again")]
