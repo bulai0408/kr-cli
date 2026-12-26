@@ -838,6 +838,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_kr_cleans_up_only_before_its_first_slot() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join("repo/.git")).unwrap();
+        let ctx = Ctx {
+            cwd: home.path().join("repo"),
+            env: [
+                ("HOME", home.path().to_str().unwrap()),
+                ("KR_RESOURCES__LIGHT", "1"),
+                ("KR_RESOURCES__BUILD", "1"),
+            ]
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .to_vec(),
+            json: false,
+        };
+        let loaded = ctx.load().unwrap();
+        let replay = Arc::new(kr_exec::ReplayRunner::new(Vec::new()));
+        let runner: Arc<dyn Runner> = replay.clone();
+        let take = |res| take(&ctx, &loaded, &runner, RunId::new(), res, "mine").unwrap();
+        drop(take(Resource::Light));
+        // One of its next steps would have to wait for this.
+        let sims = kr_sim::locks_dir(&loaded.state_dir);
+        std::fs::create_dir_all(&sims).unwrap();
+        let left = r#"{"device":"Verify-1","project":null,"task":"left","pid":1000000,
+            "hold_id":7,"started":"2026-12-26T00:00:00Z"}"#;
+        std::fs::write(sims.join("udid-1.json"), left).unwrap();
+        drop(take(Resource::Light));
+        drop(take(Resource::Build));
+        let calls = replay.calls();
+        assert!(!calls.iter().any(|c| c.contains("simctl")), "{calls:?}");
+        assert!(sims.join("udid-1.json").exists());
+    }
+
     /// Two devices and `capacity` slots. Says which device is grabbed while `others` do what
     /// they do: before, and `meanwhile` at the step `when`.
     fn grabbed(

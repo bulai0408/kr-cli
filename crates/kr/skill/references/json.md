@@ -32,6 +32,9 @@
   `device_waiters` are the tasks waiting for a pool device: {project, task, pid, kind,
   device, waited_seconds}; `device` is null when any device of the kind will do. They
   hold no slot, are not in `waiters`, and have waited since they joined the queue.
+- `kr pool status` and `kr doctor`: `not_shut_down` are the simulators without a lease that
+  are on, or that kr could not shut down: {name, udid, runtime_id, state, left_by (the
+  lease that left it on; null: not started by kr), shutdown_failed (when, or null)}.
 - `kr report`: `reclaimed_slots` {count, stall, max_hold, by_waiter (kr 0.1.9 or
   older), held_ms, slots};
   `device_waits` {min_wait_ms, leases_without_wait_time, kinds: [{project, kind, device,
