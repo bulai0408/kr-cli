@@ -59,6 +59,10 @@ impl Sample {
         args: &[&str],
         edit: impl Fn(Recording) -> Vec<Recording>,
     ) -> (Option<i32>, String) {
+        self.check_files(self.edited(recording, edit), args)
+    }
+
+    fn edited(&self, recording: &str, edit: impl Fn(Recording) -> Vec<Recording>) -> Vec<String> {
         let dir = root().join("tests/fixtures/check").join(recording);
         let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
             .unwrap()
@@ -75,7 +79,7 @@ impl Sample {
                 files.push(file.display().to_string());
             }
         }
-        self.check_files(files, args)
+        files
     }
 
     fn state(&self) -> PathBuf {
@@ -83,9 +87,18 @@ impl Sample {
     }
 
     fn check_files(&self, files: Vec<String>, args: &[&str]) -> (Option<i32>, String) {
-        let out = Command::cargo_bin("kr")
-            .unwrap()
-            .env_clear()
+        let args = [&["check"], args].concat();
+        let out = Command::from_std(self.kr(&files, &args)).output().unwrap();
+        let canonical = self.home.path().canonicalize().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout)
+            .replace(canonical.to_str().unwrap(), "<home>")
+            .replace(self.home.path().to_str().unwrap(), "<home>");
+        (out.status.code(), text)
+    }
+
+    fn kr(&self, files: &[String], args: &[&str]) -> std::process::Command {
+        let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("kr"));
+        cmd.env_clear()
             .env("HOME", self.home.path())
             .env("NO_COLOR", "1")
             .env("KR_REPLAY", files.join(":"))
@@ -94,15 +107,8 @@ impl Sample {
             // The default cache limit depends on this Mac's disk.
             .env("KR_COMPILATION_CACHE__LIMIT", "8G")
             .current_dir(self.home.path().join("repo"))
-            .arg("check")
-            .args(args)
-            .output()
-            .unwrap();
-        let canonical = self.home.path().canonicalize().unwrap();
-        let text = String::from_utf8_lossy(&out.stdout)
-            .replace(canonical.to_str().unwrap(), "<home>")
-            .replace(self.home.path().to_str().unwrap(), "<home>");
-        (out.status.code(), text)
+            .args(args);
+        cmd
     }
 
     fn events(&self) -> Vec<serde_json::Value> {
@@ -485,4 +491,82 @@ fn a_build_that_cannot_be_ended_keeps_its_slot() {
     let events = s.events();
     let of = |kind: &str| events.iter().filter(|e| e["type"] == kind).count();
     assert_eq!((of("slot_acquired"), of("slot_released")), (1, 0));
+}
+
+/// In the command that generates the project.
+const GENERATES: &str = "generate";
+
+#[test]
+fn a_kr_in_a_command_of_a_check_does_not_wait_for_the_slot_around_it() {
+    for wanted in [GENERATES, "build-for-testing"] {
+        let s = Sample::new(|c| c);
+        let kr = assert_cmd::cargo::cargo_bin("kr");
+        let ran = s.home.path().join("ran");
+        // Ended after 5 s should it wait after all.
+        let script = format!(
+            "'{kr}' lock build -- touch '{ran}' & for i in $(seq 50); do [ -e '{ran}' ] && break; sleep 0.1; done; [ -e '{ran}' ] || kill $!; wait",
+            kr = kr.display(),
+            ran = ran.display()
+        );
+        let (code, out) = s.check_edited("pass", &[], |mut r| {
+            if r.args.iter().any(|a| a.contains(wanted)) {
+                r.really = Some(script.clone());
+            }
+            vec![r]
+        });
+        assert_eq!(code, Some(0), "{out}");
+        assert!(ran.exists());
+        let events = s.events();
+        let slots = events.iter().filter(|e| e["type"] == "slot_acquired");
+        assert_eq!(slots.count(), 1);
+    }
+}
+
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a test may start programs, and signal those it started"
+)]
+fn the_slot_of_a_killed_check_is_not_free_while_its_command_goes_on() {
+    // Also that of the first command, which generates the project.
+    for wanted in [GENERATES, "build-for-testing"] {
+        let s = Sample::new(|c| c);
+        let file = |name: &str| s.home.path().join(name);
+        let (runs, gate) = (file("runs"), file("gate"));
+        // 40 s at most, or until its directory is gone.
+        let script = format!(
+            "echo $$ > '{runs}'; for i in $(seq 400); do [ -e '{gate}' ] && break; [ -e '{runs}' ] || break; sleep 0.1; done",
+            runs = runs.display(),
+            gate = gate.display()
+        );
+        let files = s.edited("pass", |mut r| {
+            if r.args.iter().any(|a| a.contains(wanted)) {
+                r.really = Some(script.clone());
+            }
+            vec![r]
+        });
+        let wait = |what: &str, is: &dyn Fn() -> bool| {
+            let begun = std::time::Instant::now();
+            while !is() {
+                assert!(begun.elapsed().as_secs() < 30, "{what}");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        let mut check = s.kr(&files, &["check"]).spawn().unwrap();
+        wait(wanted, &|| runs.exists());
+        check.kill().unwrap();
+        check.wait().unwrap();
+
+        let next = ["lock", "build", "--", "sh", "-c", "exit 7"];
+        let mut next = s.kr(&files[..0], &next).spawn().unwrap();
+        let of = |kind: &str| s.events().iter().filter(|e| e["type"] == kind).count();
+        wait("it is told", &|| of("slot_orphaned") == 1);
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        assert!(next.try_wait().unwrap().is_none());
+        std::fs::write(&gate, "").unwrap();
+        let ended = std::time::Instant::now();
+        assert_eq!(next.wait().unwrap().code(), Some(7));
+        assert!(ended.elapsed().as_secs() < 3);
+        assert_eq!(of("slot_left"), 1);
+    }
 }

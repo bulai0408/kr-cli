@@ -6,7 +6,7 @@
 
 use kr_config::ProjectConfig;
 use kr_exec::{Command, RealRunner, Runner};
-use kr_sim::{DeviceLocks, LeaseHolder, Simctl, plan, sync};
+use kr_sim::{DeviceLocks, Simctl, plan, sync};
 
 fn project() -> ProjectConfig {
     toml::from_str(
@@ -79,15 +79,9 @@ fn real_pool_sync_lease_and_release() {
     )
     .unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let holder = LeaseHolder {
-        project: None,
-        task: "integration".into(),
-        pid: std::process::id(),
-        started: jiff::Timestamp::now(),
-    };
     let locks = DeviceLocks::new(dir.path());
-    let held = locks.try_hold(&devices[0], &holder).unwrap().unwrap();
-    let lease = held.boot(&simctl).unwrap();
+    let held = locks.try_hold(&devices[0]).unwrap().unwrap();
+    let lease = held.boot(&simctl, None, "integration").unwrap();
     let udid = lease.udid().to_owned();
     assert_eq!(state_of(&simctl, &udid), "Booted");
 

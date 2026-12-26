@@ -2,6 +2,7 @@
 //! `slot_reclaimed` event, and what kr tells the user. Only the kr that has the slot takes it
 //! back, from the command it started (ADR 0036).
 
+use std::io::Write;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -127,11 +128,12 @@ pub fn fields(
 
 /// Tells the user.
 pub fn tell(ctx: &crate::Ctx, fields: Value) {
-    if ctx.json {
-        eprintln!("{}", json!({ "reclaimed": fields }));
-    } else {
-        eprintln!("{}", message(&fields));
-    }
+    let text = match ctx.json {
+        true => json!({ "reclaimed": fields }).to_string(),
+        false => message(&fields),
+    };
+    // Not `eprintln!`: it panics when stderr is gone, and kr would exit with another code.
+    let _ = writeln!(std::io::stderr(), "{text}");
 }
 
 /// One paragraph: what was taken back, why, and how to change the limit.

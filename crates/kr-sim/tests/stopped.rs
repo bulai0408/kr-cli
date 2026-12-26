@@ -6,7 +6,7 @@ mod fake;
 
 use std::time::{Duration, Instant};
 
-use fake::{Answer, Fake, LIMIT, hold, locks_in};
+use fake::{Answer, Fake, LIMIT, boot, hold, locks_in};
 use kr_sim::Simctl;
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -19,7 +19,7 @@ fn a_stop_signal_shuts_every_leased_device_down_early_and_again_at_the_end() {
     let fake = Fake::new();
     let simctl = Simctl::new(fake.clone(), None);
     let [works, slow, late, fails] =
-        ["WORKS", "SLOW", "UDID-1", "FAILS"].map(|udid| hold(&locks, udid).boot(&simctl).unwrap());
+        ["WORKS", "SLOW", "UDID-1", "FAILS"].map(|udid| boot(&locks, udid, &simctl).unwrap());
     let untouched = hold(&locks, "UNTOUCHED");
     fake.forget();
     fake.answers_for("SLOW", &[Answer::WorksAfter(2 * SECOND)]);
@@ -71,7 +71,11 @@ fn a_stop_signal_shuts_every_leased_device_down_early_and_again_at_the_end() {
     assert!(!locks.failed_lately("FAILS"));
 
     // What was never touched stays so, and is given back.
-    let error = untouched.boot(&simctl).err().unwrap().to_string();
+    let error = untouched
+        .boot(&simctl, None, "mine")
+        .err()
+        .unwrap()
+        .to_string();
     let expected = "stopped by signal 15 before Stop-Verify-UNTOUCHED was booted";
     assert_eq!(error, expected);
     assert_eq!(asked("UNTOUCHED"), 0);

@@ -67,7 +67,7 @@ mod tests {
             task: task.into(),
             pid: std::process::id(),
             child_pid: None,
-            child_started: None,
+            hold_id: None,
             started: Timestamp::now(),
             worktree: Some("/wt".into()),
             limits: None,

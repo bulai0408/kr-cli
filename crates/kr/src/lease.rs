@@ -7,13 +7,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
-use jiff::Timestamp;
 use kr_events::{Event, EventKind, RunId};
 use kr_process::Lock;
-use kr_resource::{Free, Wants};
+use kr_resource::{Free, Resource, Wants};
 use kr_sim::{DeviceLocks, HeldDevice, Lease, LeaseHolder, PoolDevice, Released, Simctl};
 use serde_json::{Value, json};
 
+use crate::without_kr::WithoutKr;
 use crate::{Ctx, Loaded};
 
 /// The task no longer needs the device it queues for (see [`Request::unneeded`]).
@@ -112,27 +112,30 @@ impl<'a> Request<'a> {
         self.unneeded.is_some_and(|u| u.load(Ordering::Relaxed))
     }
 
-    /// Reserves the device `udid`, one of the candidates, for `task` if it is free.
-    pub fn try_hold(
-        &self,
-        udid: &str,
-        project: Option<&str>,
-        task: &str,
-    ) -> Result<Option<HeldDevice>> {
-        let holder = LeaseHolder {
-            project: project.map(str::to_owned),
-            task: task.to_owned(),
-            pid: std::process::id(),
-            started: Timestamp::now(),
-        };
-        let device = self
-            .candidates
-            .iter()
-            .find(|d| d.udid.as_deref() == Some(udid));
-        match device {
-            Some(device) => self.locks.try_hold(device, &holder),
+    /// Reserves the device `udid`, one of the candidates, if it is free.
+    pub fn try_hold(&self, udid: &str) -> Result<Option<HeldDevice>> {
+        let mut candidates = self.candidates.iter();
+        match candidates.find(|d| d.udid.as_deref() == Some(udid)) {
+            Some(device) => self.locks.try_hold(device),
             None => Ok(None),
         }
+    }
+
+    /// The devices this waits for that a command still has whose kr seems to be gone.
+    pub fn without_kr(&self) -> Vec<WithoutKr<'_>> {
+        let devices = self.candidates.iter().filter_map(|device| {
+            let udid = device.udid.as_deref()?;
+            let holder = self.locks.without_kr(udid)?;
+            Some(WithoutKr {
+                hold_id: holder.hold_id,
+                task: holder.task,
+                name: device.name.clone(),
+                resource: Resource::Sim,
+                fields: json!({ "device": device.name, "udid": udid }),
+                carriers: Box::new(move || self.locks.carriers(udid, holder.hold_id)),
+            })
+        });
+        devices.collect()
     }
 
     /// The device `held` for this request after waiting `waited` for it.
@@ -289,7 +292,20 @@ impl Granted {
         task: &str,
         slot: u32,
     ) -> Result<Leased> {
-        let lease = self.held.boot(simctl)?;
+        let left = self.held.left().cloned();
+        let lease = self.held.boot(simctl, loaded.project(), task)?;
+        if let Some(left) = left {
+            loaded.events().append(&Event::now(
+                run_id,
+                loaded.project(),
+                EventKind::SlotLeft,
+                json!({
+                    "resource": "sim", "device": lease.name(), "udid": lease.udid(),
+                    "hold_id": left.hold_id, "project": left.project, "task": left.task,
+                    "pid": left.pid,
+                }),
+            ))?;
+        }
         let mut fields = json!({
             "device": lease.name(), "udid": lease.udid(), "kind": self.kind, "task": task,
             "slot": slot, "candidates": self.candidates,

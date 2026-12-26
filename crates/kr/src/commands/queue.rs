@@ -6,8 +6,9 @@ use anyhow::Result;
 use clap::Args;
 use jiff::Timestamp;
 use kr_events::{Event, EventKind, EventLog};
+use kr_process::{Carrier, Looks};
 use kr_resource::hold::no_progress_for;
-use kr_resource::{Holder, Resource, Status, estimate_waits};
+use kr_resource::{Holder, Pool, Resource, Status, estimate_waits};
 use serde_json::{Value, json};
 
 use super::{human_duration, resource_parser};
@@ -23,6 +24,8 @@ pub struct QueueArgs {
 
 /// How many recent releases the average hold time is taken from.
 const HISTORY: usize = 20;
+/// Between two looks at a slot that seems to have lost its kr ([`Looks`]).
+const LOOK_AGAIN: Duration = Duration::from_millis(100);
 
 pub fn run(ctx: &Ctx, args: QueueArgs) -> Result<ExitCode> {
     let loaded = ctx.load()?;
@@ -48,8 +51,9 @@ pub fn run(ctx: &Ctx, args: QueueArgs) -> Result<ExitCode> {
     };
     let mut views = Vec::new();
     for res in resources {
-        let status = pool.status(res, loaded.capacity(res, runner.as_ref())?)?;
-        let mut v = view(&status, avg_hold(&log, res), now);
+        let capacity = loaded.capacity(res, runner.as_ref())?;
+        let (status, orphans) = status_and_orphans(&pool, res, capacity)?;
+        let mut v = view(&status, &orphans, avg_hold(&log, res), now);
         v["device_waiters"] = pool
             .aside(res)?
             .iter()
@@ -86,6 +90,30 @@ pub fn run(ctx: &Ctx, args: QueueArgs) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The slots whose kr is gone while a command still has them, and which processes that are.
+type Orphans = BTreeMap<u32, Vec<Carrier>>;
+
+fn status_and_orphans(pool: &Pool, res: Resource, capacity: u32) -> Result<(Status, Orphans)> {
+    let look = |looks: &mut Looks| -> Result<_> {
+        let status = pool.status(res, capacity)?;
+        let without_kr = status.holders.iter().filter_map(|h| h.without_kr).collect();
+        let certain = looks.again(without_kr);
+        Ok((status, certain))
+    };
+    let mut looks = Looks::default();
+    let (mut status, mut certain) = look(&mut looks)?;
+    if status.holders.iter().any(|h| h.without_kr.is_some()) {
+        std::thread::sleep(LOOK_AGAIN);
+        (status, certain) = look(&mut looks)?;
+    }
+    let orphans = status.holders.iter().filter_map(|h| {
+        let hold_id = h.without_kr.filter(|id| certain.contains(id))?;
+        Some((h.slot, pool.carriers(res, h.slot, hold_id)))
+    });
+    let orphans = orphans.collect();
+    Ok((status, orphans))
 }
 
 /// Replay transitions per task; another lane's slot must not hide a waiting task.
@@ -192,12 +220,19 @@ pub fn estimates(status: &Status, avg: Option<Duration>, now: Timestamp) -> Vec<
         .collect()
 }
 
-fn view(status: &Status, avg: Option<Duration>, now: Timestamp) -> Value {
+fn view(status: &Status, orphans: &Orphans, avg: Option<Duration>, now: Timestamp) -> Value {
     let holders: Vec<Value> = status
         .holders
         .iter()
         .map(|h| {
-            let mut v = json!({ "slot": h.slot, "orphan": h.orphan });
+            let orphan = orphans.get(&h.slot);
+            let mut v = json!({ "slot": h.slot, "orphan": orphan.is_some() });
+            if let Some(processes) = orphan {
+                let processes = processes.iter();
+                v["processes"] = processes
+                    .map(|p| json!({ "pid": p.pid(), "name": p.name() }))
+                    .collect();
+            }
             if let Some(holder) = &h.holder {
                 v["project"] = json!(holder.project);
                 v["task"] = json!(holder.task);
@@ -209,10 +244,13 @@ fn view(status: &Status, avg: Option<Duration>, now: Timestamp) -> Value {
                 v["stall_after_seconds"] = json!(limits.stall_after_secs);
                 v["max_hold_seconds"] = json!(limits.max_hold_secs);
                 // Judged against a fresh sample: a holder writes at most every 5 s, and
-                // nobody writes the record of an orphan.
+                // nobody writes the record of an orphan. The ID of its command may be somebody
+                // else's by now, unless that still has the slot.
+                let is_its = |pid: &u32| orphan.is_none_or(|o| o.iter().any(|p| p.pid() == *pid));
                 let still = holder.progress.as_ref().map(|p| {
                     let sample = holder
                         .child_pid
+                        .filter(is_its)
                         .and_then(|pgid| kr_process::sample(pgid, Some(&p.sample)));
                     no_progress_for(p, sample.as_ref(), now, limits.min_cpu())
                 });
@@ -278,7 +316,7 @@ fn print_human(v: &Value) {
     for h in holders {
         let who = describe(h);
         let orphan = if h["orphan"] == true {
-            " ORPHAN: kr is gone but its command still runs; kill it if it is stuck"
+            " · ORPHAN"
         } else {
             ""
         };
@@ -302,6 +340,9 @@ fn print_human(v: &Value) {
             h["slot"],
             secs(&h["held_seconds"])
         );
+        if h["orphan"] == true {
+            print_orphan(h);
+        }
     }
     for (i, w) in waiters.iter().enumerate() {
         let eta = if w["eta_seconds"].is_null() {
@@ -346,6 +387,24 @@ fn print_human(v: &Value) {
     }
 }
 
+/// What still has the slot, and how to end it. Only here: kr has just looked, and somebody reads
+/// it now.
+fn print_orphan(holder: &Value) {
+    println!("    its kr is gone, so nobody gets its result, but its command still runs");
+    let processes = holder["processes"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    if processes.is_empty() {
+        println!("    the system does not say which processes that are");
+        return;
+    }
+    for p in processes {
+        println!("    {} {}", p["pid"], p["name"].as_str().unwrap_or("?"));
+    }
+    let pids: Vec<String> = processes.iter().map(|p| p["pid"].to_string()).collect();
+    println!("    to end it now: kill {}", pids.join(" "));
+}
+
 fn describe(v: &Value) -> String {
     let mut parts = Vec::new();
     if let Some(p) = v["project"].as_str() {
@@ -354,7 +413,8 @@ fn describe(v: &Value) -> String {
     if let Some(t) = v["task"].as_str() {
         parts.push(t.to_owned());
     }
-    if let Some(pid) = v["pid"].as_u64() {
+    // Those of an orphan's kr and command may be somebody else's by now.
+    if let Some(pid) = v["pid"].as_u64().filter(|_| v["orphan"] != true) {
         match v["child_pid"].as_u64() {
             Some(child) => parts.push(format!("pid {pid} (command {child})")),
             None => parts.push(format!("pid {pid}")),

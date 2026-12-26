@@ -13,7 +13,8 @@
 //! Nothing here hands out a target for a signal. Process IDs that others see are to be shown.
 //!
 //! A [`Lock`] (a slot, a device) knows which commands were started for it, and is not given
-//! back before all of them are collected.
+//! back before all of them are collected. The commands carry it, so it outlives a kr that is
+//! killed.
 
 #[cfg(test)]
 mod fake;
@@ -23,7 +24,7 @@ pub mod stop;
 mod sys;
 mod tree;
 
-pub use lock::{Lock, Uncollected};
+pub use lock::{AtPath, Carrier, Lock, Looks, Seen, Uncollected, carriers, look, record_of};
 pub use own::{Ended, INNER_VAR, KILL_CONFIRM, Look, OwnChild, grace};
 pub use tree::{Sample, sample};
 
@@ -118,11 +119,4 @@ impl System for OneStays {
             _ => Machine.signal(pid, version, signal),
         }
     }
-}
-
-/// When process `pid`, of any user, started, as the system reports it: microseconds since the
-/// epoch on macOS, clock ticks since boot on Linux. Only compared for equality. `None` if there
-/// is no such process.
-pub fn start_time(pid: u32) -> Option<u64> {
-    sys::started(pid)
 }

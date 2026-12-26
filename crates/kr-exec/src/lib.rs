@@ -35,8 +35,8 @@ pub struct Command {
     pub timeout: Option<Duration>,
     /// It must run even after kr received a stop signal, which does not end it either.
     pub cleanup: bool,
-    /// What it uses: the slots and devices that are not given back before it is collected
-    /// (ADR 0036).
+    /// What it uses: the slots and devices that are not given back before it is collected. It
+    /// carries their locks, so they stay held for it even if kr is killed (ADR 0036).
     pub locks: Vec<Lock>,
 }
 
@@ -103,6 +103,8 @@ impl fmt::Display for Command {
 pub struct Output {
     /// Exit code, or 128 + signal number if it was killed. `None` if it could not be ended.
     pub status: Option<i32>,
+    /// A signal killed it. The status alone does not tell: `simctl` has exit codes above 128.
+    pub killed: bool,
     /// For [`Runner::run_logged`] on a real process: the tail of the combined log.
     pub stdout: String,
     pub stderr: String,
@@ -350,6 +352,7 @@ fn watch(
     };
     Ok(Output {
         status: ended.status.and_then(code),
+        killed: ended.status.is_none_or(|status| status.signal().is_some()),
         stdout: String::new(),
         stderr: String::new(),
         timed_out,
@@ -410,10 +413,10 @@ pub struct Recording {
     /// Files the command leaves, which a replay writes. Recording does not see them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub writes: Vec<Written>,
-    /// A shell command that a replay of this call really runs, with the locks of the call, for
-    /// tests of what kr does about processes. With `until`, only until that file is there: then
-    /// the replay panics (`panics`) or ends the command. The output is the recorded one.
-    /// Recording does not set it.
+    /// A shell command that a replay of this call really runs, with the locks and the environment
+    /// of the call, for tests of what kr does about processes. With `until`, only until that file
+    /// is there: then the replay panics (`panics`) or ends the command. The output is the
+    /// recorded one. Recording does not set it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub really: Option<String>,
     /// One more process seems to belong to what `really` runs, and to outlive SIGKILL.
@@ -455,7 +458,7 @@ impl Recording {
     /// Runs `really`, up to where the replay goes on without it.
     fn run_really(&self, script: &str, cmd: &Command) -> Result<()> {
         let mut command = std::process::Command::new("sh");
-        command.args(["-c", script]);
+        command.args(["-c", script]).envs(cmd.env.iter().cloned());
         let (system, grace): (&'static (dyn System + Sync), _) = match self.stays {
             true => (&OneStays, Duration::from_millis(200)),
             false => (&Machine, grace()),
@@ -480,6 +483,7 @@ impl Recording {
     fn output(&self) -> Output {
         Output {
             status: self.status,
+            killed: false,
             stdout: self.stdout.clone(),
             stderr: self.stderr.clone(),
             timed_out: self.timed_out,
@@ -540,11 +544,7 @@ impl Runner for ReplayRunner {
     fn run(&self, cmd: &Command) -> Result<Output> {
         // Like a real one, it does not start after a stop signal, ends early on one, and ends at
         // its timeout.
-        let stopped = || match stop_signal().filter(|_| !cmd.cleanup) {
-            Some(signal) => Err(interrupted_err(cmd, signal, None)),
-            None => Ok(()),
-        };
-        stopped()?;
+        may_start(cmd)?;
         let mut pending = self.pending.lock().unwrap();
         if let Some(i) = pending.iter().position(|r| r.matches(cmd)) {
             let rec = match pending[i].repeats {
@@ -565,10 +565,11 @@ impl Runner for ReplayRunner {
             let started = Instant::now();
             let duration = duration.unwrap_or_default();
             while started.elapsed() < duration || until.as_ref().is_some_and(|f| !f.exists()) {
-                stopped()?;
+                may_start(cmd)?;
                 if cmd.timeout.is_some_and(|limit| started.elapsed() >= limit) {
                     return Ok(Output {
                         status: Some(128 + libc::SIGTERM),
+                        killed: true,
                         timed_out: true,
                         ..out
                     });
@@ -717,6 +718,7 @@ impl<R: Runner> Runner for RecordingRunner<R> {
             cmd,
             &Output {
                 status: Some(0),
+                killed: false,
                 stdout: String::new(),
                 stderr: String::new(),
                 timed_out: false,
@@ -743,6 +745,32 @@ impl<R: Runner> Runner for RecordingRunner<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A command that is over, and its pipes, which nobody has read.
+    fn over(script: &str) -> Pipes {
+        let (pipes, out, err) = Pipes::new().unwrap();
+        let cmd = Command::new("sh").args(["-c", script]);
+        let mut child = spawn(&cmd, out, err, RUN_LIMIT).unwrap();
+        while !matches!(child.look().unwrap(), Look::Over(_)) {
+            std::thread::sleep(Duration::from_millis(5));
+            child.leave().unwrap();
+        }
+        pipes
+    }
+
+    #[test]
+    fn what_a_command_wrote_just_before_it_was_over_is_read_too() {
+        // Its background holds the pipes, so their end never comes.
+        let pipes = over("sleep 5 & printf out; printf err >&2");
+        assert_eq!(pipes.finish().unwrap(), ["out", "err"]);
+    }
+
+    #[test]
+    fn the_end_of_the_pipes_is_no_reason_to_wait_longer() {
+        let mut pipes = over("true");
+        assert!(pipes.read(RUN_LIMIT).unwrap(), "their end came");
+        assert!(!pipes.read(Duration::ZERO).unwrap());
+    }
 
     #[test]
     fn a_command_over_its_limit_has_timed_out_though_its_leader_exited_by_then() {

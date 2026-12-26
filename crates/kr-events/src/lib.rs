@@ -66,8 +66,18 @@ pub enum EventKind {
     /// ended), by (`holder`; kr 0.1.9 and older also had `waiter`, when the holder's kr was
     /// gone, ADR 0036), pid and `child_pid` of the holder. Written after its `slot_released`.
     SlotReclaimed,
-    /// A nested `kr lock` claimed a held slot it could not prove it owns.
+    /// A nested `kr lock` was started under a slot that has been given back since.
     ReentryDenied,
+    /// Whoever waits found that the kr of a slot or a pool device is gone while its command
+    /// still runs (ADR 0036 §5). Fields: resource, slot, or device and udid; `hold_id` (names
+    /// that hold; several waiters can each write one of these), task, programs (names of the
+    /// processes that have it; empty if the system did not say), waiter (the task that waits).
+    SlotOrphaned,
+    /// A kr took a slot or leased a pool device and found the record of the one before, who did
+    /// not give it back: that kr was killed. Fields: resource, slot, or device and udid;
+    /// `hold_id`, project, task and pid of the one before. For a device it means that nobody
+    /// shut it down until now.
+    SlotLeft,
     /// Heavy work is waiting because the machine is too busy. Fields include resource,
     /// task, pid, threshold, max_wait_seconds (budget at this event), reason, and
     /// load/pressure (or sample after giving a slot back).

@@ -19,7 +19,8 @@ impl Pipes {
         Ok((Self(pipes), to_out.into(), to_err.into()))
     }
 
-    /// Waits up to `most` for something to read, and reads what is there. False if nothing came.
+    /// Waits up to `most` for something to read, and reads what is there. False if nothing came,
+    /// not even the end of a pipe: that comes just before the command is over.
     pub fn read(&mut self, most: Duration) -> io::Result<bool> {
         if self.0.iter().all(|(pipe, _)| pipe.is_none()) {
             std::thread::sleep(most);
@@ -48,11 +49,9 @@ impl Pipes {
             // Does not wait: there is something, or this is the end.
             match from.read(&mut buffer)? {
                 0 => *pipe = None,
-                n => {
-                    text.extend_from_slice(&buffer[..n]);
-                    came = true;
-                }
+                n => text.extend_from_slice(&buffer[..n]),
             }
+            came = true;
         }
         Ok(came)
     }

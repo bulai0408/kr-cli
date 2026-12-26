@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use kr_exec::{Command, Output, Runner};
-use kr_sim::{DeviceLocks, HeldDevice, LeaseHolder, PoolDevice};
+use kr_sim::{DeviceLocks, HeldDevice, Lease, PoolDevice, Simctl};
 
 pub const UDID: &str = "UDID-1";
 /// All that giving a device back may take for shutting it down.
@@ -19,6 +19,8 @@ pub enum Answer {
     Fails,
     FailsAfter(Duration),
     WorksAfter(Duration),
+    /// A signal kills it, e.g. one to all that kr started.
+    Killed,
     /// It takes longer than it may. Nobody waits for that here.
     Late,
 }
@@ -82,6 +84,7 @@ impl Runner for Fake {
         self.commands.lock().unwrap().push(cmd.clone());
         let mut out = Output {
             status: Some(0),
+            killed: false,
             stdout: String::new(),
             stderr: String::new(),
             timed_out: false,
@@ -101,8 +104,9 @@ impl Runner for Fake {
                 out.status = Some(1);
                 out.stderr = "it does not work".into();
             }
+            Some(Answer::Killed) => (out.status, out.killed) = (Some(143), true),
             Some(Answer::Late) => {
-                out.status = Some(143);
+                (out.status, out.killed) = (Some(143), true);
                 out.timed_out = true;
                 let limit = cmd.timeout.expect("nothing takes forever");
                 out.stderr = format!("timed out after {}s", limit.as_secs());
@@ -128,11 +132,11 @@ pub fn hold(locks: &DeviceLocks, udid: &str) -> HeldDevice {
         state: None,
         issue: None,
     };
-    let holder = LeaseHolder {
-        project: None,
-        task: "mine".into(),
-        pid: std::process::id(),
-        started: jiff::Timestamp::now(),
-    };
-    locks.try_hold(&device, &holder).unwrap().unwrap()
+    locks.try_hold(&device).unwrap().unwrap()
+}
+
+/// [`hold`], and boots it for "mine".
+#[allow(dead_code, reason = "not every test program needs all")]
+pub fn boot(locks: &DeviceLocks, udid: &str, simctl: &Simctl) -> Result<Lease> {
+    hold(locks, udid).boot(simctl, None, "mine")
 }

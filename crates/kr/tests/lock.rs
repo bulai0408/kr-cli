@@ -403,12 +403,17 @@ fn slot_is_free_once_a_killed_holder_and_its_command_are_gone() {
 #[test]
 fn slot_stays_held_while_a_killed_holders_command_still_runs() {
     let m = Machine::new();
-    let holder = m.lock("build", 1, "echo started >> \"$LOG\"; sleep 30");
+    // Two processes that have the lock, the shell and `sleep`, until 30 s should this test fail.
+    let script = "echo started >> \"$LOG\"; sleep 30; echo never >> \"$LOG\"";
+    let holder = lock_with(&m, "build", "ui test", &[], script);
     m.wait_for_line("started");
     let pgid = m.running(0)["child_pid"].as_i64().unwrap();
     kill9(holder);
 
-    let mut next = m.lock("build", 1, "echo next >> \"$LOG\"");
+    let mut next = lock_with(&m, "build", "next", &[], "echo next >> \"$LOG\"");
+    wait_until(Duration::from_secs(10), || {
+        !fields_of(&m, "slot_orphaned").is_empty()
+    });
     std::thread::sleep(Duration::from_millis(1500));
     assert!(
         next.try_wait().unwrap().is_none(),
@@ -416,10 +421,52 @@ fn slot_stays_held_while_a_killed_holders_command_still_runs() {
     );
     let held = &m.queue_json()["resources"][0]["holders"][0];
     assert_eq!(held["orphan"], true, "{held}");
+    let processes = held["processes"].as_array().unwrap();
+    // The other one is named after whatever `sh` is on this Mac.
+    assert_eq!(processes.len(), 2, "{held}");
+    assert!(processes.iter().any(|p| p["name"] == "sleep"), "{held}");
+    assert!(processes.iter().any(|p| p["pid"] == pgid), "{held}");
+    // By hand, as `kr queue` says.
+    let queue = m.kr().args(["queue", "build"]).output().unwrap();
+    let queue = String::from_utf8(queue.stdout).unwrap();
+    let kill = queue
+        .lines()
+        .find_map(|l| l.split("to end it now: ").nth(1));
+    let kill = kill.unwrap_or_else(|| panic!("{queue}"));
+    let mut pids: Vec<String> = processes.iter().map(|p| p["pid"].to_string()).collect();
+    pids.sort();
+    let mut said: Vec<&str> = kill.split(' ').skip(1).collect();
+    said.sort_unstable();
+    assert_eq!(said, pids, "{queue}");
 
-    kill_group(pgid);
-    assert_eq!(finish(next, Duration::from_secs(5)), 0);
-    assert!(m.lines().contains(&"next".to_owned()));
+    let killed = Command::new("kill").args(&said).status().unwrap();
+    assert!(killed.success());
+    let ended = Instant::now();
+    let (code, stderr) = finish_with_stderr(next, Duration::from_secs(5));
+    assert_eq!(code, 0, "{stderr}");
+    assert!(ended.elapsed() < Duration::from_secs(2));
+    assert_eq!(m.lines(), ["started", "next"]);
+    let told = "build slot 1: the kr of `ui test` is gone, so nobody gets its result, but its command still runs\nto see what it is and how to end it: kr queue build\n";
+    assert_eq!(stderr.matches(told).count(), 1, "{stderr}");
+
+    let orphaned = fields_of(&m, "slot_orphaned");
+    assert_eq!(orphaned.len(), 1, "{orphaned:?}");
+    let left = fields_of(&m, "slot_left");
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0]["hold_id"], orphaned[0]["hold_id"]);
+    assert_eq!(orphaned[0]["waiter"], "next");
+    for event in [&orphaned[0], &left[0]] {
+        assert_eq!(event["resource"], "build");
+        assert_eq!(event["slot"], 1);
+        assert_eq!(event["task"], "ui test");
+    }
+    let programs = orphaned[0]["programs"].as_array().unwrap();
+    assert!(programs.contains(&"sleep".into()), "{programs:?}");
+}
+
+fn fields_of(m: &Machine, kind: &str) -> Vec<serde_json::Value> {
+    let of = m.events().into_iter().filter(|e| e["type"] == kind);
+    of.map(|e| e["fields"].clone()).collect()
 }
 
 #[test]
@@ -464,7 +511,7 @@ fn a_nested_lock_that_cannot_read_who_holds_its_slot_fails_and_does_not_queue() 
         task: "outer".into(),
         pid: std::process::id(),
         child_pid: None,
-        child_started: None,
+        hold_id: None,
         started: jiff::Timestamp::now(),
         worktree: None,
         limits: None,
@@ -472,12 +519,12 @@ fn a_nested_lock_that_cannot_read_who_holds_its_slot_fails_and_does_not_queue() 
         wants: None,
     };
     let slot = pool.try_acquire(kr_resource::Resource::Build, 1, &holder);
-    let _slot = slot.unwrap().unwrap();
+    let slot = slot.unwrap().unwrap();
     let nested = || {
         let child = m
             .kr()
             .args(["lock", "build", "--", "true"])
-            .env("KR_HELD", "build:1")
+            .env("KR_HELD", format!("build:1:{}", slot.lock().hold_id()))
             .env("KR_RESOURCES__BUILD", "1")
             .stderr(Stdio::piped())
             .spawn()
@@ -550,33 +597,68 @@ fn a_record_that_cannot_be_written_does_not_make_kr_leave_its_command() {
 }
 
 #[test]
-fn a_held_variable_from_a_non_ancestor_is_not_trusted() {
+fn what_a_command_left_behind_queues_like_anybody_else_once_the_slot_is_given_back() {
+    // It has `KR_HELD` in its environment for good.
     let m = Machine::new();
+    let held = m.dir.path().join("held");
+    let first = m.lock("build", 1, &format!("echo $KR_HELD > '{}'", held.display()));
+    assert_eq!(finish(first, Duration::from_secs(10)), 0);
+    let held = std::fs::read_to_string(held).unwrap().trim().to_owned();
+    assert!(held.starts_with("build:1:"), "{held}");
+    let later = |task: &str| {
+        m.kr()
+            .args(["lock", "build", "--", "sh", "-c", &step(task, "0")])
+            .env("KR_RESOURCES__BUILD", "1")
+            .env("KR_HELD", &held)
+            .env("LOG", m.log())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+
+    // Nobody has the slot.
+    assert_eq!(finish(later("free"), Duration::from_secs(10)), 0);
+    assert_eq!(fields_of(&m, "slot_acquired").len(), 2);
+    // Somebody else has it.
     let holder = m.lock("build", 1, &step("holder", "1"));
     m.wait_for_line("start holder");
-
-    let intruder = m
-        .kr()
-        .args([
-            "lock",
-            "build",
-            "--",
-            "sh",
-            "-c",
-            "echo start intruder >> \"$LOG\"",
-        ])
-        .env("KR_RESOURCES__BUILD", "1")
-        .env("KR_HELD", "build:1")
-        .env("LOG", m.log())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    assert_eq!(finish(intruder, Duration::from_secs(10)), 0);
+    assert_eq!(finish(later("taken"), Duration::from_secs(10)), 0);
     assert_eq!(finish(holder, Duration::from_secs(10)), 0);
 
-    assert_eq!(m.lines(), ["start holder", "end holder", "start intruder"]);
-    assert!(m.events().iter().any(|e| e["type"] == "reentry_denied"));
+    let all = ["free", "holder", "taken"];
+    let all = all.map(|t| [format!("start {t}"), format!("end {t}")]);
+    assert_eq!(m.lines(), all.concat());
+    assert_eq!(fields_of(&m, "reentry_denied").len(), 2);
+}
+
+#[test]
+fn a_command_that_cannot_carry_its_slot_does_not_start() {
+    let m = Machine::new();
+    let kr = env!("CARGO_BIN_EXE_kr");
+    let mut limited = Command::new("sh");
+    let script = format!("ulimit -n 100; exec '{kr}' lock light -- touch ran");
+    limited.args(["-c", &script]).env_clear();
+    let like = m.kr();
+    limited.envs(like.get_envs().filter_map(|(k, v)| Some((k, v?))));
+    let out = limited.current_dir(m.dir.path().join("work")).output();
+    let out = out.unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("raise the limit (`ulimit -n`)"), "{stderr}");
+    assert!(!m.dir.path().join("work/ran").exists());
+    assert_eq!(
+        m.queue_json()["resources"][2]["holders"],
+        serde_json::json!([])
+    );
+}
+
+#[test]
+fn a_reclaimed_slot_goes_back_with_its_exit_code_though_nobody_reads_what_kr_says() {
+    let m = Machine::new();
+    let mut holder = lock_with(&m, "light", "long", &["--max-hold", "10s"], "sleep 40");
+    drop(holder.stderr.take());
+    assert_eq!(finish(holder, Duration::from_secs(30)), 124);
+    assert_eq!(reclaimed(&m).len(), 1);
 }
 
 #[test]
@@ -1253,7 +1335,7 @@ fn nobody_ends_the_command_of_a_kr_that_is_gone_however_long_it_takes() {
         .env("KR_RESOURCES__BUILD", "1")
         .output();
     let queue = String::from_utf8(queue.unwrap().stdout).unwrap();
-    assert!(queue.contains("ORPHAN: kr is gone"), "{queue}");
+    assert!(queue.contains(" · ORPHAN\n"), "{queue}");
     assert!(queue.contains("SUSPECTED STALL"), "{queue}");
     assert!(!queue.contains("ends it at"), "nobody does: {queue}");
     kill_group(pgid);

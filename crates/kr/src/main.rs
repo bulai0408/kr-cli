@@ -13,6 +13,7 @@ mod output;
 mod selection;
 mod selection_history;
 mod slots;
+mod without_kr;
 
 /// Apple development workflow tool: resource queues, simulator pool,
 /// pre-checks, build-once test runs and gates.

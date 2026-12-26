@@ -720,6 +720,53 @@ fn a_lane_that_cannot_end_its_command_keeps_its_simulator_and_the_others_do_the_
 }
 
 #[test]
+fn the_simulator_and_the_slot_of_a_killed_run_are_not_free_while_its_tests_go_on() {
+    // The next one lacks the slot or, with a second slot, only the device.
+    for sim in [1, 2] {
+        let mac = Mac::new(sim);
+        let mut tests = Tests::new(1);
+        let mut recs = tests.recordings();
+        let runs = mac.home.path().join("runs");
+        // 40 s at most, or until its directory is gone. A `kr lock sim` in it does not wait for
+        // the slot around it.
+        let script = format!(
+            "'{kr}' lock sim --max-hold 20s -- true; echo $$ > '{runs}'; for i in $(seq 400); do [ -e '{gate}' ] && break; [ -e '{runs}' ] || break; sleep 0.1; done",
+            kr = mac.kr.display(),
+            runs = runs.display(),
+            gate = mac.gate(1).display()
+        );
+        for n in 1..=DEVICES {
+            really(&mut recs, n, &script, mac.gate(9));
+        }
+        mac.remember(&tests);
+        let mut run = mac.command("repo", &recs, &tests.args()).spawn().unwrap();
+        mac.wait_for("it runs", |_| runs.exists());
+        run.kill().unwrap();
+        run.wait().unwrap();
+        let device = mac.of("sim_leased")[0]["device"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        tests.takes = Duration::ZERO;
+        let name = ["pool", "lease", "--name", &device, "--task", "next"];
+        let args = [&name[..], &["--", "sh", "-c", "exit 7"]].concat();
+        let next = mac.command("repo", &tests.recordings(), &args);
+        let next = { next }.spawn().unwrap();
+        mac.wait_for("it is told", |m| !m.of("slot_orphaned").is_empty());
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(mac.of("sim_leased").len(), 1);
+        mac.go(1);
+        let ended = Instant::now();
+        let next = finish(next);
+        assert_eq!(next.code, Some(7), "{}", next.err);
+        assert!(ended.elapsed() < Duration::from_secs(3));
+        assert_eq!(mac.of("slot_left").len(), 2);
+        nothing_is_held(&mac);
+    }
+}
+
+#[test]
 fn what_the_only_lane_cannot_run_after_a_command_it_cannot_end_did_not_run() {
     let mut tests = Tests::new(1);
     tests.takes = Duration::ZERO;
@@ -1060,14 +1107,14 @@ fn noting(mac: &Mac, seconds: f64) -> String {
     let file = mac.home.path().join("leases.txt");
     let now = "/usr/bin/perl -MTime::HiRes=time -e 'printf qq(%d), time*1000'";
     format!(
-        "a=$({now}); sleep {seconds}; b=$({now}); echo \"$KR_SIM_NAME $a $b $PPID\" >> '{}'",
+        "a=$({now}); sleep {seconds}; b=$({now}); echo \"$KR_SIM_NAME $a $b\" >> '{}'",
         file.display()
     )
 }
 
 /// Several worktrees run named tests while others lease devices and take plain slots; some
-/// are killed. `old`: a kr that all but the runs use every other time.
-fn everybody_wants_simulators(seed: u64, old: Option<&Path>) {
+/// are killed, and their commands go on.
+fn everybody_wants_simulators(seed: u64) {
     const SIM: usize = 5;
     let mut dice = Dice(seed);
     let mut tests = Tests::new(3);
@@ -1101,31 +1148,7 @@ fn everybody_wants_simulators(seed: u64, old: Option<&Path>) {
                 vec!["lock", "sim", "--task", "lock", "--", "sleep", &sleep],
             ),
         };
-        let mut cmd = match old.filter(|_| kind != "run" && dice.below(2) == 0) {
-            // It knows nothing of recordings that repeat.
-            Some(old) => {
-                let needed = |r: &&Recording| ["xcrun", "sysctl", "git"].contains(&&*r.program);
-                let once = recs.iter().filter(needed);
-                let once = once.map(|r| Recording {
-                    repeats: false,
-                    until: None,
-                    ..r.clone()
-                });
-                let many = once
-                    .flat_map(|r| std::iter::repeat_n(r, 40))
-                    .collect::<Vec<_>>();
-                let of_mac = mac.command(repo, &many, &args);
-                let mut cmd = std::process::Command::new(old);
-                cmd.env_clear().args(of_mac.get_args());
-                cmd.current_dir(of_mac.get_current_dir().unwrap());
-                cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-                for (key, value) in of_mac.get_envs() {
-                    cmd.env(key, value.unwrap());
-                }
-                cmd
-            }
-            None => mac.command(repo, recs, &args),
-        };
+        let mut cmd = mac.command(repo, recs, &args);
         children.push((kind, cmd.spawn().unwrap(), false));
         std::thread::sleep(Duration::from_millis(50 + dice.below(250)));
         if dice.below(3) == 0 {
@@ -1151,27 +1174,20 @@ fn everybody_wants_simulators(seed: u64, old: Option<&Path>) {
     }
     never_more_slots_than_there_are(&mac, &killed);
 
-    // Whoever had a device had it alone: (device, from, to, its kr).
-    let mut had: Vec<(String, i64, i64, Option<u32>)> = Vec::new();
+    // Whoever had a device had it alone, also if its kr was killed: (device, from, to).
+    let mut had: Vec<(String, i64, i64)> = Vec::new();
     for end in mac.of("item_end") {
         for (device, (start, end)) in parts(&end) {
-            had.push((device, start.as_millisecond(), end.as_millisecond(), None));
+            had.push((device, start.as_millisecond(), end.as_millisecond()));
         }
     }
     let leases = std::fs::read_to_string(mac.home.path().join("leases.txt")).unwrap_or_default();
     for line in leases.lines() {
         let words: Vec<&str> = line.split(' ').collect();
         let time = |n: usize| words[n].parse::<i64>().unwrap();
-        had.push((words[0].to_owned(), time(1), time(2), words[3].parse().ok()));
+        had.push((words[0].to_owned(), time(1), time(2)));
     }
-    let all = had.len();
-    // The command of a lease goes on for a moment after its kr was killed, without the
-    // device's lock; that is so in every kr since 0.1.
-    had.retain(|h| h.3.is_none_or(|kr| kr != 1 && !killed.contains(&kr)));
-    println!(
-        "seed {seed}: {all} uses of a device, {} by a kr that was not killed",
-        had.len()
-    );
+    println!("seed {seed}: {} uses of a device", had.len());
     had.sort();
     for pair in had.windows(2) {
         let (one, other) = (&pair[0], &pair[1]);
@@ -1195,8 +1211,8 @@ fn everybody_wants_simulators(seed: u64, old: Option<&Path>) {
         killed.len(),
     );
 
-    // The commands of those that were killed end, and nothing is left behind.
-    std::thread::sleep(Duration::from_secs(1));
+    // The commands of those that were killed have ended: `finish` waits for the end of their
+    // output. So nothing is left behind.
     nothing_is_held(&mac);
     let ran = finish(mac.start(&tests, &[]));
     assert_eq!(ran.code, Some(0), "{}{}", ran.out, ran.err);
@@ -1208,19 +1224,7 @@ fn nobody_gets_too_much_or_is_left_behind_when_some_are_killed() {
         for seed in std::env::var("SEEDS").map_or(vec![1, 2, 3], |s| {
             s.split(',').map(|n| n.parse().unwrap()).collect()
         }) {
-            scope.spawn(move || everybody_wants_simulators(seed, None));
+            scope.spawn(move || everybody_wants_simulators(seed));
         }
     });
-}
-
-/// `KR_OLD=<a kr 0.1.9>` runs it; no older kr is at hand on CI.
-#[test]
-fn an_older_kr_on_the_same_mac_gets_along() {
-    let Some(old) = std::env::var_os("KR_OLD") else {
-        eprintln!("skipped: KR_OLD names no older kr");
-        return;
-    };
-    for seed in [11, 12] {
-        everybody_wants_simulators(seed, Some(Path::new(&old)));
-    }
 }

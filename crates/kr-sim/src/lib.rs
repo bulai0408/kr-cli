@@ -4,14 +4,15 @@
 //! A pool device is identified by name *and* runtime: a device with a pool name on
 //! another runtime (e.g. an old `Krill-Verify-3` on iOS 27.0) is not part of the pool.
 //!
-//! A lease holds `<state>/sims/<udid>.lock` with `File::try_lock`, so a crashed holder
-//! frees the device; the next holder shuts it down before booting it again. The device is
-//! freed only when every command started for it is collected ([`kr_process::Lock`], ADR 0036).
+//! A lease holds `<state>/sims/<udid>.lock`, and so do the commands started for it: the device is
+//! freed only when all of them are gone, also if kr is killed ([`kr_process::Lock`], ADR 0036).
+//!
+//! Next to it, `<udid>.json` is the record of the lease. It is written before kr touches the
+//! device and removed once the device is known to be off. So a record without a lock means that
+//! nobody shut the device down.
 
 mod shutdown;
 
-use std::fs::{File, OpenOptions, TryLockError};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,7 +22,7 @@ use jiff::Timestamp;
 use kr_config::ProjectConfig;
 use kr_exec::{Command, Output, Runner};
 use kr_machine::{Runtime, SimDevices, parse_runtimes};
-use kr_process::{Lock, Uncollected};
+use kr_process::{Carrier, Lock, Seen, Uncollected};
 use serde::{Deserialize, Serialize};
 
 use crate::shutdown::Switch;
@@ -286,13 +287,19 @@ pub fn sync(simctl: &Simctl, project: &ProjectConfig) -> Result<SyncReport> {
     Ok(report)
 }
 
-/// Who holds a device, as written into its lock file.
+/// Who holds a device, or had it last and did not shut it down: the record of its lease.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseHolder {
     pub project: Option<String>,
     pub task: String,
     pub pid: u32,
+    /// Names this lease ([`Lock::hold_id`]).
+    pub hold_id: u64,
     pub started: Timestamp,
+    /// The Xcode whose `simctl` booted the device, if not the default one: the one to shut it
+    /// down with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub developer_dir: Option<PathBuf>,
 }
 
 /// Per-device lock files, and next to them what kr has to remember of a device.
@@ -323,18 +330,21 @@ impl DeviceLocks {
         ago.is_some_and(|ago| ago < FAILED_LATELY)
     }
 
-    /// Reserves `device`, which must exist, if nobody else has it. Never waits.
-    pub fn try_hold(
-        &self,
-        device: &PoolDevice,
-        holder: &LeaseHolder,
-    ) -> Result<Option<HeldDevice>> {
+    /// Reserves `device`, which must exist, if nobody else has it. Never waits. Nothing is on
+    /// record before [`HeldDevice::boot`]: until then what is there is the record of the last
+    /// lease, if that did not shut the device down.
+    pub fn try_hold(&self, device: &PoolDevice) -> Result<Option<HeldDevice>> {
         let udid = device
             .udid
             .clone()
             .with_context(|| format!("{} does not exist; run `kr pool sync`", device.name))?;
-        Ok(self.try_lock(&udid, holder)?.map(|lock| HeldDevice {
+        std::fs::create_dir_all(&self.dir)?;
+        let path = self.path(&udid);
+        let lock = Lock::try_take(&path);
+        let lock = lock.with_context(|| format!("failed to lock {}", path.display()))?;
+        Ok(lock.map(|lock| HeldDevice {
             device: device.clone(),
+            left: self.record(&udid),
             failed: self.failed_path(&udid),
             udid,
             lock,
@@ -343,64 +353,39 @@ impl DeviceLocks {
 
     /// True if nobody has the device now.
     pub fn is_free(&self, udid: &str) -> bool {
-        // Shared, so that waiters looking at the same time do not see each other.
-        File::open(self.path(udid)).map_or(true, |f| {
-            !matches!(f.try_lock_shared(), Err(TryLockError::WouldBlock))
-        })
+        self.look(udid) == Seen::Free
     }
 
-    fn try_lock(&self, udid: &str, holder: &LeaseHolder) -> Result<Option<DeviceLock>> {
-        std::fs::create_dir_all(&self.dir)?;
-        let path = self.path(udid);
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .with_context(|| format!("failed to open {}", path.display()))?;
-        match file.try_lock() {
-            Ok(()) => {
-                file.set_len(0)?;
-                file.write_all(&serde_json::to_vec(holder)?)?;
-                Ok(Some(DeviceLock(Lock::new(file))))
-            }
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Error(e)) => {
-                Err(e).with_context(|| format!("failed to lock {}", path.display()))
-            }
-        }
+    /// A lock file that cannot be read keeps nobody from trying to take the device, which says
+    /// what is wrong.
+    fn look(&self, udid: &str) -> Seen {
+        kr_process::look(&self.path(udid)).unwrap_or(Seen::Free)
+    }
+
+    /// `None` also for one that cannot be read: what is wrong with it shows when it is replaced.
+    fn record(&self, udid: &str) -> Option<LeaseHolder> {
+        let record = std::fs::read(kr_process::record_of(&self.path(udid))).ok()?;
+        serde_json::from_slice(&record).ok()
     }
 
     /// The current holder of a device, if it is leased.
     pub fn holder(&self, udid: &str) -> Option<LeaseHolder> {
-        let path = self.path(udid);
-        if self.is_free(udid) {
-            return None;
-        }
-        serde_json::from_slice(&std::fs::read(&path).ok()?).ok()
+        let holder = self.record(udid);
+        holder.filter(|_| !self.is_free(udid))
     }
-}
 
-/// The lock file of a device kr has. Dropping it frees the device, unless a command started
-/// for it is not collected.
-#[derive(Debug)]
-struct DeviceLock(Lock);
-
-impl DeviceLock {
-    /// Frees the device and says when, just before others could have it.
-    fn free(&self) -> Result<Timestamp, Uncollected> {
-        let at = self.0.release(|file| {
-            let _ = file.set_len(0);
-            Timestamp::now()
-        })?;
-        Ok(at.unwrap_or_else(Timestamp::now))
+    /// The holder of a device whose kr seems to be gone, while a command of it still runs.
+    /// Certain once two looks say so ([`kr_process::Looks`]).
+    pub fn without_kr(&self, udid: &str) -> Option<LeaseHolder> {
+        // Before the look, see there.
+        let holder = self.record(udid);
+        holder.filter(|_| self.look(udid) == Seen::WithoutKr)
     }
-}
 
-impl Drop for DeviceLock {
-    fn drop(&mut self) {
-        let _ = self.free();
+    /// The processes that have the device since it was leased as `hold_id`. Empty if the system
+    /// does not say.
+    pub fn carriers(&self, udid: &str, hold_id: u64) -> Vec<Carrier> {
+        kr_process::carriers(&self.path(udid), hold_id)
     }
 }
 
@@ -409,14 +394,25 @@ impl Drop for DeviceLock {
 pub struct HeldDevice {
     device: PoolDevice,
     udid: String,
+    left: Option<LeaseHolder>,
     failed: PathBuf,
-    lock: DeviceLock,
+    lock: Lock,
 }
 
 impl HeldDevice {
-    /// Shuts the device down (a crashed holder may have left it running), then boots it.
-    /// If that fails, the device is shut down and freed. After a stop signal it is only freed.
-    pub fn boot(self, simctl: &Simctl) -> Result<Lease> {
+    pub fn udid(&self) -> &str {
+        &self.udid
+    }
+
+    /// Whoever had it last, if that one did not shut it down.
+    pub fn left(&self) -> Option<&LeaseHolder> {
+        self.left.as_ref()
+    }
+
+    /// Shuts the device down (a crashed holder may have left it running), then boots it for
+    /// `task`. If that fails, the device is shut down and freed. After a stop signal it is only
+    /// freed.
+    pub fn boot(self, simctl: &Simctl, project: Option<&str>, task: &str) -> Result<Lease> {
         if let Some(signal) = kr_exec::stop_signal() {
             bail!(
                 "stopped by signal {signal} before {} was booted",
@@ -424,7 +420,17 @@ impl HeldDevice {
             );
         }
         let booting = Instant::now();
-        let switch = Switch::new(simctl.clone(), self.udid.clone(), self.failed)?;
+        let holder = LeaseHolder {
+            project: project.map(str::to_owned),
+            task: task.to_owned(),
+            pid: std::process::id(),
+            hold_id: self.lock.hold_id(),
+            started: Timestamp::now(),
+            developer_dir: simctl.developer_dir.clone(),
+        };
+        self.lock.write_record(&serde_json::to_vec(&holder)?)?;
+        let lock = self.lock.clone();
+        let switch = Switch::new(simctl.clone(), self.udid.clone(), self.failed, lock)?;
         let mut lease = Lease {
             device: self.device,
             udid: self.udid,
@@ -446,7 +452,7 @@ pub struct Lease {
     udid: String,
     /// Until it is released.
     switch: Option<Switch>,
-    lock: DeviceLock,
+    lock: Lock,
     boot: Duration,
 }
 
@@ -480,7 +486,7 @@ impl Lease {
 
     /// To start commands with that use this device.
     pub fn lock(&self) -> &Lock {
-        &self.lock.0
+        &self.lock
     }
 
     /// Shuts the device down and frees it.
@@ -490,9 +496,16 @@ impl Lease {
     }
 
     fn shut_down_and_free(&self, switch: Switch) -> Released {
+        let shutdown = switch.off();
+        let freed = self.lock.release(|| {
+            if shutdown.is_ok() {
+                self.lock.remove_record();
+            }
+            Timestamp::now()
+        });
         Released {
-            shutdown: switch.off(),
-            freed: self.lock.free(),
+            shutdown,
+            freed: freed.map(|at| at.expect("freed once")),
         }
     }
 }

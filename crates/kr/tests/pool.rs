@@ -1052,6 +1052,48 @@ fn killed_waiters_and_holders_leave_no_lock_behind() {
     assert!(locks.is_free(IPAD_1));
 }
 
+#[test]
+fn a_killed_kr_keeps_its_slot_and_its_device_until_its_command_is_gone() {
+    // The next one lacks the slot or, with a second slot, only the device.
+    for (capacity, what) in [("1", "sim slot 1"), ("2", "Krill-Verify-iPad-1")] {
+        let repo = Repo::new();
+        let mut owner = repo.spawn_lease(IPAD_1, capacity, "owner", &["--kind", "iPad"]);
+        wait_until(|| repo.ready("owner"));
+        owner.0.kill().unwrap();
+        owner.0.wait().unwrap();
+        let mut next = repo.spawn_lease(IPAD_1, capacity, "next", &["--kind", "iPad"]);
+        wait_until(|| !repo.fields("slot_orphaned", "owner").is_empty());
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        assert!(!repo.ready("next"), "{}", repo.log("next"));
+
+        repo.release("owner"); // its command, which is all there is left
+        let ended = std::time::Instant::now();
+        wait_until(|| repo.ready("next"));
+        let after = ended.elapsed();
+        assert!(after < std::time::Duration::from_secs(3), "{after:?}");
+        repo.release("next");
+        ends(&mut next);
+
+        let told = format!(
+            "{what}: the kr of `owner` is gone, so nobody gets its result, but its command still runs\nto see what it is and how to end it: kr queue sim\n"
+        );
+        let log = repo.log("next");
+        assert_eq!(log.matches(&told).count(), 1, "{log}");
+        let orphaned = repo.fields("slot_orphaned", "owner");
+        assert_eq!(orphaned.len(), 1, "{orphaned:?}");
+        assert_eq!(orphaned[0]["waiter"], "next");
+        assert_eq!(orphaned[0]["resource"], "sim");
+        // What `next` took over: that slot, and a device that nobody had shut down.
+        let left = repo.fields("slot_left", "owner");
+        let of = |key: &str| left.iter().find(|l| l[key].is_string() || l[key].is_u64());
+        let (slot, device) = (of("slot").unwrap(), of("udid").unwrap());
+        assert_eq!((left.len(), &device["udid"]), (2, &IPAD_1.into()));
+        let same = if capacity == "1" { slot } else { device };
+        assert_eq!(same["hold_id"], orphaned[0]["hold_id"]);
+        assert_eq!(repo.sim_queue(capacity)["holders"], serde_json::json!([]));
+    }
+}
+
 /// kr 0.1.8 or older takes a slot first and holds it while it waits for a device. It
 /// reads `queue/` only.
 #[test]
@@ -1068,7 +1110,7 @@ fn an_older_kr_that_holds_a_slot_while_it_waits_does_not_deadlock_with_a_new_one
         task: "old".into(),
         pid: std::process::id(),
         child_pid: None,
-        child_started: None,
+        hold_id: None,
         started: jiff::Timestamp::now(),
         worktree: None,
         limits: None,

@@ -71,13 +71,21 @@ defaults live under `[hold.<resource>]`; each flag takes a duration or `off`. kr
 ends the tree (SIGTERM, then SIGKILL as above), gives the slot back and exits 124 with
 the task, how long it was still or held, and how to raise the limit (`--json`:
 `{"reclaimed": {...}}` on stderr). Only the kr that started a
-command ends it. After SIGKILL to `kr lock` the slot stays taken until the command ends,
-and no limit applies: `kr queue` shows it as ORPHAN with its process ID; end it if it is
-stuck. After SIGKILL to `kr pool lease`, `run`, `gate` or `check`, slot and simulator go
-to the next task even if the command still runs: end that command yourself first.
+command ends it. If a kr is killed (SIGKILL), its command keeps the slot and the simulator
+until it ends, for every kr command, and no limit applies. Whoever waits for it is told so
+once on stderr (`--json`: `{"without_kr": {...}}`). `kr queue` marks it ORPHAN, lists the
+processes that have it, and prints the `kill` line to end them (`--json`: `processes`).
+Nobody gets the result of that command. Wait if it still works; if it is stuck
+(`SUSPECTED STALL`), end it with that line right after you read it: the IDs can be somebody
+else's later.
 A long build or test that computes is never taken for stuck; pass `--stall-after
 off` only for a command that legitimately waits without CPU for that long (e.g. on
 the network). `kr pool lease --max-hold` has no stall limit: the simulator works
 outside kr's tree. `kr queue` marks holders without CPU progress as
 `suspected_stall`; `kr report` counts reclaimed slots.
-Nested locks re-enter only after checking that an ancestor owns the slot.
+A `kr lock` inside a command that has a slot of that resource runs at once, without a second
+slot. It knows this from KR_HELD, which kr sets for the command: pass it on, never set it
+yourself. What the command leaves in the background has it too, and queues like anybody
+else once the slot is given back.
+A command gets its slot as an open file numbered 100 or higher: leave those open, and if kr
+says it cannot, raise `ulimit -n`.

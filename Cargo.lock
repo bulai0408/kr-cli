@@ -795,7 +795,6 @@ dependencies = [
  "anyhow",
  "jiff",
  "kr-process",
- "libc",
  "serde",
  "serde_json",
  "tempfile",
