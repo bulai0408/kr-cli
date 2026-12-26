@@ -89,14 +89,7 @@ fn fields(one: &WithoutKr<'_>, programs: &BTreeSet<&str>, waiter: &str) -> Value
 
 /// Without process IDs: an agent may read this much later, when they are somebody else's.
 fn tell(ctx: &Ctx, one: &WithoutKr<'_>, programs: &BTreeSet<&str>) {
-    let next = match one.resource {
-        // `kr queue` does not list real devices.
-        Resource::Device => {
-            let programs: Vec<&str> = programs.iter().copied().collect();
-            format!("wait until it ends, or end it: {}", programs.join(", "))
-        }
-        res => format!("to see what it is and how to end it: kr queue {res}"),
-    };
+    let next = next_step(one.resource, programs);
     let text = match ctx.json {
         true => json!({ "without_kr": {
             "what": one.name, "task": one.task, "next": next,
@@ -109,6 +102,18 @@ fn tell(ctx: &Ctx, one: &WithoutKr<'_>, programs: &BTreeSet<&str>) {
     };
     // Not `eprintln!`: it panics when stderr is gone.
     let _ = writeln!(std::io::stderr(), "{text}");
+}
+
+fn next_step(resource: Resource, programs: &BTreeSet<&str>) -> String {
+    let programs: Vec<&str> = programs.iter().copied().collect();
+    match resource {
+        // `kr queue` does not list real devices.
+        Resource::Device if programs.is_empty() => {
+            "wait until it ends; the system does not say which programs that are".to_owned()
+        }
+        Resource::Device => format!("wait until it ends, or end it: {}", programs.join(", ")),
+        res => format!("to see what it is and how to end it: kr queue {res}"),
+    }
 }
 
 /// Records that the kr that had `slot` before did not give it back.
@@ -125,4 +130,21 @@ pub fn record_left(loaded: &Loaded, run_id: RunId, slot: &Slot) -> Result<()> {
             "project": left.project, "task": left.task, "pid": left.pid,
         }),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_to_do_about_a_real_device_does_not_depend_on_kr_queue() {
+        let next = |programs: &[&'static str]| {
+            next_step(Resource::Device, &programs.iter().copied().collect())
+        };
+        assert_eq!(
+            next(&["xcodebuild", "sh"]),
+            "wait until it ends, or end it: sh, xcodebuild"
+        );
+        assert!(next(&[]).ends_with("the system does not say which programs that are"));
+    }
 }

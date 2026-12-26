@@ -142,6 +142,23 @@ fn a_lease_stays_on_record_until_its_device_is_known_to_be_off() {
 }
 
 #[test]
+fn what_kr_0_1_10_left_in_a_lock_file_means_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let locks = locks_in(&dir);
+    let sims = dir.path().join("sims");
+    std::fs::create_dir_all(&sims).unwrap();
+    let old = r#"{"project":"P","task":"old","pid":77,"started":"2026-12-26T00:00:00Z"}"#;
+    std::fs::write(sims.join(format!("{UDID}.lock")), old).unwrap();
+    assert!(locks.is_free(UDID) && locks.holder(UDID).is_none());
+    // That one has the device, and nobody can tell more about it.
+    let lock = std::fs::File::open(sims.join(format!("{UDID}.lock"))).unwrap();
+    lock.lock().unwrap();
+    assert!(!locks.is_free(UDID) && locks.without_kr(UDID).is_none());
+    drop(lock);
+    assert_eq!(hold(&locks, UDID).left(), None);
+}
+
+#[test]
 fn a_lease_whose_state_directory_was_deleted_leaves_the_next_holder_alone() {
     let dir = tempfile::tempdir().unwrap();
     let locks = locks_in(&dir);
