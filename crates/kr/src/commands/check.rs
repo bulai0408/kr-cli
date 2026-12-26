@@ -520,14 +520,7 @@ pub fn run(ctx: &Ctx, args: CheckArgs) -> Result<ExitCode> {
     let run_id = RunId::new();
     let developer_dir = loaded.developer_dir(ctx)?;
     let task = format!("check {}", describe(&sel));
-    let taken = slots::take(
-        ctx,
-        &loaded,
-        runner.as_ref(),
-        run_id,
-        Resource::Build,
-        &task,
-    )?;
+    let taken = slots::take(ctx, &loaded, &runner, run_id, Resource::Build, &task)?;
     let mut steps = Steps {
         loaded: &loaded,
         run_id,

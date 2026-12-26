@@ -1,7 +1,8 @@
 //! Taking and giving back resource slots, with queue events, a wait notice and the
 //! load check. Every command that needs a slot goes through here.
 
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -15,7 +16,7 @@ use serde_json::json;
 use crate::commands::lock::Finished;
 use crate::commands::{human_duration, queue};
 use crate::hold::Reclaim;
-use crate::lease::{Granted, Leased, Request, Unneeded};
+use crate::lease::{self, Granted, Leased, Request, Unneeded};
 use crate::output::warn;
 use crate::without_kr::{self, Watch};
 use crate::{Ctx, Loaded};
@@ -53,12 +54,12 @@ pub fn around(ctx: &Ctx) -> Held {
 pub fn take(
     ctx: &Ctx,
     loaded: &Loaded,
-    runner: &dyn Runner,
+    runner: &Arc<dyn Runner>,
     run_id: RunId,
     res: Resource,
     task: &str,
 ) -> Result<Taken> {
-    let capacity = loaded.capacity(res, runner)?;
+    let capacity = loaded.capacity(res, runner.as_ref())?;
     take_in(
         ctx,
         loaded,
@@ -79,12 +80,12 @@ pub fn take(
 pub fn take_with_device(
     ctx: &Ctx,
     loaded: &Loaded,
-    runner: &dyn Runner,
+    runner: &Arc<dyn Runner>,
     run_id: RunId,
     task: &str,
     request: &mut Request<'_>,
 ) -> Result<(Taken, Granted)> {
-    let capacity = loaded.capacity(Resource::Sim, runner)?;
+    let capacity = loaded.capacity(Resource::Sim, runner.as_ref())?;
     let taken = take_in(
         ctx,
         loaded,
@@ -110,7 +111,7 @@ pub fn take_with_device(
 pub fn take_spare(
     ctx: &Ctx,
     loaded: &Loaded,
-    runner: &dyn Runner,
+    runner: &Arc<dyn Runner>,
     run_id: RunId,
     task: &str,
     request: &Request<'_>,
@@ -118,12 +119,12 @@ pub fn take_spare(
 ) -> Result<Option<(Taken, Granted)>> {
     let res = Resource::Sim;
     let pool = loaded.pool();
-    let capacity = loaded.capacity(res, runner)?;
+    let capacity = loaded.capacity(res, runner.as_ref())?;
     if spare_device(&pool, capacity, request)?.is_none() {
         return Ok(None);
     }
     let policy = &loaded.config.machine.load;
-    let Some(hw) = calm(runner, policy) else {
+    let Some(hw) = calm(runner.as_ref(), policy) else {
         return Ok(None);
     };
     let project = loaded.project();
@@ -252,7 +253,7 @@ fn holder(ctx: &Ctx, loaded: &Loaded, task: &str) -> Holder {
 pub fn take_device(
     ctx: &Ctx,
     loaded: &Loaded,
-    runner: &dyn Runner,
+    runner: &Arc<dyn Runner>,
     run_id: RunId,
     udid: &str,
     task: &str,
@@ -346,11 +347,14 @@ pub(crate) fn check_still_waiting(
     Ok(())
 }
 
+/// Whether this kr has shut down what others left on.
+static CLEANED_UP: AtomicBool = AtomicBool::new(false);
+
 #[allow(clippy::too_many_arguments)]
 fn take_in(
     ctx: &Ctx,
     loaded: &Loaded,
-    runner: &dyn Runner,
+    runner: &Arc<dyn Runner>,
     run_id: RunId,
     pool: &kr_resource::Pool,
     res: Resource,
@@ -360,6 +364,12 @@ fn take_in(
 ) -> Result<(Taken, Option<Granted>)> {
     // Before there is anything to give back.
     kr_exec::catch_stop_signals()?;
+    // Before it queues, never while it does: one that hangs would keep a free slot from whoever
+    // is first. Only once, so that a later step of this kr does not wait for it either.
+    if !CLEANED_UP.swap(true, Ordering::Relaxed) {
+        lease::shut_down_left(ctx, loaded, runner, run_id)?;
+    }
+    let runner = runner.as_ref();
     let log = loaded.events();
     let project = loaded.project();
     let holder = Holder {
@@ -826,6 +836,44 @@ mod tests {
                 only: None,
             }),
         }
+    }
+
+    #[test]
+    fn a_kr_cleans_up_only_before_its_first_slot() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join("repo/.git")).unwrap();
+        let ctx = Ctx {
+            cwd: home.path().join("repo"),
+            env: [
+                ("HOME", home.path().to_str().unwrap()),
+                ("KR_RESOURCES__LIGHT", "1"),
+                ("KR_RESOURCES__BUILD", "1"),
+            ]
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .to_vec(),
+            json: false,
+        };
+        let loaded = ctx.load().unwrap();
+        let fixtures =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let shutdown = fixtures.join("simctl/shutdown.json");
+        let mut shutdown = kr_exec::read_recording(&shutdown).unwrap();
+        *shutdown.args.last_mut().unwrap() = "udid-1".into();
+        let runner: Arc<dyn Runner> = Arc::new(kr_exec::ReplayRunner::new(vec![shutdown]));
+        let take = |res| take(&ctx, &loaded, &runner, RunId::new(), res, "mine").unwrap();
+        drop(take(Resource::Light));
+        // One of its next steps would have to wait for this.
+        let sims = kr_sim::locks_dir(&loaded.state_dir);
+        std::fs::create_dir_all(&sims).unwrap();
+        let left = r#"{"device":"Verify-1","project":null,"task":"left","pid":1000000,
+            "hold_id":7,"started":"2026-12-26T00:00:00Z"}"#;
+        std::fs::write(sims.join("udid-1.json"), left).unwrap();
+        drop(take(Resource::Light));
+        drop(take(Resource::Build));
+        assert!(sims.join("udid-1.json").exists());
+        // It could have.
+        lease::shut_down_left(&ctx, &loaded, &runner, RunId::new()).unwrap();
+        assert!(!sims.join("udid-1.json").exists());
     }
 
     /// Two devices and `capacity` slots. Says which device is grabbed while `others` do what

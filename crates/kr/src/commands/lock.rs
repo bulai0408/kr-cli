@@ -113,7 +113,7 @@ pub fn run(ctx: &Ctx, args: LockArgs) -> Result<ExitCode> {
         },
     )?;
     let runner = ctx.runner()?;
-    let mut taken = slots::take(ctx, &loaded, runner.as_ref(), run_id, res, &task)?;
+    let mut taken = slots::take(ctx, &loaded, &runner, run_id, res, &task)?;
 
     let locks = [taken.slot.lock().clone()];
     let result = run_command(

@@ -365,7 +365,7 @@ pub(super) fn plan(s: &Shared<'_>, named: &Named, device: On<'_>) -> Result<(Vec
     // Of one device that was asked for by name, the pool has just that; a real one has none.
     let pool = s.pool.get().map_or(&[][..], |pool| pool);
     let devices = kr_sim::candidates(pool, &named.kind).len();
-    let capacity = s.loaded.capacity(Resource::Sim, s.runner)? as usize;
+    let capacity = s.loaded.capacity(Resource::Sim, s.runner.as_ref())? as usize;
     let total = tests.iter().flatten().map(|t| t.1).sum();
     let lanes = most_lanes(capacity, devices, total);
     let planned = split(tests, lanes);

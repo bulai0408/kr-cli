@@ -73,8 +73,8 @@ pub enum EventKind {
     /// that hold; several waiters can each write one of these), task, programs (names of the
     /// processes that have it; empty if the system did not say), waiter (the task that waits).
     SlotOrphaned,
-    /// A kr took a slot or leased a pool device and found the record of the one before, who did
-    /// not give it back: that kr was killed. Fields: resource, slot, or device and udid;
+    /// A kr took a slot, or leased a pool device or shut it down, and found the record of the one
+    /// before, who did not give it back: that kr was killed. Fields: resource, slot, or device and udid;
     /// `hold_id`, project, task and pid of the one before. For a device it means that nobody
     /// shut it down until now.
     SlotLeft,

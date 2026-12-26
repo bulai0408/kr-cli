@@ -56,6 +56,11 @@ A leased simulator (`kr pool lease`, `kr run`, `kr gate`) is told to shut down 0
 the signal and again when the command is gone, 30s at most for both. So let kr finish:
 usually a few seconds, at most about 50s. One that does not shut down is the last choice
 of the next leases for 10 minutes.
+If kr is killed before that, the next kr command that queues for any slot shuts the
+simulator down first, once nothing uses it (a few seconds, 30s at most, on stderr).
+`kr pool status` and `kr doctor` list simulators that are on without a lease, also ones
+kr did not start (`not_shut_down` in JSON). kr leaves those alone; so should you unless
+you started them.
 A waiter killed by a signal before it got a slot (often a tool timeout) keeps its
 place for 10 minutes: run the same --task from the same worktree again and it goes
 back to that place. Its place never holds others back while it is away. When `kr queue`

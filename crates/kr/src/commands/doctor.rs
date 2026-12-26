@@ -5,6 +5,7 @@ use clap::Args;
 use kr_exec::Command;
 use kr_machine::{Profile, Severity, SimDevices, diagnose, find_xcode};
 use kr_resource::Resource;
+use kr_sim::DeviceLocks;
 use serde_json::{Value, json};
 
 use super::device;
@@ -40,16 +41,13 @@ pub fn run(ctx: &Ctx, args: DoctorArgs) -> Result<ExitCode> {
         .map(|p| super::pool::only_kinds(p, &args.kind))
         .transpose()?;
     let project = only.as_ref();
-    let devices = match project {
-        Some(_) => {
-            let out =
-                runner.run(&Command::new("xcrun").args(["simctl", "list", "devices", "-j"]))?;
-            out.success()
-                .then(|| SimDevices::parse(&out.stdout))
-                .transpose()?
-        }
-        None => None,
-    };
+    let list = runner.run(&Command::new("xcrun").args(["simctl", "list", "devices", "-j"]))?;
+    let devices = list
+        .success()
+        .then(|| SimDevices::parse(&list.stdout))
+        .transpose()?;
+    let locks = DeviceLocks::new(kr_sim::locks_dir(&loaded.state_dir));
+    let not_shut_down = devices.as_ref().map(|d| locks.not_shut_down(d));
     let per_core = loaded.config.machine.load.per_core;
     let mut problems = diagnose(&profile, project, devices.as_ref(), per_core);
     let device = args
@@ -119,6 +117,7 @@ pub fn run(ctx: &Ctx, args: DoctorArgs) -> Result<ExitCode> {
                 "limit_source": cache_limit.source,
                 "projects": caches,
             },
+            "not_shut_down": not_shut_down,
         });
         if let Some(d) = &device {
             out["device"] = d.json()["device"].clone();
@@ -138,6 +137,10 @@ pub fn run(ctx: &Ctx, args: DoctorArgs) -> Result<ExitCode> {
             project,
         );
         print_caches(&cache_limit, &caches);
+        let lines = super::pool::describe_not_shut_down(&not_shut_down.unwrap_or_default());
+        for (i, line) in lines.iter().enumerate() {
+            println!("{:<9} {line}", if i == 0 { "unleased" } else { "" });
+        }
         if let Some(d) = &device {
             println!("device    {}", d.line());
             println!("          {}", device::Inspected::UI_AUTOMATION_NOTE);

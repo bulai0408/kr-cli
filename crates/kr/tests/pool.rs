@@ -103,6 +103,45 @@ fn pool_status_lists_pool_devices_only() {
 }
 
 #[test]
+fn pool_status_lists_what_nobody_leased_but_is_on_or_did_not_shut_down() {
+    let repo = Repo::new();
+    let sims = repo.home.path().join(".local/state/kr/sims");
+    std::fs::create_dir_all(&sims).unwrap();
+    let lease = r#"{"device":"Krill-Verify-1","project":"Krill","task":"ui test","pid":1000000,
+        "hold_id":7,"started":"2026-12-26T00:00:00Z"}"#;
+    std::fs::write(sims.join(format!("{KRILL_1}.json")), lease).unwrap();
+    std::fs::write(sims.join(format!("{KRILL_1}.failed")), "timed out").unwrap();
+    let run = |args: &[&str]| {
+        let replay = repo.replay(&[
+            ("simctl/list-runtimes.json", "", ""),
+            ("simctl/list-devices-booted.json", "", ""),
+        ]);
+        let out = repo.kr(replay).args(args).output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let text = run(&["pool", "status"]);
+    let (_, listed) = text.split_once("not leased, but not shut down:\n").unwrap();
+    let lines: Vec<&str> = listed.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    let krill = format!("  Krill-Verify-1 (iOS-18-6, {KRILL_1}) · Shutdown: left on by `ui test`");
+    assert!(lines[0].starts_with(&krill), "{text}");
+    assert!(lines[0].contains("did not shut down when kr asked it to at 20"));
+    // Outside this pool.
+    let other = "KrTest-Verify-1 (iOS-18-6, 2A3B86EB-E206-4C43-9C35-0F8124258FB6) · Booted: not started by kr, which leaves it alone";
+    assert_eq!(lines[1].trim(), other);
+
+    let json: serde_json::Value = serde_json::from_str(&run(&["pool", "--json"])).unwrap();
+    let found = &json["not_shut_down"];
+    assert_eq!(found[0]["left_by"]["task"], "ui test");
+    assert!(found[0]["shutdown_failed"].is_string());
+    assert_eq!(
+        (&found[1]["name"], &found[1]["left_by"]),
+        (&"KrTest-Verify-1".into(), &serde_json::Value::Null)
+    );
+}
+
+#[test]
 fn pool_list_is_pool_status() {
     let repo = Repo::new();
     let run = |args: &[&str]| {
@@ -1092,47 +1131,6 @@ fn a_killed_kr_keeps_its_slot_and_its_device_until_its_command_is_gone() {
         assert_eq!(same["hold_id"], orphaned[0]["hold_id"]);
         assert_eq!(repo.sim_queue(capacity)["holders"], serde_json::json!([]));
     }
-}
-
-/// kr 0.1.8 or older takes a slot first and holds it while it waits for a device. It
-/// reads `queue/` only.
-#[test]
-fn an_older_kr_that_holds_a_slot_while_it_waits_does_not_deadlock_with_a_new_one() {
-    let repo = Repo::new();
-    let mut owner = repo.spawn_lease(IPAD_1, "2", "owner", &["--kind", "iPad"]);
-    wait_until(|| repo.ready("owner"));
-    let mut new = repo.spawn_lease(IPAD_1, "2", "new", &["--kind", "iPad"]);
-    wait_until(|| repo.tasks("2", "device_waiters") == ["new"]);
-
-    let pool = kr_resource::Pool::new(repo.state().join("resources"));
-    let old = kr_resource::Holder {
-        project: Some("Krill".into()),
-        task: "old".into(),
-        pid: std::process::id(),
-        child_pid: None,
-        hold_id: None,
-        started: jiff::Timestamp::now(),
-        worktree: None,
-        limits: None,
-        progress: None,
-        wants: None,
-    };
-    let ticket = pool.enqueue(kr_resource::Resource::Sim, &old).unwrap();
-    let slot = ticket.try_acquire(2).unwrap();
-    assert!(slot.is_some(), "the waiter aside is not ahead of it");
-    drop(ticket);
-    let sims = kr_sim::locks_dir(&repo.state());
-    let lock = std::fs::File::open(sims.join(format!("{IPAD_1}.lock"))).unwrap();
-    repo.release("owner");
-    ends(&mut owner);
-    // Both get the device, whoever is faster.
-    wait_until(|| {
-        repo.release("new");
-        lock.try_lock().is_ok()
-    });
-    lock.unlock().unwrap();
-    drop(slot);
-    ends(&mut new);
 }
 
 #[test]

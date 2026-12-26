@@ -1,12 +1,14 @@
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use kr_config::{DEFAULT_DEVICE, ProjectConfig};
 use kr_events::RunId;
+use kr_exec::Runner;
 use kr_process::{Machine, System};
 use kr_resource::Resource;
-use kr_sim::{DeviceLocks, Simctl};
+use kr_sim::{DeviceLocks, NotShutDown, Simctl};
 use serde_json::json;
 
 use super::lock::run_command_on;
@@ -86,9 +88,7 @@ pub fn run(ctx: &Ctx, args: PoolArgs) -> Result<ExitCode> {
             let only = only_kinds(project, &sync_args.kind)?;
             sync(ctx, &only, !sync_args.kind.is_empty(), &simctl)
         }
-        PoolCommand::Lease(lease) => {
-            lease_and_run(ctx, &loaded, project, &simctl, runner.as_ref(), lease)
-        }
+        PoolCommand::Lease(lease) => lease_and_run(ctx, &loaded, project, &simctl, &runner, lease),
     }
 }
 
@@ -98,8 +98,10 @@ fn status(
     project: &ProjectConfig,
     simctl: &Simctl,
 ) -> Result<ExitCode> {
-    let devices = kr_sim::existing_and_planned(project, &simctl.runtimes()?, &simctl.devices()?)?;
+    let (runtimes, all) = (simctl.runtimes()?, simctl.devices()?);
+    let devices = kr_sim::existing_and_planned(project, &runtimes, &all)?;
     let locks = DeviceLocks::new(kr_sim::locks_dir(&loaded.state_dir));
+    let not_shut_down = locks.not_shut_down(&all);
     let rows: Vec<serde_json::Value> = devices
         .iter()
         .map(|d| {
@@ -117,7 +119,9 @@ fn status(
         })
         .collect();
     if ctx.json {
-        crate::output::print_json(&json!({ "devices": rows }))?;
+        crate::output::print_json(&json!({
+            "devices": rows, "not_shut_down": not_shut_down,
+        }))?;
         return Ok(ExitCode::SUCCESS);
     }
     let missing = devices.iter().filter(|d| d.udid.is_none()).count();
@@ -150,7 +154,38 @@ fn status(
             println!("    problem: {issue}");
         }
     }
+    if !not_shut_down.is_empty() {
+        println!("not leased, but not shut down:");
+        for line in describe_not_shut_down(&not_shut_down) {
+            println!("  {line}");
+        }
+    }
     Ok(ExitCode::SUCCESS)
+}
+
+/// One line for each, with what kr knows about it. No command to shut it down: by the time an
+/// agent runs that, the device may be leased.
+pub(crate) fn describe_not_shut_down(found: &[NotShutDown]) -> Vec<String> {
+    let line = |d: &NotShutDown| {
+        let runtime = d.runtime_id.rsplit('.').next().unwrap_or("");
+        let by = d.left_by.as_ref().map(|lease| {
+            let project = lease.project.as_deref().unwrap_or("no project");
+            format!("left on by `{}` ({project})", lease.task)
+        });
+        let why = match (by, d.shutdown_failed) {
+            (None, None) => "not started by kr, which leaves it alone".to_owned(),
+            (Some(by), None) => {
+                format!("{by}; the next kr command that takes a slot shuts it down")
+            }
+            (by, Some(at)) => {
+                let by = by.map(|by| format!("{by}; ")).unwrap_or_default();
+                let at = at.strftime("%Y-%m-%d %H:%M UTC");
+                format!("{by}did not shut down when kr asked it to at {at}")
+            }
+        };
+        format!("{} ({runtime}, {}) · {}: {why}", d.name, d.udid, d.state)
+    };
+    found.iter().map(line).collect()
 }
 
 pub(crate) fn unknown_kind(project: &ProjectConfig, kind: &str) -> BadArguments {
@@ -234,7 +269,7 @@ fn lease_and_run(
     loaded: &Loaded,
     project: &ProjectConfig,
     simctl: &Simctl,
-    runner: &dyn kr_exec::Runner,
+    runner: &Arc<dyn Runner>,
     args: LeaseArgs,
 ) -> Result<ExitCode> {
     lease_and_run_on(&Machine, ctx, loaded, project, simctl, runner, args)
@@ -246,7 +281,7 @@ fn lease_and_run_on(
     loaded: &Loaded,
     project: &ProjectConfig,
     simctl: &Simctl,
-    runner: &dyn kr_exec::Runner,
+    runner: &Arc<dyn Runner>,
     args: LeaseArgs,
 ) -> Result<ExitCode> {
     let kind = args.kind.as_deref().unwrap_or(DEFAULT_DEVICE);
@@ -341,7 +376,6 @@ fn lease_and_run_on(
 #[cfg(test)]
 mod tests {
     use std::path::Path;
-    use std::sync::Arc;
 
     use kr_exec::{Recording, ReplayRunner};
     use kr_process::OneStays;
@@ -388,7 +422,7 @@ device_type = "iPhone 16 Pro"
             json: false,
         };
         let loaded = ctx.load().unwrap();
-        let runner = Arc::new(ReplayRunner::new(
+        let replay = Arc::new(ReplayRunner::new(
             [
                 "list-runtimes.json",
                 "list-devices.json",
@@ -399,6 +433,7 @@ device_type = "iPhone 16 Pro"
             .map(recording)
             .to_vec(),
         ));
+        let runner: Arc<dyn Runner> = replay.clone();
         let simctl = Simctl::new(runner.clone(), None);
         let args = LeaseArgs {
             kind: None,
@@ -409,15 +444,7 @@ device_type = "iPhone 16 Pro"
             command: ["sleep", "40"].map(str::to_owned).to_vec(),
         };
         let project = loaded.config.project.as_ref().unwrap();
-        let kept = lease_and_run_on(
-            &OneStays,
-            &ctx,
-            &loaded,
-            project,
-            &simctl,
-            runner.as_ref(),
-            args,
-        );
+        let kept = lease_and_run_on(&OneStays, &ctx, &loaded, project, &simctl, &runner, args);
         let kept = format!("{:#}", kept.unwrap_err());
         assert!(
             kept.contains("cannot give Krill-Verify-1 and sim slot 1 back while it runs"),
@@ -431,7 +458,7 @@ device_type = "iPhone 16 Pro"
         let status = loaded.pool().status(Resource::Sim, 1).unwrap();
         assert_eq!(status.holders.len(), 1);
         // It is shut down as far as kr can, but no event says that anything went back.
-        let last = runner.calls().pop().unwrap();
+        let last = replay.calls().pop().unwrap();
         assert_eq!(last, format!("xcrun simctl shutdown {DEVICE}"));
         let files = std::fs::read_dir(loaded.state_dir.join("events")).unwrap();
         let events: String = files

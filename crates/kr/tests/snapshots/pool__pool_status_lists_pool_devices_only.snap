@@ -1,6 +1,5 @@
 ---
 source: crates/kr/tests/pool.rs
-assertion_line: 94
 expression: json
 ---
 {
@@ -47,5 +46,6 @@ expression: json
       "udid": "5673C3CE-3081-49C9-8405-1FA321F3607E"
     }
   ],
+  "not_shut_down": [],
   "schema_version": 1
 }

@@ -9,20 +9,20 @@
 //!
 //! Next to it, `<udid>.json` is the record of the lease. It is written before kr touches the
 //! device and removed once the device is known to be off. So a record without a lock means that
-//! nobody shut the device down.
+//! nobody shut the device down: [`DeviceLocks::shut_down_left`] does.
 
 mod shutdown;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
 use kr_config::ProjectConfig;
 use kr_exec::{Command, Output, Runner};
 use kr_machine::{Runtime, SimDevices, parse_runtimes};
-use kr_process::{Carrier, Lock, Seen, Uncollected};
+use kr_process::{AtPath, Carrier, Lock, Seen, Uncollected};
 use serde::{Deserialize, Serialize};
 
 use crate::shutdown::Switch;
@@ -65,17 +65,6 @@ impl Simctl {
         S: Into<String>,
     {
         self.runner.run(&self.command(args))
-    }
-
-    /// Goes on after a stop signal, for `most` at most.
-    fn clean_up<I, S>(&self, args: I, most: Duration) -> Result<Output>
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        let mut command = self.command(args).timeout(most);
-        command.cleanup = true;
-        self.runner.run(&command)
     }
 
     pub fn runtimes(&self) -> Result<Vec<Runtime>> {
@@ -290,6 +279,8 @@ pub fn sync(simctl: &Simctl, project: &ProjectConfig) -> Result<SyncReport> {
 /// Who holds a device, or had it last and did not shut it down: the record of its lease.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseHolder {
+    /// The name of the device.
+    pub device: String,
     pub project: Option<String>,
     pub task: String,
     pub pid: u32,
@@ -300,6 +291,27 @@ pub struct LeaseHolder {
     /// down with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub developer_dir: Option<PathBuf>,
+}
+
+/// A device that its last lease did not shut down, and what came of doing that now.
+#[derive(Debug)]
+pub struct Left {
+    pub udid: String,
+    pub lease: LeaseHolder,
+    pub shutdown: Result<()>,
+}
+
+/// A simulator that nobody has leased, and that is on, or did not shut down when kr asked it to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NotShutDown {
+    pub name: String,
+    pub udid: String,
+    pub runtime_id: String,
+    pub state: String,
+    /// The lease that left it on. `None` if kr knows of none: somebody booted it without kr.
+    pub left_by: Option<LeaseHolder>,
+    /// When kr could not shut it down.
+    pub shutdown_failed: Option<Timestamp>,
 }
 
 /// Per-device lock files, and next to them what kr has to remember of a device.
@@ -325,9 +337,13 @@ impl DeviceLocks {
     /// minutes. It is the last one to take: with one that hangs, one lease after the other would
     /// fail (ADR 0036 §3).
     pub fn failed_lately(&self, udid: &str) -> bool {
-        let noted = std::fs::metadata(self.failed_path(udid)).and_then(|m| m.modified());
-        let ago = noted.ok().and_then(|noted| noted.elapsed().ok());
+        let ago = self.failed_at(udid).and_then(|noted| noted.elapsed().ok());
         ago.is_some_and(|ago| ago < FAILED_LATELY)
+    }
+
+    fn failed_at(&self, udid: &str) -> Option<SystemTime> {
+        let noted = std::fs::metadata(self.failed_path(udid)).ok()?;
+        noted.modified().ok()
     }
 
     /// Reserves `device`, which must exist, if nobody else has it. Never waits. Nothing is on
@@ -349,6 +365,79 @@ impl DeviceLocks {
             udid,
             lock,
         }))
+    }
+
+    /// Shuts down every device that its last lease left on: its kr was killed, or could not
+    /// (#97). Leaves alone what somebody has, also a command whose kr is gone, and what did not
+    /// shut down within the last 10 minutes. All at once, so it takes no longer than one may, and
+    /// asks `simctl` nothing if there is none (ADR 0036 §4).
+    pub fn shut_down_left(&self, runner: &Arc<dyn Runner>) -> Vec<Left> {
+        let files = std::fs::read_dir(&self.dir).into_iter().flatten().flatten();
+        let records = files.map(|f| f.path());
+        let records = records.filter(|p| p.extension().is_some_and(|e| e == "json"));
+        let udids = records.filter_map(|p| Some(p.file_stem()?.to_str()?.to_owned()));
+        let left: Vec<_> = udids
+            .filter_map(|udid| {
+                self.hold_left(&udid)
+                    .map(|(lock, lease)| (udid, lock, lease))
+            })
+            .collect();
+        std::thread::scope(|scope| {
+            let shut_down = |(udid, lock, lease): (String, Lock, LeaseHolder)| {
+                // It can be deleted since then. Every Xcode can shut the device down.
+                let xcode = lease.developer_dir.clone().filter(|dir| dir.is_dir());
+                let simctl = Simctl::new(Arc::clone(runner), xcode);
+                let failed = self.failed_path(&udid);
+                let shutdown = shutdown::left(simctl, udid.clone(), failed, lock.clone());
+                if shutdown.is_ok() {
+                    lock.remove_record();
+                }
+                Left {
+                    udid,
+                    lease,
+                    shutdown,
+                }
+            };
+            let threads: Vec<_> = left
+                .into_iter()
+                .map(|one| scope.spawn(move || shut_down(one)))
+                .collect();
+            let done = threads.into_iter().filter_map(|t| t.join().ok());
+            done.collect()
+        })
+    }
+
+    /// Reserves a device whose last lease did not shut it down, if nobody has it and there is a
+    /// point in trying now.
+    fn hold_left(&self, udid: &str) -> Option<(Lock, LeaseHolder)> {
+        let lock = Lock::try_take(&self.path(udid)).ok()??;
+        // Only now: until then somebody else could have the device, or shut it down.
+        let lease = self.record(udid)?;
+        // Once that is certain, the record is not one of somebody who started over (#153).
+        let is_mine = lock.at_path() == AtPath::Mine;
+        (is_mine && !self.failed_lately(udid)).then_some((lock, lease))
+    }
+
+    /// Those of `devices` that nobody has leased, and that are on or did not shut down.
+    pub fn not_shut_down(&self, devices: &SimDevices) -> Vec<NotShutDown> {
+        let all = devices.devices.iter();
+        let all = all.flat_map(|(runtime, devices)| devices.iter().map(move |d| (runtime, d)));
+        let found = all.filter_map(|(runtime, device)| {
+            let failed = self.failed_at(&device.udid);
+            if device.state == "Shutdown" && failed.is_none() {
+                return None;
+            }
+            let left_by = self.record(&device.udid);
+            self.is_free(&device.udid).then(|| NotShutDown {
+                name: device.name.clone(),
+                udid: device.udid.clone(),
+                runtime_id: runtime.clone(),
+                state: device.state.clone(),
+                left_by,
+                shutdown_failed: failed.and_then(|at| Timestamp::try_from(at).ok()),
+            })
+        });
+        found.collect()
     }
 
     /// True if nobody has the device now.
@@ -421,6 +510,7 @@ impl HeldDevice {
         }
         let booting = Instant::now();
         let holder = LeaseHolder {
+            device: self.device.name.clone(),
             project: project.map(str::to_owned),
             task: task.to_owned(),
             pid: std::process::id(),

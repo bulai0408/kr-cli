@@ -518,7 +518,7 @@ struct Shared<'a> {
     jobs: &'a [BuildJob],
     /// Input hash of each job, recorded again after a rebuild.
     hashes: &'a [Option<String>],
-    runner: &'a dyn Runner,
+    runner: &'a Arc<dyn Runner>,
     simctl: Simctl,
     developer_dir: Option<&'a Path>,
     run_id: RunId,
@@ -884,7 +884,7 @@ fn execute_run(
     if !check::stale(&jobs, &hashes, root, &mut steps).is_empty() {
         let task = sel.named.as_ref().map_or(label, |named| &named.task);
         let task = format!("{task} build");
-        let taken = slots::take(ctx, loaded, runner.as_ref(), run_id, Resource::Build, &task)?;
+        let taken = slots::take(ctx, loaded, &runner, run_id, Resource::Build, &task)?;
         // Someone may have built the same inputs while this run waited.
         let todo = check::stale(&jobs, &hashes, root, &mut steps);
         let result = check::build(
@@ -931,7 +931,7 @@ fn execute_run(
         root,
         jobs: &jobs,
         hashes: &hashes,
-        runner: runner.as_ref(),
+        runner: &runner,
         simctl: Simctl::new(Arc::clone(&runner), developer_dir.clone()),
         developer_dir: developer_dir.as_deref(),
         run_id,
@@ -1210,7 +1210,7 @@ fn run_command_suite(
 ) -> Result<ItemResult> {
     let started = Instant::now();
     let per_core = s.loaded.config.machine.load.per_core;
-    let sample = || kr_machine::read_hardware(s.runner).ok();
+    let sample = || kr_machine::read_hardware(s.runner.as_ref()).ok();
     let before = sample();
     let mut r = run_command_suite_once(s, name, run, dir, timeout, false)?;
     let after = sample();
@@ -1375,7 +1375,7 @@ fn run_work(s: &Shared<'_>, work: Vec<Work>) -> Result<Vec<ItemResult>> {
         pool.retain(|d| d.name == *one);
     }
     let pool = s.pool.get_or_init(|| pool);
-    let capacity = s.loaded.capacity(Resource::Sim, s.runner)? as usize;
+    let capacity = s.loaded.capacity(Resource::Sim, s.runner.as_ref())? as usize;
     let mut collected = Vec::new();
     // Kinds without devices fail right away.
     let mut nowhere = Vec::new();
@@ -1549,7 +1549,7 @@ fn device_lost(s: &Shared<'_>) -> Result<Option<String>> {
     let Some(device) = &s.device else {
         return Ok(None);
     };
-    Ok(match super::device::reach(s.runner, device)? {
+    Ok(match super::device::reach(s.runner.as_ref(), device)? {
         kr_device::Reach::Unreachable(why) => Some(format!(
             "lost {}: {}",
             device.name,
@@ -1559,7 +1559,7 @@ fn device_lost(s: &Shared<'_>) -> Result<Option<String>> {
         // Over another transport than at the start (e.g. Wi-Fi after the cable was
         // pulled), the test runner's connection broke even though devicectl reaches it.
         kr_device::Reach::Unlocked => {
-            let now = super::device::transport(s.runner, device)?;
+            let now = super::device::transport(s.runner.as_ref(), device)?;
             match (&device.transport, now) {
                 (Some(start), Some(now)) if *start != now => Some(format!(
                     "lost {}: it was connected over {start} when the run started and is now on {now}",
@@ -2274,7 +2274,7 @@ fn ensure_products(
             s.project,
             s.root,
             &todo,
-            s.runner,
+            s.runner.as_ref(),
             s.developer_dir,
             &taken,
             &mut steps,
@@ -2387,7 +2387,7 @@ fn run_part(s: &Shared<'_>, part: &Part, device: Option<On<'_>>) -> Result<ItemR
         let start = |users| {
             super::prepare::Instance::start(
                 super::prepare::Context {
-                    runner: s.runner,
+                    runner: s.runner.as_ref(),
                     root: s.root,
                     events: s.loaded.events(),
                     run_id: s.run_id,
@@ -2497,7 +2497,7 @@ fn run_part_tests(s: &Shared<'_>, part: &Part, device: Option<On<'_>>) -> Result
         }
     };
     let per_core = s.loaded.config.machine.load.per_core;
-    let sample = || kr_machine::read_hardware(s.runner).ok();
+    let sample = || kr_machine::read_hardware(s.runner.as_ref()).ok();
     let before = sample();
     let mut r = run_part_once(s, part, device, "")?;
     if !r.passed
@@ -2855,9 +2855,9 @@ fn run_part_once(
                 continue;
             }
             let per_core = s.loaded.config.machine.load.per_core;
-            let before = kr_machine::read_hardware(s.runner).ok();
+            let before = kr_machine::read_hardware(s.runner.as_ref()).ok();
             let (again, bundle) = attempt(&name, vec![filter.clone()])?;
-            let after = kr_machine::read_hardware(s.runner).ok();
+            let after = kr_machine::read_hardware(s.runner.as_ref()).ok();
             let load_state = if [&before, &after]
                 .into_iter()
                 .flatten()
