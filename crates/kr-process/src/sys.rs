@@ -7,10 +7,13 @@ pub use other::*;
 mod mac {
     use crate::Identity;
 
+    const PROC_ALL_PIDS: u32 = 1;
     const PROC_PGRP_ONLY: u32 = 2;
     const PROC_PPID_ONLY: u32 = 6;
     /// `PROC_PIDUNIQIDENTIFIERINFO` from XNU's `sys/proc_info.h` (private in the SDK).
     const PROC_PIDUNIQIDENTIFIERINFO: libc::c_int = 17;
+
+    const PROC_PIDFDVNODEINFO: libc::c_int = 1;
 
     /// `struct proc_uniqidentifierinfo`.
     #[repr(C)]
@@ -101,53 +104,76 @@ mod mac {
         list(PROC_PGRP_ONLY, pgid)
     }
 
+    /// `struct proc_fileinfo` and `struct vnode_fdinfo`.
+    #[repr(C)]
+    struct VnodeFdInfo {
+        _open_flags: u32,
+        _status: u32,
+        offset: libc::off_t,
+        _kind: i32,
+        _guard_flags: u32,
+        vnode: libc::vnode_info,
+    }
+
+    fn files(pid: libc::c_int) -> Vec<libc::proc_fdinfo> {
+        const LIST: libc::c_int = libc::PROC_PIDLISTFDS;
+        // SAFETY: a null buffer asks for the size needed.
+        let size = unsafe { libc::proc_pidinfo(pid, LIST, 0, std::ptr::null_mut(), 0) };
+        let count = usize::try_from(size).unwrap_or(0) / size_of::<libc::proc_fdinfo>();
+        if count == 0 {
+            return Vec::new();
+        }
+        let empty = || libc::proc_fdinfo {
+            proc_fd: -1,
+            proc_fdtype: 0,
+        };
+        let mut files: Vec<_> = std::iter::repeat_with(empty).take(count + 8).collect();
+        let size = libc::c_int::try_from(size_of_val(&files[..])).unwrap_or(0);
+        // SAFETY: the buffer is writable and `size` bytes long.
+        let got = unsafe { libc::proc_pidinfo(pid, LIST, 0, files.as_mut_ptr().cast(), size) };
+        files.truncate(usize::try_from(got).unwrap_or(0) / size_of::<libc::proc_fdinfo>());
+        files
+    }
+
+    /// The processes that have this file open at this position.
+    pub fn with_file_at(dev: u64, ino: u64, position: u64) -> Vec<u32> {
+        const SIZE: libc::c_int = size_of::<VnodeFdInfo>() as libc::c_int;
+        let is_it = |pid: libc::c_int, file: &libc::proc_fdinfo| {
+            if file.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
+                return false;
+            }
+            // SAFETY: plain data; all zeros is a valid value.
+            let mut info: VnodeFdInfo = unsafe { std::mem::zeroed() };
+            let buffer = (&mut info as *mut VnodeFdInfo).cast();
+            // SAFETY: the buffer is a writable vnode_fdinfo.
+            let got = unsafe {
+                libc::proc_pidfdinfo(pid, file.proc_fd, PROC_PIDFDVNODEINFO, buffer, SIZE)
+            };
+            let stat = &info.vnode.vi_stat;
+            // `dev_t` has 32 bits.
+            got == SIZE
+                && u64::try_from(info.offset) == Ok(position)
+                && (stat.vst_ino, stat.vst_dev) == (ino, dev as u32)
+        };
+        let all = list(PROC_ALL_PIDS, 0).into_iter();
+        all.filter(|pid| {
+            let pid = libc::c_int::try_from(*pid).unwrap_or(0);
+            files(pid).iter().any(|file| is_it(pid, file))
+        })
+        .collect()
+    }
+
+    pub fn name(pid: u32) -> Option<String> {
+        let mut name = [0u8; 64];
+        let pid = libc::c_int::try_from(pid).ok()?;
+        // SAFETY: the buffer is writable and as long as it says.
+        let n = unsafe { libc::proc_name(pid, name.as_mut_ptr().cast(), name.len() as u32) };
+        let n = usize::try_from(n).ok().filter(|n| *n > 0)?;
+        Some(String::from_utf8_lossy(name.get(..n)?).into_owned())
+    }
+
     pub fn children(pid: u32) -> Vec<u32> {
         list(PROC_PPID_ONLY, pid)
-    }
-
-    /// Parts of `struct kinfo_proc` from `<sys/sysctl.h>`, at their places.
-    #[repr(C)]
-    struct KinfoProc {
-        started: libc::timeval,
-        _pointers: [u64; 2],
-        _flags: i32,
-        state: u8,
-        _rest: [u8; 611],
-    }
-    const _: () = assert!(std::mem::size_of::<KinfoProc>() == 648);
-    /// `SZOMB` from `<sys/proc.h>`.
-    const ZOMBIE: u8 = 5;
-
-    /// Not `proc_pidinfo(PROC_PIDTBSDINFO)`, which says nothing about processes of other
-    /// users. The start time is the same.
-    fn kinfo(pid: u32) -> Option<KinfoProc> {
-        let mut name = [
-            libc::CTL_KERN,
-            libc::KERN_PROC,
-            libc::KERN_PROC_PID,
-            libc::c_int::try_from(pid).ok()?,
-        ];
-        // SAFETY: plain data; all zeros is a valid value.
-        let mut info: KinfoProc = unsafe { std::mem::zeroed() };
-        let mut size = std::mem::size_of::<KinfoProc>();
-        // SAFETY: the name has four parts, and the buffer is writable and `size` bytes long.
-        let done = unsafe {
-            libc::sysctl(
-                name.as_mut_ptr(),
-                4,
-                (&mut info as *mut KinfoProc).cast(),
-                &mut size,
-                std::ptr::null_mut(),
-                0,
-            )
-        } == 0;
-        let there = done && size == std::mem::size_of::<KinfoProc>() && info.state != ZOMBIE;
-        there.then_some(info)
-    }
-
-    pub fn started(pid: u32) -> Option<u64> {
-        let started = kinfo(pid)?.started;
-        Some(started.tv_sec as u64 * 1_000_000 + started.tv_usec as u64)
     }
 
     pub fn cpu(pid: u32) -> Option<u64> {
@@ -236,6 +262,16 @@ mod other {
             .collect()
     }
 
+    /// Not written for Linux, where nothing depends on it.
+    pub fn with_file_at(_dev: u64, _ino: u64, _position: u64) -> Vec<u32> {
+        Vec::new()
+    }
+
+    pub fn name(pid: u32) -> Option<String> {
+        let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+        Some(name.trim_end().to_owned())
+    }
+
     /// Linux has no unique process IDs. A process ID and its start time name one process as
     /// well, but not who forked a process that was adopted.
     pub fn identity(pid: u32) -> Option<Identity> {
@@ -263,7 +299,7 @@ mod other {
     }
 
     /// proc(5) field 22, starttime.
-    pub fn started(pid: u32) -> Option<u64> {
+    fn started(pid: u32) -> Option<u64> {
         field(pid, 19)
     }
 }

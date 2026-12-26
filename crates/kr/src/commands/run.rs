@@ -22,7 +22,7 @@ use kr_config::{
 use kr_events::{Event, EventKind, RunId};
 use kr_exec::{Command, Output, Runner};
 use kr_process::{Lock, Uncollected};
-use kr_resource::Resource;
+use kr_resource::{HELD_VAR, Resource};
 use kr_run::decision::{Affects, Decision};
 use kr_run::parts::{ItemEnd, OpenItems, PartEnd, PartOf, unaccounted};
 use kr_run::rejudge::{self, Saved};
@@ -893,7 +893,7 @@ fn execute_run(
             &todo,
             runner.as_ref(),
             developer_dir.as_deref(),
-            &taken.slot,
+            &taken,
             &mut steps,
         );
         let end = End::ok(matches!(result, Ok(true)));
@@ -1466,6 +1466,7 @@ fn run_on_device(
         name: &device.name,
         udid,
         locks: std::slice::from_ref(taken.slot.lock()),
+        held: &taken.held,
     };
     let ok = run_all_on_device(s, on, work, results);
     let end = match &ok {
@@ -1531,6 +1532,8 @@ struct On<'a> {
     name: &'a str,
     udid: &'a str,
     locks: &'a [Lock],
+    /// The slots around those commands.
+    held: &'a kr_resource::Held,
 }
 
 impl On<'_> {
@@ -1757,6 +1760,7 @@ impl<'scope, 'env, 'data> Executor for RealLanes<'scope, 'env, 'data> {
                 let (leased, taken) = self.held[lane].of_its_own();
                 let (name, udid) = (leased.name().to_owned(), leased.udid().to_owned());
                 let locks = [taken.slot.lock().clone(), leased.lock().clone()];
+                let held = taken.held.clone();
                 let items = work.clone().parts();
                 self.held[lane].items = items.into_iter().map(|p| p.item.name).collect();
                 self.spawn(lane, move || {
@@ -1764,6 +1768,7 @@ impl<'scope, 'env, 'data> Executor for RealLanes<'scope, 'env, 'data> {
                         name: &name,
                         udid: &udid,
                         locks: &locks,
+                        held: &held,
                     };
                     let done = match &work {
                         Work::List(named) => {
@@ -2212,7 +2217,11 @@ fn failed(
 /// Before each item: if they are gone, rebuild them once under a `build` slot.
 /// `Ok(Some(note))` after a rebuild; `Err` says why the item cannot run and what to do.
 /// Products kr was given are not kr's to build: they must be the same as at the start.
-fn ensure_products(s: &Shared<'_>, item: &WorkItem) -> Result<Option<String>, String> {
+fn ensure_products(
+    s: &Shared<'_>,
+    item: &WorkItem,
+    on: Option<On<'_>>,
+) -> Result<Option<String>, String> {
     if let Some(given) = &s.given {
         let changed = |what| format!("the test products changed during the run: {what}");
         return given.check().map(|()| None).map_err(changed);
@@ -2255,7 +2264,11 @@ fn ensure_products(s: &Shared<'_>, item: &WorkItem) -> Result<Option<String>, St
     };
     let built = (|| -> Result<bool> {
         let task = format!("run rebuild {}", job.scheme);
-        let taken = slots::take(s.ctx, s.loaded, s.runner, s.run_id, Resource::Build, &task)?;
+        let mut taken = slots::take(s.ctx, s.loaded, s.runner, s.run_id, Resource::Build, &task)?;
+        // It carries only the slot it builds in, but is started by a lane that has more.
+        if let Some(on) = on {
+            taken.held = on.held.and(&taken.slot);
+        }
         let todo = [(job, s.hashes[item.job].clone())];
         let result = check::build(
             s.project,
@@ -2263,7 +2276,7 @@ fn ensure_products(s: &Shared<'_>, item: &WorkItem) -> Result<Option<String>, St
             &todo,
             s.runner,
             s.developer_dir,
-            &taken.slot,
+            &taken,
             &mut steps,
         );
         let end = End::ok(matches!(result, Ok(true)));
@@ -2342,7 +2355,7 @@ fn run_part(s: &Shared<'_>, part: &Part, device: Option<On<'_>>) -> Result<ItemR
     let mut reports = Vec::new();
     for (index, step) in steps.iter().enumerate() {
         let shared = step.shared.is_some();
-        let env = vec![
+        let mut env = vec![
             ("KR_RUN_ID".into(), s.run_id.to_string()),
             ("KR_PROJECT".into(), s.project.project.name.clone()),
             (
@@ -2367,6 +2380,10 @@ fn run_part(s: &Shared<'_>, part: &Part, device: Option<On<'_>>) -> Result<ItemR
                 s.loaded.run_dir(s.run_id).display().to_string(),
             ),
         ];
+        // It does not carry their locks: a service would keep them. But a `kr lock` in it must
+        // not wait for the slot its own lane has. What several scenarios share is told those of
+        // the lane that starts it; once that gave them back, they count for nothing.
+        env.extend(device.map(|on| (HELD_VAR.into(), on.held.to_string())));
         let start = |users| {
             super::prepare::Instance::start(
                 super::prepare::Context {
@@ -2469,7 +2486,7 @@ fn run_part(s: &Shared<'_>, part: &Part, device: Option<On<'_>>) -> Result<ItemR
 fn run_part_tests(s: &Shared<'_>, part: &Part, device: Option<On<'_>>) -> Result<ItemResult> {
     let started = Instant::now();
     let item = &part.item;
-    let rebuilt = match ensure_products(s, item) {
+    let rebuilt = match ensure_products(s, item, device) {
         Ok(note) => note,
         Err(why) => {
             let mut r = ItemResult::new(&item.name, item.kind, Start::Never(why));
@@ -2605,6 +2622,7 @@ struct XctestRun<'s, 'data> {
     destination: String,
     /// What it uses there.
     locks: Vec<Lock>,
+    held: Option<kr_resource::Held>,
     timeout: Duration,
 }
 
@@ -2632,6 +2650,7 @@ impl<'s, 'data> XctestRun<'s, 'data> {
                 None => "platform=macOS".to_owned(),
             },
             locks: device.map_or_else(Vec::new, |on| on.locks.to_vec()),
+            held: device.map(|on| on.held.clone()),
             timeout,
         })
     }
@@ -2648,6 +2667,10 @@ impl<'s, 'data> XctestRun<'s, 'data> {
             .current_dir(&self.cwd)
             .timeout(self.timeout)
             .holding(&self.locks);
+        let cmd = match &self.held {
+            Some(held) => cmd.env(HELD_VAR, held.to_string()),
+            None => cmd,
+        };
         self.s.runner.run_logged(&cmd, log)
     }
 

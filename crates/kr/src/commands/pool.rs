@@ -9,7 +9,7 @@ use kr_resource::Resource;
 use kr_sim::{DeviceLocks, Simctl};
 use serde_json::json;
 
-use super::lock::{HELD_VAR, parse_held, run_command_on};
+use super::lock::run_command_on;
 use crate::lease::Request;
 use crate::output::BadArguments;
 use crate::slots::End;
@@ -321,16 +321,13 @@ fn lease_and_run_on(
             })
         );
     }
-    let mut held = parse_held(ctx.env_var(HELD_VAR).unwrap_or(""));
-    held.retain(|(r, _)| *r != Resource::Sim);
-    held.push((Resource::Sim, taken.slot.index()));
     let locks = [taken.slot.lock().clone(), leased.lock().clone()];
     let result = run_command_on(
         system,
         &args.command,
         None,
         &locks,
-        &held,
+        &taken.held,
         &[
             ("KR_SIM_UDID", leased.udid()),
             ("KR_SIM_NAME", leased.name()),

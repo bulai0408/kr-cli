@@ -7,9 +7,15 @@
 )]
 
 use jiff::Timestamp;
+use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-use kr_resource::{Holder, Pool, Resource};
+use kr_process::Looks;
+use kr_resource::{Held, Holder, Pool, Resource};
+
+const LIGHT: Resource = Resource::Light;
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
@@ -19,7 +25,7 @@ fn holder(task: &str) -> Holder {
         task: task.into(),
         pid: std::process::id(),
         child_pid: None,
-        child_started: None,
+        hold_id: None,
         started: Timestamp::now(),
         worktree: None,
         limits: None,
@@ -28,125 +34,159 @@ fn holder(task: &str) -> Holder {
     }
 }
 
-/// Writes a slot record as a crashed kr would leave it: no lock, but a command group.
-fn leave_orphan(dir: &std::path::Path, pgid: u32) {
-    let mut h = holder("crashed");
-    h.pid = 999_999;
-    h.child_pid = Some(pgid);
-    std::fs::create_dir_all(dir.join("build")).unwrap();
-    std::fs::write(dir.join("build/slot-1.lock"), "").unwrap();
-    std::fs::write(
-        dir.join("build/slot-1.json"),
-        serde_json::to_vec(&h).unwrap(),
-    )
-    .unwrap();
+/// Takes slot 1 of `light` in directory $ARGV[0] the way kr does, as hold $ARGV[1], and is then
+/// killed like a kr. With $ARGV[2] above 0, it leaves a command that has the slot for so many
+/// seconds, or until the directory is gone. $ARGV[3]: which of the two files gets the lower
+/// number, and so is closed last.
+const VANISHING_KR: &str = r#"
+    use Fcntl qw(:DEFAULT :flock :seek);
+    my ($dir, $id, $stays, $first) = @ARGV;
+    my %file;
+    for my $of ($first eq "kr" ? qw(kr lock) : qw(lock kr)) {
+        sysopen($file{$of}, "$dir/slot-1.$of", O_RDONLY | O_CREAT) or die "$of: $!";
+    }
+    flock($file{kr}, LOCK_EX | LOCK_NB) or exit 3;
+    flock($file{lock}, LOCK_EX | LOCK_NB) or exit 3;
+    sysseek($file{lock}, $id, SEEK_SET);
+    open(my $record, ">", "$dir/slot-1.tmp") or die;
+    print $record qq({"project":null,"task":"gone","pid":$$,"hold_id":$id,"child_pid":null,"started":"2026-12-26T00:00:00Z"});
+    close $record;
+    rename "$dir/slot-1.tmp", "$dir/slot-1.json" or die;
+    if ($stays > 0 && !fork) {
+        close $file{kr};
+        for (1 .. $stays * 20) { last unless -d $dir; select undef, undef, undef, 0.05 }
+        exit 0;
+    }
+    kill 9, $$;
+"#;
+
+fn vanishing_kr(dir: &Path, id: u64, stays: u32, first: &str) {
+    let mut perl = std::process::Command::new("perl");
+    perl.args(["-e", VANISHING_KR]).arg(dir.join("light"));
+    let args = [&id.to_string(), &stays.to_string(), first];
+    perl.args(args).status().unwrap();
+}
+
+/// The holds without a kr, by one look.
+fn without_kr(pool: &Pool) -> BTreeSet<u64> {
+    let holders = pool.status(LIGHT, 1).unwrap().holders;
+    holders.iter().filter_map(|h| h.without_kr).collect()
 }
 
 #[test]
-fn a_slot_whose_command_group_still_runs_stays_held() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    use std::os::unix::process::CommandExt;
-    let dir = tempfile::tempdir().unwrap();
-    let pool = Pool::new(dir.path());
-    let mut orphan = std::process::Command::new("sleep")
-        .arg("30")
-        .process_group(0)
-        .spawn()
-        .unwrap();
-    leave_orphan(dir.path(), orphan.id());
-
-    let status = pool.status(Resource::Build, 1).unwrap();
-    assert_eq!(status.holders.len(), 1);
-    assert!(status.holders[0].orphan);
-    assert!(pool.is_held(Resource::Build, 1).unwrap());
-    assert!(
-        pool.try_acquire(Resource::Build, 1, &holder("next"))
-            .unwrap()
-            .is_none()
-    );
-
-    orphan.kill().unwrap();
-    orphan.wait().unwrap();
-    assert!(
-        pool.try_acquire(Resource::Build, 1, &holder("next"))
-            .unwrap()
-            .is_some()
-    );
-}
-
-#[test]
-fn a_slot_left_by_a_dead_holder_with_no_command_is_free() {
+fn a_slot_stays_held_after_its_kr_until_its_command_is_gone() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
+    let light = dir.path().join("light");
+    std::fs::create_dir(&light).unwrap();
     let pool = Pool::new(dir.path());
-    let mut gone = std::process::Command::new("true").spawn().unwrap();
-    gone.wait().unwrap();
-    leave_orphan(dir.path(), gone.id());
-
-    assert!(pool.status(Resource::Build, 1).unwrap().holders.is_empty());
+    let next = || pool.try_acquire(LIGHT, 1, &holder("next")).unwrap();
+    vanishing_kr(dir.path(), 77, 3, "kr");
+    let begun = Instant::now();
+    let mut looks = Looks::default();
     assert!(
-        pool.try_acquire(Resource::Build, 1, &holder("next"))
-            .unwrap()
-            .is_some()
+        looks.again(without_kr(&pool)).is_empty(),
+        "once is no proof"
     );
+    assert_eq!(looks.again(without_kr(&pool)), BTreeSet::from([77]));
+    assert!(pool.is_held(LIGHT, 1).unwrap() && next().is_none());
+    assert_eq!(pool.carriers(LIGHT, 1, 77).len(), 1);
+    // Nobody can tell without the file, so nobody says it.
+    std::fs::rename(light.join("slot-1.kr"), light.join("away")).unwrap();
+    assert!(without_kr(&pool).is_empty() && pool.is_held(LIGHT, 1).unwrap());
+    std::fs::rename(light.join("away"), light.join("slot-1.kr")).unwrap();
+    let slot = loop {
+        if let Some(slot) = next() {
+            break slot;
+        }
+        assert!(begun.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(begun.elapsed() > Duration::from_secs(1));
+    // Whoever takes it knows that the last one did not give it back.
+    assert_eq!(slot.left().unwrap().hold_id, Some(77));
+    assert_eq!(slot.holder().hold_id, Some(slot.lock().hold_id()));
+    drop(slot);
+    assert_eq!(next().unwrap().left(), None);
 }
 
 #[test]
-fn the_current_process_parent_is_an_ancestor_and_a_child_is_not() {
+fn a_kr_that_is_just_vanishing_is_never_taken_for_a_command_without_one() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let parent = std::os::unix::process::parent_id();
-    assert!(kr_resource::is_ancestor(parent));
-    assert!(kr_resource::is_ancestor(std::process::id()));
-    let mut child = std::process::Command::new("sleep")
-        .arg("5")
-        .spawn()
-        .unwrap();
-    assert!(!kr_resource::is_ancestor(child.id()));
-    child.kill().unwrap();
-    child.wait().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("light")).unwrap();
+    let pool = Pool::new(dir.path());
+    let until = Instant::now() + Duration::from_secs(4);
+    std::thread::scope(|scope| {
+        for n in 0..4 {
+            let dir = dir.path();
+            scope.spawn(move || {
+                for id in 1.. {
+                    let first = ["kr", "lock"][id as usize % 2];
+                    vanishing_kr(dir, id * 4 + n, 0, first);
+                    if Instant::now() > until {
+                        break;
+                    }
+                }
+            });
+        }
+        let (mut looks, mut once) = (Looks::default(), 0);
+        while Instant::now() < until {
+            let now = without_kr(&pool);
+            once += now.len();
+            let twice = looks.again(now);
+            assert!(twice.is_empty(), "{twice:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        println!("one look alone was wrong {once} times");
+    });
 }
 
-// A slot record outlives its group after kr is SIGKILLed, and the OS may give the group's
-// ID to an unrelated group leader later (#90 review).
-
-/// A command that has a slot with `record` fields (such as the leader's start time) in its
-/// record, and whether the slot counts as held.
-fn held_by_sleep(record: impl Fn(u32) -> Option<u64>) -> (bool, bool) {
-    use std::os::unix::process::CommandExt;
+#[test]
+fn a_command_knows_its_slot_only_as_long_as_that_hold_lasts() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let pool = Pool::new(dir.path());
-    let mut command = std::process::Command::new("sleep")
-        .arg("30")
-        .process_group(0)
-        .spawn()
-        .unwrap();
-    let mut h = holder("long-gone");
-    h.pid = 999_999;
-    h.child_pid = Some(command.id());
-    h.child_started = record(command.id());
-    std::fs::create_dir_all(dir.path().join("light")).unwrap();
-    std::fs::write(dir.path().join("light/slot-1.lock"), "").unwrap();
-    let json = serde_json::to_vec(&h).unwrap();
-    std::fs::write(dir.path().join("light/slot-1.json"), json).unwrap();
-    let held = || pool.is_held(Resource::Light, 1).unwrap();
-    let while_it_runs = held();
-    assert!(
-        command.try_wait().unwrap().is_none(),
-        "looking ends nothing"
+    let take = || pool.try_acquire(LIGHT, 1, &holder("a")).unwrap().unwrap();
+    let slot = take();
+    let held = Held::default().and(&slot);
+    assert_eq!(Held::parse(&held.to_string()), held);
+    assert!(held.is_in(&pool, LIGHT).unwrap());
+    assert!(!held.is_in(&pool, Resource::Build).unwrap());
+    drop(slot);
+    assert!(!held.is_in(&pool, LIGHT).unwrap(), "it is free");
+    let next = take();
+    assert!(!held.is_in(&pool, LIGHT).unwrap(), "somebody else has it");
+    let other = pool.try_acquire(Resource::Sim, 1, &holder("b")).unwrap();
+    let both = held.and(&other.unwrap()).and(&next);
+    assert!(both.is_in(&pool, LIGHT).unwrap());
+    assert_eq!(
+        (both.slot(LIGHT), both.slot(Resource::Sim)),
+        (Some(1), Some(1))
     );
-    command.kill().unwrap();
-    command.wait().unwrap();
-    (while_it_runs, held())
+    // Its record without its lock: a kr that was killed, and nothing of it is left.
+    drop(next);
+    vanishing_kr(dir.path(), 5, 0, "kr");
+    assert!(pool.holder(LIGHT, 1).unwrap().is_some());
+    assert!(!Held::parse("light:1:5").is_in(&pool, LIGHT).unwrap());
 }
 
 #[test]
-fn a_record_holds_its_slot_only_for_the_command_it_names() {
+fn a_slot_whose_state_directory_was_deleted_leaves_the_next_holders_record_alone() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    assert_eq!(held_by_sleep(kr_process::start_time), (true, false));
-    // The recorded leader started at another time than the process now holding its ID.
-    assert_eq!(held_by_sleep(|_| Some(1)), (false, false));
-    // Nobody can tell (kr 0.1.4 or older), so it counts.
-    assert_eq!(held_by_sleep(|_| None), (true, false));
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::new(dir.path());
+    let take = |task| pool.try_acquire(LIGHT, 1, &holder(task)).unwrap().unwrap();
+    let mut one = take("one");
+    std::fs::remove_dir_all(dir.path().join("light")).unwrap();
+    // Nobody is there yet: it writes nothing either.
+    one.set_child_pid(std::process::id()).unwrap();
+    assert!(!dir.path().join("light").exists());
+    let two = take("two");
+    one.set_child_pid(std::process::id()).unwrap();
+    assert_eq!(pool.holder(LIGHT, 1).unwrap().unwrap().task, "two");
+    one.give_back().unwrap();
+    assert_eq!(pool.holder(LIGHT, 1).unwrap().as_ref(), Some(two.holder()));
 }
 
 /// The same rule for whoever gives the slot back: kr itself, by name or by dropping it.

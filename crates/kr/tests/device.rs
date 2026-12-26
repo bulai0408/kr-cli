@@ -229,9 +229,15 @@ impl Sample {
 
     /// Runs kr on `recordings`; stdout and stderr together.
     fn kr(&self, recordings: &[Recording], args: &[&str]) -> (Option<i32>, String) {
-        let dir = self.home.path().join("replay");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let kr = self.process(recordings, args);
+        let out = Command::from_std(kr).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        (out.status.code(), text)
+    }
+
+    fn process(&self, recordings: &[Recording], args: &[&str]) -> std::process::Command {
+        let dir = tempfile::tempdir_in(self.home.path()).unwrap().keep();
         let files: Vec<String> = recordings
             .iter()
             .enumerate()
@@ -241,21 +247,16 @@ impl Sample {
                 p.display().to_string()
             })
             .collect();
-        let out = Command::cargo_bin("kr")
-            .unwrap()
-            .env_clear()
+        let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("kr"));
+        cmd.env_clear()
             .env("HOME", self.home.path())
             .env("NO_COLOR", "1")
             .env("KR_REPLAY", files.join(":"))
             .env("KR_APPLICATIONS", fixtures().join("xcode/apps"))
             .env("KR_RESOURCES__BUILD", "1")
             .current_dir(self.home.path().join("repo"))
-            .args(args)
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&out.stdout).into_owned()
-            + &String::from_utf8_lossy(&out.stderr);
-        (out.status.code(), text)
+            .args(args);
+        cmd
     }
 
     fn events(&self) -> Vec<serde_json::Value> {
@@ -636,6 +637,66 @@ fn nothing_more_runs_on_a_device_where_a_command_cannot_be_ended() {
     };
     assert_eq!(device_events("slot_acquired"), 1);
     assert_eq!(device_events("slot_released"), 0, "{text}");
+}
+
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a test may start programs, and signal those it started"
+)]
+fn the_device_of_a_killed_run_is_not_free_while_its_tests_go_on() {
+    let sample = Sample::with_signing("register_devices = true\n");
+    let file = |name: &str| sample.home.path().join(name);
+    let (runs, gate) = (file("runs"), file("gate"));
+    // 40 s at most, or until its directory is gone.
+    let script = format!(
+        "echo $$ > '{runs}'; for i in $(seq 400); do [ -e '{gate}' ] && break; [ -e '{runs}' ] || break; sleep 0.1; done",
+        runs = runs.display(),
+        gate = gate.display()
+    );
+    let recs = device_recordings("launch-passed");
+    let mut goes_on = recs.clone();
+    for r in &mut goes_on {
+        if r.args.iter().any(|a| a == "-resultBundlePath") {
+            r.really = Some(script.clone());
+        }
+    }
+    let wait = |what: &str, is: &dyn Fn() -> bool| {
+        let begun = std::time::Instant::now();
+        while !is() {
+            assert!(begun.elapsed().as_secs() < 30, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    let args = ["run", "--device", IPAD, "launch"];
+    let mut run = sample.process(&goes_on, &args).spawn().unwrap();
+    wait("it runs", &|| runs.exists());
+    run.kill().unwrap();
+    run.wait().unwrap();
+
+    let next = sample
+        .process(&recs, &args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let of = |kind: &str| {
+        let events = sample.events().into_iter();
+        let of = events.filter(|e| e["type"] == kind && e["fields"]["resource"] == "device");
+        of.count()
+    };
+    wait("it is told", &|| of("slot_orphaned") == 1);
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert_eq!(of("slot_acquired"), 1);
+    std::fs::write(&gate, "").unwrap();
+    let out = next.wait_with_output().unwrap();
+    let text = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    // `kr queue` does not list real devices, so this names the programs.
+    let mut lines = text.lines();
+    let next = lines.find_map(|l| l.strip_prefix("wait until it ends, or end it: "));
+    assert!(next.is_some_and(|programs| !programs.is_empty()), "{text}");
+    assert_eq!((of("slot_acquired"), of("slot_left")), (2, 1));
 }
 
 #[test]

@@ -405,7 +405,7 @@ pub(super) fn plan(s: &Shared<'_>, named: &Named, device: On<'_>) -> Result<(Vec
 /// What the device lists for the filters, or why it lists nothing.
 fn list(s: &Shared<'_>, named: &Named, device: On<'_>) -> Result<Result<Enumeration, String>> {
     let item = named.item(&named.only[0], Vec::new(), None);
-    if let Err(why) = ensure_products(s, &item) {
+    if let Err(why) = ensure_products(s, &item, Some(device)) {
         return Ok(Err(why));
     }
     let log = s

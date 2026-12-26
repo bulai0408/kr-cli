@@ -8,7 +8,7 @@ use jiff::Timestamp;
 use kr_events::{Event, EventKind, RunId};
 use kr_process::{Lock, Look, Machine, OwnChild, System, Uncollected};
 use kr_resource::hold::{self as tree, Limits, Progress};
-use kr_resource::{Resource, Slot};
+use kr_resource::{HELD_VAR, Held, Resource, Slot};
 use serde_json::json;
 
 use super::resource_parser;
@@ -50,8 +50,6 @@ pub struct LockArgs {
     command: Vec<String>,
 }
 
-/// Slots held by ancestors, passed to children as `KR_HELD=build:1,sim:2`.
-pub(crate) const HELD_VAR: &str = "KR_HELD";
 /// xcodebuild loads this xcconfig for every target, over all other settings.
 const XCCONFIG_VAR: &str = "XCODE_XCCONFIG_FILE";
 
@@ -64,7 +62,7 @@ pub fn run(ctx: &Ctx, args: LockArgs) -> Result<ExitCode> {
     let run_id = RunId::new();
     let res = args.resource;
     let task = args.task.clone().unwrap_or_else(|| args.command.join(" "));
-    let held = parse_held(ctx.env_var(HELD_VAR).unwrap_or(""));
+    let held = slots::around(ctx);
     let cache = if args.compilation_cache {
         let callers = ctx.env_var(XCCONFIG_VAR).filter(|v| !v.is_empty());
         let cache = ForCommand::decide(&loaded, callers, &args.command, &loaded.run_dir(run_id))?;
@@ -88,15 +86,11 @@ pub fn run(ctx: &Ctx, args: LockArgs) -> Result<ExitCode> {
         .map(|x| (XCCONFIG_VAR, x.as_str()))
         .collect();
 
-    if let Some(&(_, index)) = held.iter().find(|(r, _)| *r == res) {
-        let owned = pool.is_held(res, index)?
-            && pool
-                .holder(res, index)?
-                .is_some_and(|h| kr_resource::is_ancestor(h.pid));
-        if owned {
-            tracing::info!("{res} slot {index} is held by an ancestor; running without queueing");
-            // The ancestor's kr watches the whole tree, this command included, and has the
-            // slot that this command uses.
+    if let Some(index) = held.slot(res) {
+        if held.is_in(&pool, res)? {
+            tracing::info!("{res} slot {index} is held around this kr; running without queueing");
+            // The kr that has the slot watches the whole tree, this command included, and the
+            // command carries its lock like all of that tree.
             let command = &args.command;
             let ended = run_command(command, None, &[], &held, &env, Limits::default())?;
             ended.collected?;
@@ -121,15 +115,12 @@ pub fn run(ctx: &Ctx, args: LockArgs) -> Result<ExitCode> {
     let runner = ctx.runner()?;
     let mut taken = slots::take(ctx, &loaded, runner.as_ref(), run_id, res, &task)?;
 
-    let mut child_held: Vec<(Resource, u32)> =
-        held.into_iter().filter(|(r, _)| *r != res).collect();
-    child_held.push((res, taken.slot.index()));
     let locks = [taken.slot.lock().clone()];
     let result = run_command(
         &args.command,
         Some(&mut taken.slot),
         &locks,
-        &child_held,
+        &taken.held,
         &env,
         limits,
     );
@@ -143,23 +134,6 @@ pub fn run(ctx: &Ctx, args: LockArgs) -> Result<ExitCode> {
 
 fn exit_code(code: i32) -> ExitCode {
     ExitCode::from(u8::try_from(code).unwrap_or(1))
-}
-
-pub(crate) fn parse_held(value: &str) -> Vec<(Resource, u32)> {
-    value
-        .split(',')
-        .filter_map(|item| {
-            let (res, slot) = item.split_once(':')?;
-            Some((res.parse().ok()?, slot.parse().ok()?))
-        })
-        .collect()
-}
-
-fn format_held(held: &[(Resource, u32)]) -> String {
-    held.iter()
-        .map(|(r, i)| format!("{r}:{i}"))
-        .collect::<Vec<_>>()
-        .join(",")
 }
 
 /// How the command under a slot ended.
@@ -211,7 +185,7 @@ pub(crate) fn run_command(
     command: &[String],
     slot: Option<&mut Slot>,
     locks: &[Lock],
-    held: &[(Resource, u32)],
+    held: &Held,
     extra_env: &[(&str, &str)],
     limits: Limits,
 ) -> Result<Finished> {
@@ -224,7 +198,7 @@ pub(crate) fn run_command_on(
     command: &[String],
     mut slot: Option<&mut Slot>,
     locks: &[Lock],
-    held: &[(Resource, u32)],
+    held: &Held,
     extra_env: &[(&str, &str)],
     limits: Limits,
 ) -> Result<Finished> {
@@ -243,16 +217,13 @@ pub(crate) fn run_command_on(
     let mut to_start = std::process::Command::new(program);
     to_start
         .args(args)
-        .env(HELD_VAR, format_held(held))
+        .env(HELD_VAR, held.to_string())
         .envs(extra_env.iter().copied());
     let mut child = OwnChild::spawn(system, &mut to_start, locks, kr_process::grace())
         .with_context(|| format!("failed to start `{}`", command.join(" ")))?;
     #[cfg(test)]
     tests::started();
-    // Record the command's process group right away, so the slot counts as held
-    // ("orphan") if kr dies. Stop signals no longer kill kr; only a SIGKILL during the
-    // microseconds between spawn and this write, or a write that fails, leaves the command
-    // unrecorded.
+    // For `kr queue`. That the slot stays held does not depend on it: the command has the lock.
     let mut recording = Recording::default();
     let started = match slot.as_deref_mut() {
         Some(slot) => {
@@ -366,7 +337,7 @@ mod tests {
             task: "outer".into(),
             pid: std::process::id(),
             child_pid: None,
-            child_started: None,
+            hold_id: None,
             started: Timestamp::now(),
             worktree: None,
             limits: None,
@@ -384,7 +355,15 @@ mod tests {
         let seen = Rc::new(RefCell::new(None));
         let record = Rc::clone(&seen);
         when_started(move || *record.borrow_mut() = pool.holder(LIGHT, 1).unwrap());
-        run_command(&["true".into()], Some(&mut slot), &[], &[], &[], LIMITS).unwrap();
+        run_command(
+            &["true".into()],
+            Some(&mut slot),
+            &[],
+            &Held::default(),
+            &[],
+            LIMITS,
+        )
+        .unwrap();
         let seen = seen.take().unwrap();
         assert_eq!((seen.pid, seen.child_pid), (std::process::id(), None));
         assert_eq!(seen.limits, Some(LIMITS));
@@ -421,7 +400,15 @@ mod tests {
         // after 40 s should this test fail.
         let wait = "for (1..400) { last if -e $ARGV[0]; select undef, undef, undef, 0.1 } exit 7";
         let command = ["perl", "-e", wait, done.to_str().unwrap()].map(str::to_owned);
-        let ended = run_command(&command, Some(&mut slot), &[], &[], &[], LIMITS).unwrap();
+        let ended = run_command(
+            &command,
+            Some(&mut slot),
+            &[],
+            &Held::default(),
+            &[],
+            LIMITS,
+        )
+        .unwrap();
         assert_eq!(ended.code, 7);
         let (before, after) = watcher.take().unwrap().join().unwrap();
         assert_eq!(before, None);
@@ -443,7 +430,15 @@ mod tests {
         let pid = dir.path().join("pid");
         let script = format!("sleep 30 & echo $! > '{}'; sleep 0.7", pid.display());
         let command = ["sh", "-c", &script].map(str::to_owned);
-        let ended = run_command(&command, Some(&mut slot), &[], &[], &[], limits).unwrap();
+        let ended = run_command(
+            &command,
+            Some(&mut slot),
+            &[],
+            &Held::default(),
+            &[],
+            limits,
+        )
+        .unwrap();
         assert_eq!(ended.code, hold::EXIT_RECLAIMED);
         // By whether it still runs anything, which is what kr waits for. Its start time can be read
         // for a moment longer, until the system is done with its exit.
@@ -464,6 +459,7 @@ mod tests {
         let loaded = ctx.load().unwrap();
         let mut taken = slots::Taken {
             slot: take_slot(&loaded.pool(), RES),
+            held: Held::default(),
             started: Instant::now(),
             task: "outer".into(),
         };
@@ -475,7 +471,16 @@ mod tests {
         let locks = [taken.slot.lock().clone()];
         let slot = Some(&mut taken.slot);
         let system = &kr_process::OneStays;
-        let ended = run_command_on(system, &command, slot, &locks, &[], &[], limits).unwrap();
+        let ended = run_command_on(
+            system,
+            &command,
+            slot,
+            &locks,
+            &Held::default(),
+            &[],
+            limits,
+        )
+        .unwrap();
         assert_eq!(ended.code, hold::EXIT_RECLAIMED);
         assert_eq!(ended.collected.as_ref().unwrap_err().left.len(), 1);
 

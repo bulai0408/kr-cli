@@ -98,7 +98,7 @@ impl<'a> Instance<'a> {
         if !self.spec.background {
             let out = self.context.runner.run_logged(&cmd, &self.report.log)?;
             anyhow::ensure!(
-                out.success() && !out.timed_out,
+                out.success(),
                 "exit {:?}, timed_out={}",
                 out.status,
                 out.timed_out
@@ -125,7 +125,7 @@ impl<'a> Instance<'a> {
                 .context
                 .runner
                 .run_logged(&cmd, &self.report.ready_log)?;
-            if out.success() && !out.timed_out {
+            if out.success() {
                 return Ok(());
             }
             std::thread::sleep(
@@ -171,7 +171,7 @@ impl<'a> Instance<'a> {
         let script_ok = if let Some(script) = &self.spec.cleanup {
             let mut cmd = self.command(script, Duration::from_secs(5));
             cmd.cleanup = true;
-            matches!(self.context.runner.run_logged(&cmd, &self.report.cleanup_log), Ok(out) if out.success() && !out.timed_out)
+            matches!(self.context.runner.run_logged(&cmd, &self.report.cleanup_log), Ok(out) if out.success())
         } else {
             true
         };

@@ -5,8 +5,7 @@ use kr_config::ProjectConfig;
 use kr_exec::{Recording, ReplayRunner};
 use kr_machine::{SimDevices, parse_runtimes};
 use kr_sim::{
-    DeviceLocks, Lease, LeaseHolder, PoolDevice, Simctl, candidates, existing_and_planned, plan,
-    sync,
+    DeviceLocks, Lease, PoolDevice, Simctl, candidates, existing_and_planned, plan, sync,
 };
 
 fn fixture(rel: &str) -> PathBuf {
@@ -61,15 +60,6 @@ device_type = "iPad Pro 13-inch (M4) (16GB)"
     .unwrap()
 }
 
-fn holder(task: &str) -> LeaseHolder {
-    LeaseHolder {
-        project: Some("Krill".into()),
-        task: task.into(),
-        pid: std::process::id(),
-        started: jiff::Timestamp::now(),
-    }
-}
-
 fn replay(recordings: Vec<Recording>) -> Arc<ReplayRunner> {
     Arc::new(ReplayRunner::new(recordings))
 }
@@ -78,8 +68,8 @@ fn replay(recordings: Vec<Recording>) -> Arc<ReplayRunner> {
 fn lease(simctl: &Simctl, locks: &DeviceLocks, pool: &[PoolDevice], task: &str) -> Option<Lease> {
     let held = candidates(pool, "default")
         .into_iter()
-        .find_map(|d| locks.try_hold(d, &holder(task)).unwrap())?;
-    Some(held.boot(simctl).unwrap())
+        .find_map(|d| locks.try_hold(d).unwrap())?;
+    Some(held.boot(simctl, Some("Krill"), task).unwrap())
 }
 
 #[test]
@@ -322,10 +312,9 @@ fn a_device_held_but_not_booted_is_freed_without_touching_it() {
     let locks = DeviceLocks::new(dir.path());
     let pool = plan(&krill(1), &runtimes(), &devices()).unwrap();
     assert!(locks.is_free(KRILL_1), "never leased");
-    let held = locks.try_hold(&pool[0], &holder("a")).unwrap().unwrap();
+    let held = locks.try_hold(&pool[0]).unwrap().unwrap();
     assert!(!locks.is_free(KRILL_1));
-    assert!(locks.try_hold(&pool[0], &holder("b")).unwrap().is_none());
-    assert_eq!(locks.holder(KRILL_1).unwrap().task, "a");
+    assert!(locks.try_hold(&pool[0]).unwrap().is_none());
     drop(held);
     assert!(locks.is_free(KRILL_1) && locks.holder(KRILL_1).is_none());
 }

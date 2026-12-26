@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use jiff::Timestamp;
 use kr_events::{Event, EventKind, RunId};
-use kr_exec::Runner;
-use kr_resource::{Free, Holder, Resource, Slot, Ticket, Turn};
+use kr_exec::{Command, Runner};
+use kr_resource::{Free, HELD_VAR, Held, Holder, Resource, Slot, Ticket, Turn};
 use kr_sim::HeldDevice;
 use serde_json::json;
 
@@ -17,6 +17,7 @@ use crate::commands::{human_duration, queue};
 use crate::hold::Reclaim;
 use crate::lease::{Granted, Leased, Request, Unneeded};
 use crate::output::warn;
+use crate::without_kr::{self, Watch};
 use crate::{Ctx, Loaded};
 
 /// How long whoever waits for a slot or a device sleeps between two looks.
@@ -28,8 +29,23 @@ const REMOTE_HINT_AFTER: Duration = Duration::from_secs(5 * 60);
 /// A slot taken for a task.
 pub struct Taken {
     pub slot: Slot,
+    /// This slot and those around this kr, for the commands that run under it.
+    pub held: Held,
     pub task: String,
     pub started: Instant,
+}
+
+impl Taken {
+    /// `cmd` as one that uses this slot.
+    pub fn start_under(&self, cmd: Command) -> Command {
+        let cmd = cmd.env(HELD_VAR, self.held.to_string());
+        cmd.holding(std::slice::from_ref(self.slot.lock()))
+    }
+}
+
+/// The slots this kr itself was started under.
+pub fn around(ctx: &Ctx) -> Held {
+    Held::parse(ctx.env_var(HELD_VAR).unwrap_or(""))
 }
 
 /// Queues for a slot of `res`, then (for `build` and `sim`) waits for the load to be
@@ -115,6 +131,7 @@ pub fn take_spare(
     let Some((slot, device)) = grab_spare(&pool, capacity, &holder, request, |_| {})? else {
         return Ok(None);
     };
+    without_kr::record_left(loaded, run_id, &slot)?;
     loaded.events().append(&Event::now(
         run_id,
         project,
@@ -130,6 +147,7 @@ pub fn take_spare(
         }),
     ))?;
     let taken = Taken {
+        held: around(ctx).and(&slot),
         slot,
         task: task.to_owned(),
         started: Instant::now(),
@@ -195,7 +213,7 @@ fn grab_spare(
     let Some(udid) = spare_device(pool, capacity, request)? else {
         return Ok(None);
     };
-    let Some(device) = request.try_hold(&udid, holder.project.as_deref(), &holder.task)? else {
+    let Some(device) = request.try_hold(&udid)? else {
         return Ok(None);
     };
     at(Step::HasDevice);
@@ -214,7 +232,7 @@ fn holder(ctx: &Ctx, loaded: &Loaded, task: &str) -> Holder {
         task: task.to_owned(),
         pid: std::process::id(),
         child_pid: None,
-        child_started: None,
+        hold_id: None,
         started: Timestamp::now(),
         worktree: Some(
             loaded
@@ -280,7 +298,7 @@ fn try_take(
         Turn::NothingFree => return Ok(Got::NoDevice),
         Turn::NotYet => return Ok(Got::NotYet),
     };
-    let Some(device) = request.try_hold(&udid, holder.project.as_deref(), &holder.task)? else {
+    let Some(device) = request.try_hold(&udid)? else {
         return Ok(Got::NotYet); // taken a moment ago; look again
     };
     Ok(match pool.try_acquire(Resource::Sim, capacity, holder)? {
@@ -381,6 +399,7 @@ fn take_in(
         };
         ticket.rejoin()?;
         resumed |= ticket.resumed();
+        let mut watch = Watch::default();
         let got = loop {
             check_still_waiting(res, capacity, request.as_deref())?;
             match try_take(pool, ticket, capacity, &holder, request.as_deref())? {
@@ -391,6 +410,13 @@ fn take_in(
                 announced = true;
                 announce_wait(ctx, loaded, pool, res, capacity)?;
             }
+            watch.look(
+                ctx,
+                loaded,
+                run_id,
+                task,
+                without_kr::slots(pool, res, capacity)?,
+            )?;
             std::thread::sleep(POLL);
         };
         let Got::All(taken) = got else {
@@ -402,11 +428,13 @@ fn take_in(
                 .expect("only a request needs a device");
             ticket.step_aside()?;
             request.waits(ctx, loaded, run_id, task)?;
+            let mut watch = Watch::default();
             loop {
                 check_still_waiting(res, capacity, Some(request))?;
                 if ticket.pick(|udid| request.is_free(udid))?.is_some() {
                     break;
                 }
+                watch.look(ctx, loaded, run_id, task, request.without_kr())?;
                 std::thread::sleep(POLL);
             }
             // At least what the events can show, so the lease is known to have waited.
@@ -415,6 +443,7 @@ fn take_in(
         };
         place.0 = None;
         let (slot, device) = *taken;
+        without_kr::record_left(loaded, run_id, &slot)?;
         if !heavy {
             break (slot, device, None);
         }
@@ -479,6 +508,7 @@ fn take_in(
         fields,
     ))?;
     let taken = Taken {
+        held: around(ctx).and(&slot),
         slot,
         task: task.to_owned(),
         started: Instant::now(),
@@ -785,7 +815,7 @@ mod tests {
             task: task.into(),
             pid: std::process::id(),
             child_pid: None,
-            child_started: None,
+            hold_id: None,
             started: Timestamp::now(),
             worktree: None,
             limits: None,
@@ -811,6 +841,8 @@ mod tests {
         let locks = DeviceLocks::new(dir.path().join("devices"));
         let devices = [device(1), device(2)];
         let _others = before(&pool, &locks);
+        let udids = ["udid-1", "udid-2"];
+        let was_free = udids.map(|u| locks.is_free(u));
         let request = Request::new("default", None, &devices, &locks).unwrap();
         let mut late = None;
         let me = holder("run (extra lane 2)", &[]);
@@ -819,21 +851,13 @@ mod tests {
                 late = Some(meanwhile(&pool));
             }
         });
-        let devices = ["udid-1", "udid-2"].into_iter();
-        let got = got.unwrap().map(|_held| {
-            let held = devices.clone().find(|u| {
-                let holder = locks.holder(u);
-                holder.is_some_and(|h| h.task == me.task)
-            });
-            held.unwrap().to_owned()
-        });
+        let got = got.unwrap().map(|(_slot, device)| device.udid().to_owned());
         if got.is_none() {
             // Nothing is left held.
             let mine = pool.status(Resource::Sim, capacity).unwrap().holders;
             let mine = mine.iter().filter_map(|h| h.holder.as_ref());
             assert!(!mine.into_iter().any(|h| h.task == me.task));
-            let holders = devices.clone().filter_map(|u| locks.holder(u));
-            assert!(!holders.into_iter().any(|h| h.task == me.task));
+            assert_eq!(udids.map(|u| locks.is_free(u)), was_free);
         }
         got
     }
@@ -852,13 +876,7 @@ mod tests {
         );
         // A device in use is not free, and one that somebody waits for is not spare.
         let taken = |_: &Pool, locks: &DeviceLocks| -> Box<dyn std::any::Any> {
-            let who = kr_sim::LeaseHolder {
-                project: None,
-                task: "other".into(),
-                pid: 1,
-                started: Timestamp::now(),
-            };
-            Box::new(locks.try_hold(&device(1), &who).unwrap().unwrap())
+            Box::new(locks.try_hold(&device(1)).unwrap().unwrap())
         };
         assert_eq!(
             grabbed(2, taken, Step::HasBoth, nobody).as_deref(),

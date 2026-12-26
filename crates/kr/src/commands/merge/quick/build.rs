@@ -141,10 +141,10 @@ pub(super) fn run(
             let log = loaded.run_dir(run).join(format!("merge-build-{i}.log"));
             let remaining = Duration::from_secs(120).saturating_sub(started.elapsed());
             let cmd = check::with_xcode(job.command(project, &ctx.cwd), developer_dir.as_deref())
-                .timeout(remaining)
-                .holding(std::slice::from_ref(taken.slot.lock()));
+                .timeout(remaining);
+            let cmd = taken.start_under(cmd);
             let out = runner.run_logged(&cmd, &log)?;
-            let ok = out.success() && !out.timed_out;
+            let ok = out.success();
             loaded.events().append(&Event::now(
                 run,
                 loaded.project(),

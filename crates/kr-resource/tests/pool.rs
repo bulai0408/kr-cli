@@ -13,7 +13,7 @@ fn holder(task: &str) -> Holder {
         task: task.into(),
         pid: std::process::id(),
         child_pid: None,
-        child_started: None,
+        hold_id: None,
         started: Timestamp::now(),
         worktree: None,
         limits: None,
@@ -81,17 +81,20 @@ fn an_acquired_slot_shows_its_holder_until_dropped() {
 fn a_record_that_cannot_be_read_is_an_error_and_not_a_free_slot() {
     let dir = tempfile::tempdir().unwrap();
     let pool = Pool::new(dir.path());
-    std::fs::create_dir_all(dir.path().join("build")).unwrap();
-    std::fs::write(dir.path().join("build/slot-1.lock"), "").unwrap();
+    let slot = pool.try_acquire(Resource::Build, 1, &holder("a"));
+    let slot = slot.unwrap().unwrap();
     let record = dir.path().join("build/slot-1.json");
     // Reading a directory fails, for root too.
+    std::fs::remove_file(&record).unwrap();
     std::fs::create_dir(&record).unwrap();
-    let errors = [
+    assert!(pool.is_held(Resource::Build, 1).unwrap(), "by the lock");
+    let held = [
         pool.holder(Resource::Build, 1).err(),
-        pool.is_held(Resource::Build, 1).err(),
         pool.status(Resource::Build, 1).err(),
-        pool.try_acquire(Resource::Build, 1, &holder("next")).err(),
     ];
+    drop(slot);
+    let next = pool.try_acquire(Resource::Build, 1, &holder("next")).err();
+    let errors = held.into_iter().chain([next]);
     for e in errors {
         let e = format!("{:#}", e.unwrap());
         assert!(e.contains("failed to read") && e.contains("build/slot-1.json"));
@@ -126,6 +129,27 @@ fn a_damaged_record_is_no_holder_unless_somebody_has_the_lock() {
         }
         drop(slot);
     }
+}
+
+#[test]
+fn what_kr_0_1_10_wrote_can_still_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::new(dir.path());
+    drop(pool.try_acquire(Resource::Build, 1, &holder("new")));
+    // Here this test is that kr. It has only the one lock.
+    let lock = std::fs::File::open(dir.path().join("build/slot-1.lock")).unwrap();
+    lock.lock().unwrap();
+    let record = r#"{"project":"P","task":"old","pid":77,"child_pid":78,"child_started":[1,2],"started":"2026-12-26T00:00:00Z"}"#;
+    std::fs::write(dir.path().join("build/slot-1.json"), record).unwrap();
+    let held = pool.status(Resource::Build, 1).unwrap().holders.remove(0);
+    assert_eq!(held.without_kr, None, "nobody can tell");
+    assert_eq!(held.holder.unwrap().task, "old");
+    let next = holder("next");
+    let take = || pool.try_acquire(Resource::Build, 1, &next).unwrap();
+    assert!(take().is_none());
+    drop(lock);
+    let slot = take().unwrap();
+    assert_eq!(slot.left().unwrap().task, "old");
 }
 
 #[test]

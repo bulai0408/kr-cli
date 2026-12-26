@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
-use kr_process::stop;
+use kr_process::{AtPath, Lock, stop};
 
 use crate::{Simctl, devices_in, ensure_ok};
 
@@ -34,16 +34,19 @@ struct Asked {
     /// Not that the device stays shut down: a command that is still there can boot it again.
     done: Result<()>,
     timed_out: bool,
+    /// A signal killed `simctl`, which says nothing about the device.
+    killed: bool,
     took: Duration,
 }
 
 impl Switch {
     /// From now on the device is shut down soon after a stop signal, whatever kr waits for then.
-    pub fn new(simctl: Simctl, udid: String, failed: PathBuf) -> Result<Self> {
+    pub fn new(simctl: Simctl, udid: String, failed: PathBuf, lock: Lock) -> Result<Self> {
         let device = Arc::new(Device {
             simctl,
             udid,
             failed,
+            lock,
         });
         Ok(Self {
             early: Early::watch(Arc::clone(&device))?,
@@ -57,7 +60,7 @@ impl Switch {
         let asked = self.device.ask(LIMIT);
         self.gave_up = asked.timed_out;
         let left = LIMIT.saturating_sub(asked.took);
-        self.device.conclude(asked.done, asked.timed_out, left)
+        self.device.conclude(asked, left)
     }
 
     /// Shuts the device down for good. All commands that could boot it must be over. A request
@@ -65,15 +68,24 @@ impl Switch {
     /// whoever has it next. Its success counts for nothing.
     pub fn off(self) -> Result<()> {
         let early = self.early.finish();
+        if self.device.is_anothers() {
+            return Ok(());
+        }
         let spent = early.as_ref().map_or(Duration::ZERO, |e| e.took);
         let left = LIMIT.saturating_sub(spent);
         if self.gave_up || early.is_some_and(|e| e.timed_out) {
             let error = anyhow!("{} did not shut down in time", self.device.udid);
-            return self.device.conclude(Err(error), true, left);
+            let given_up = Asked {
+                done: Err(error),
+                timed_out: true,
+                killed: false,
+                took: Duration::ZERO,
+            };
+            return self.device.conclude(given_up, left);
         }
         let last = self.device.ask(left);
         let left = left.saturating_sub(last.took);
-        self.device.conclude(last.done, last.timed_out, left)
+        self.device.conclude(last, left)
     }
 }
 
@@ -82,14 +94,36 @@ struct Device {
     udid: String,
     /// Exists if kr could not shut it down; see [`crate::DeviceLocks::failed_lately`].
     failed: PathBuf,
+    lock: Lock,
 }
 
 impl Device {
-    /// One that is shut down already is fine.
+    /// Somebody deleted the state directory, and others may have the device since then (#153).
+    /// While nobody started a new one, nobody else will shut it down either.
+    fn is_anothers(&self) -> bool {
+        self.lock.at_path() == AtPath::Another
+    }
+
+    /// Asks once more if a signal killed `simctl`: whoever stops kr may send one to all it
+    /// started.
     fn ask(&self, most: Duration) -> Asked {
+        let first = self.ask_once(most);
+        if !first.killed || first.timed_out {
+            return first;
+        }
+        let again = self.ask_once(most.saturating_sub(first.took));
+        Asked {
+            took: first.took + again.took,
+            ..again
+        }
+    }
+
+    /// One that is shut down already is fine.
+    fn ask_once(&self, most: Duration) -> Asked {
         let started = Instant::now();
         let out = self.simctl.clean_up(["shutdown", &self.udid], most);
         let timed_out = out.as_ref().is_ok_and(|out| out.timed_out);
+        let killed = out.as_ref().is_ok_and(|out| out.killed);
         let done = out.and_then(|out| {
             if out.stderr.contains("current state: Shutdown") {
                 return Ok(());
@@ -99,22 +133,26 @@ impl Device {
         Asked {
             done,
             timed_out,
+            killed,
             took: started.elapsed(),
         }
     }
 
     /// Notes a device that does not shut down, for whoever looks for one next. `left` is the time
     /// there is to find out more about an error.
-    fn conclude(&self, done: Result<()>, timed_out: bool, left: Duration) -> Result<()> {
-        let Err(error) = done else {
+    fn conclude(&self, asked: Asked, left: Duration) -> Result<()> {
+        let Err(error) = asked.done else {
             self.forget_failure();
             return Ok(());
         };
+        if asked.killed && !asked.timed_out {
+            return Err(error);
+        }
         let is_there = || -> Result<bool> {
             let list = self.simctl.clean_up(["list", "devices", "-j"], left)?;
             Ok(devices_in(&list)?.has(&self.udid))
         };
-        match timed_out.then_some(true).or_else(|| is_there().ok()) {
+        match asked.timed_out.then_some(true).or_else(|| is_there().ok()) {
             Some(true) => {
                 let _ = std::fs::write(&self.failed, format!("{error:#}\n"));
                 Err(error)
@@ -148,7 +186,7 @@ impl Early {
         let watch = move || {
             while is_leased.recv_timeout(POLL) == Err(RecvTimeoutError::Timeout) {
                 if stop::since().is_some_and(|since| since >= EARLY) {
-                    return Some(device.ask(LIMIT));
+                    return (!device.is_anothers()).then(|| device.ask(LIMIT));
                 }
             }
             None

@@ -1,4 +1,5 @@
 use std::io;
+use std::os::fd::RawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
@@ -21,6 +22,21 @@ pub fn grace() -> Duration {
     Duration::from_secs(if is_inner { 5 } else { 15 })
 }
 
+/// The files a command carries for its locks get the first free numbers from here on, out of the
+/// way of those that scripts use themselves (`exec 3<…`).
+const FIRST_FILE: i32 = 100;
+
+/// Keeps `file` open in the command that is being started, under another number. That one is not
+/// close-on-exec, so what the command starts has it too.
+fn hand_on(file: RawFd) -> io::Result<()> {
+    // SAFETY: plain fcntl(2).
+    match unsafe { libc::fcntl(file, libc::F_DUPFD, FIRST_FILE) } {
+        // EINVAL if the limit is below that number.
+        -1 => Err(io::Error::from_raw_os_error(libc::EMFILE)),
+        _ => Ok(()),
+    }
+}
+
 /// How often [`OwnChild::end`] looks.
 const POLL: Duration = Duration::from_millis(20);
 
@@ -34,7 +50,8 @@ const POLL: Duration = Duration::from_millis(20);
 ///   descendants kr has seen get a signal, SIGKILL after `grace`, and all of them must be gone.
 ///
 /// A stop signal to kr is passed on as it came. A second one, a second or more after the first,
-/// means SIGKILL at once, whatever the command is being stopped for.
+/// means SIGKILL at once, whatever the command is being stopped for. Neither concerns one that
+/// kr needs to clean up ([`Self::outlasting_stop_signals`]).
 ///
 /// While the leader is not reaped, nobody else gets its ID or its group's (XNU keeps both:
 /// `forkproc` in `bsd/kern/kern_fork.c`), so a signal to the group reaches only what the
@@ -110,8 +127,9 @@ enum Leader {
 
 impl OwnChild {
     /// Starts the command, which follows the stop signals to kr. `locks` are not given back
-    /// before it is collected. Once it is asked to stop, it has `grace` until SIGKILL. `system`
-    /// is [`crate::Machine`], but for tests.
+    /// before it is collected, and it carries them: if kr is killed, they stay held until the
+    /// command is gone. Once it is asked to stop, it has `grace` until SIGKILL. `system` is
+    /// [`crate::Machine`], but for tests. A `command` is for one start.
     ///
     /// From here on kr catches these signals: in a group of its own, the command gets none from
     /// the terminal, and would go on alone if one ended kr.
@@ -123,12 +141,25 @@ impl OwnChild {
     ) -> io::Result<Self> {
         stop::catch()?;
         let carried = Carried::start(locks).map_err(io::Error::other)?;
+        let files = carried.files();
+        let carries = !files.is_empty();
+        command.env(INNER_VAR, "1").process_group(0);
+        if carries {
+            // SAFETY: between fork and exec only fcntl(2) is called, on files that stay open at
+            // least until `spawn` returns. Nothing is allocated and no lock is taken.
+            unsafe { command.pre_exec(move || files.iter().try_for_each(|file| hand_on(*file))) };
+        }
         #[expect(clippy::disallowed_methods, reason = "this is the place for it")]
-        let child = match command.env(INNER_VAR, "1").process_group(0).spawn() {
+        let child = match command.spawn() {
             Ok(child) => child,
             Err(e) => {
                 carried.collected();
-                return Err(e);
+                return Err(match e.raw_os_error() {
+                    Some(libc::EMFILE) if carries => io::Error::other(format!(
+                        "{e}: a command gets its slot as an open file numbered {FIRST_FILE} or higher; raise the limit (`ulimit -n`)"
+                    )),
+                    _ => e,
+                });
             }
         };
         Ok(Self {
@@ -232,7 +263,7 @@ impl OwnChild {
             return self.collect().map(Look::Over);
         }
         match self.phase {
-            Phase::Stopping(since) if since.elapsed() >= self.grace || stop::again() => {
+            Phase::Stopping(since) if since.elapsed() >= self.grace || self.is_urgent() => {
                 self.signal(libc::SIGKILL);
                 self.phase = Phase::Killed(Instant::now());
             }
@@ -244,6 +275,12 @@ impl OwnChild {
             _ => {}
         }
         Ok(Look::Stopping)
+    }
+
+    /// Whoever stops kr does not want to wait for the command. What kr needs to clean up still has
+    /// its time.
+    fn is_urgent(&self) -> bool {
+        self.follows_stop && stop::again()
     }
 
     /// Stops the command, also what its leader left if that exited already, and waits until it
@@ -279,7 +316,9 @@ impl OwnChild {
                 return Ok(match (ended, info.si_code) {
                     (false, _) => Leader::Runs,
                     (true, libc::CLD_EXITED) => Leader::Exited,
-                    (true, _) => Leader::KilledBySignal,
+                    (true, libc::CLD_KILLED | libc::CLD_DUMPED) => Leader::KilledBySignal,
+                    // macOS also tells of one that is only suspended, though nobody asked.
+                    (true, _) => Leader::Runs,
                 });
             }
             let error = io::Error::last_os_error();

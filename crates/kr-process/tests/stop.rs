@@ -36,7 +36,11 @@ fn wait(most: Duration, mut is: impl FnMut() -> bool) {
 fn a_stop_signal_reaches_all_commands_once_and_a_second_one_ends_them() {
     let mut stubborn = start(STUBBORN);
     let mut plain = start("sleep 40");
-    let mut service = start("sleep 40").outlasting_stop_signals();
+    // As if it needed 2 s to clean up.
+    let mut service = start(
+        "trap 'sleep 2; exit 6' TERM; while :; do sleep 0.1; [ $((n+=1)) -lt 400 ] || exit; done",
+    )
+    .outlasting_stop_signals();
     // Is stopping already, for another reason.
     let mut stopping = start(STUBBORN);
     std::thread::sleep(Duration::from_millis(500));
@@ -99,4 +103,6 @@ fn a_stop_signal_reaches_all_commands_once_and_a_second_one_ends_them() {
     assert_eq!(service.look().unwrap(), Look::Runs, "kr still needs it");
     let ended = service.end().unwrap();
     assert_eq!(ended.stopped_by, None);
+    let code = ended.status.unwrap().code();
+    assert_eq!(code, Some(6), "kr ends it in its turn, and it has its time");
 }

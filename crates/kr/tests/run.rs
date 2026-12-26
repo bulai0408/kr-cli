@@ -67,6 +67,19 @@ impl Sample {
         args: &[&str],
         env: &[(&str, &str)],
     ) -> (Option<i32>, String) {
+        let mut kr = self.process(recordings, args);
+        kr.envs(env.iter().copied());
+        let out = Command::from_std(kr).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr)
+                .lines()
+                .filter(|l| l.starts_with("error"))
+                .collect::<Vec<_>>()
+                .join("\n");
+        (out.status.code(), text)
+    }
+
+    fn process(&self, recordings: &[Recording], args: &[&str]) -> std::process::Command {
         let dir = self.home.path().join(format!("replay-{}", rand_suffix()));
         std::fs::create_dir_all(&dir).unwrap();
         let files: Vec<String> = recordings
@@ -78,27 +91,17 @@ impl Sample {
                 p.display().to_string()
             })
             .collect();
-        let out = Command::cargo_bin("kr")
-            .unwrap()
-            .env_clear()
+        let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("kr"));
+        cmd.env_clear()
             .env("HOME", self.home.path())
             .env("NO_COLOR", "1")
             .env("KR_REPLAY", files.join(":"))
             .env("KR_APPLICATIONS", root().join("tests/fixtures/xcode/apps"))
             .env("KR_RESOURCES__BUILD", "1")
             .env("KR_RESOURCES__SIM", "1")
-            .envs(env.iter().copied())
             .current_dir(self.home.path().join("repo"))
-            .args(args)
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&out.stdout).into_owned()
-            + &String::from_utf8_lossy(&out.stderr)
-                .lines()
-                .filter(|l| l.starts_with("error"))
-                .collect::<Vec<_>>()
-                .join("\n");
-        (out.status.code(), text)
+            .args(args);
+        cmd
     }
 
     fn events(&self) -> Vec<serde_json::Value> {
@@ -750,7 +753,7 @@ fn holder() -> kr_resource::Holder {
         task: "test".into(),
         pid: std::process::id(),
         child_pid: None,
-        child_started: None,
+        hold_id: None,
         started: jiff::Timestamp::now(),
         worktree: None,
         limits: None,
@@ -2407,6 +2410,53 @@ fn preparation_failure_is_unverified_and_still_runs_cleanup() {
         out["items"][0]["not_run"], out["items"][0]["unverified_reason"],
         "{out:#}"
     );
+}
+
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a test may start programs, and signal those it started"
+)]
+fn preparation_runs_in_the_slot_of_its_lane_and_does_not_keep_it() {
+    // A service would keep it for good. A `kr lock sim` in it must not wait for its own lane.
+    let s = Sample::new();
+    let path = s.home.path().join("repo/.kr.toml");
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push_str("\n[[scenarios.settings.prepare]]\nrun = \"prepare it\"\n");
+    std::fs::write(path, text).unwrap();
+    let file = |name: &str| s.home.path().join(name);
+    let (runs, gate) = (file("runs"), file("gate"));
+    let mut step = shell_recording("prepare it", 0);
+    // The rest takes 40 s at most, or until its directory is gone.
+    step.really = Some(format!(
+        "'{kr}' lock sim --max-hold 20s -- touch '{runs}'; for i in $(seq 400); do [ -e '{gate}' ] && break; [ -e '{runs}' ] || break; sleep 0.1; done; touch '{gate}.seen'",
+        kr = assert_cmd::cargo::cargo_bin("kr").display(),
+        runs = runs.display(),
+        gate = gate.display()
+    ));
+    let mut recs = recordings("gate-default");
+    recs.push(step);
+    let mut kr = s.process(&recs, &["run", "settings"]).spawn().unwrap();
+    wait_until(|| runs.exists());
+    let state = s.home.path().join(".local/state/kr");
+    let pool = kr_resource::Pool::new(state.join("resources"));
+    let sim = kr_resource::Resource::Sim;
+    assert!(pool.is_held(sim, 1).unwrap());
+    let leased = s.events().into_iter().find(|e| e["type"] == "sim_leased");
+    let udid = leased.unwrap()["fields"]["udid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let devices = kr_sim::DeviceLocks::new(kr_sim::locks_dir(&state));
+    assert!(!devices.is_free(&udid));
+
+    kr.kill().unwrap();
+    kr.wait().unwrap();
+    assert!(!pool.is_held(sim, 1).unwrap());
+    assert!(devices.is_free(&udid));
+    // It was there all the while.
+    std::fs::write(&gate, "").unwrap();
+    wait_until(|| file("gate.seen").exists());
 }
 
 #[test]
