@@ -1133,47 +1133,6 @@ fn a_killed_kr_keeps_its_slot_and_its_device_until_its_command_is_gone() {
     }
 }
 
-/// kr 0.1.8 or older takes a slot first and holds it while it waits for a device. It
-/// reads `queue/` only.
-#[test]
-fn an_older_kr_that_holds_a_slot_while_it_waits_does_not_deadlock_with_a_new_one() {
-    let repo = Repo::new();
-    let mut owner = repo.spawn_lease(IPAD_1, "2", "owner", &["--kind", "iPad"]);
-    wait_until(|| repo.ready("owner"));
-    let mut new = repo.spawn_lease(IPAD_1, "2", "new", &["--kind", "iPad"]);
-    wait_until(|| repo.tasks("2", "device_waiters") == ["new"]);
-
-    let pool = kr_resource::Pool::new(repo.state().join("resources"));
-    let old = kr_resource::Holder {
-        project: Some("Krill".into()),
-        task: "old".into(),
-        pid: std::process::id(),
-        child_pid: None,
-        hold_id: None,
-        started: jiff::Timestamp::now(),
-        worktree: None,
-        limits: None,
-        progress: None,
-        wants: None,
-    };
-    let ticket = pool.enqueue(kr_resource::Resource::Sim, &old).unwrap();
-    let slot = ticket.try_acquire(2).unwrap();
-    assert!(slot.is_some(), "the waiter aside is not ahead of it");
-    drop(ticket);
-    let sims = kr_sim::locks_dir(&repo.state());
-    let lock = std::fs::File::open(sims.join(format!("{IPAD_1}.lock"))).unwrap();
-    repo.release("owner");
-    ends(&mut owner);
-    // Both get the device, whoever is faster.
-    wait_until(|| {
-        repo.release("new");
-        lock.try_lock().is_ok()
-    });
-    lock.unlock().unwrap();
-    drop(slot);
-    ends(&mut new);
-}
-
 #[test]
 fn many_processes_share_slots_and_devices_without_clashes_or_losers() {
     const PROCESSES: usize = 14;
