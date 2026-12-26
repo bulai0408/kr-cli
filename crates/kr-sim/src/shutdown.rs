@@ -172,8 +172,7 @@ impl Device {
             self.forget_failure();
             return Ok(());
         };
-        let stopped = !self.goes_on && stop::signal().is_some();
-        if stopped || asked.killed && !asked.timed_out {
+        if asked.killed && !asked.timed_out {
             return Err(error);
         }
         let is_there = || -> Result<bool> {
@@ -190,8 +189,8 @@ impl Device {
                 self.forget_failure();
                 Ok(())
             }
-            // `simctl` cannot reach CoreSimulator, e.g. in a sandbox. That says nothing about the
-            // device.
+            // `simctl` cannot reach CoreSimulator, e.g. in a sandbox, or kr was told to stop. That
+            // says nothing about the device.
             None => Err(error),
         }
     }
