@@ -2,6 +2,7 @@
 """Question 2: how often a device that was left on would have been used again.
 
     python3 keep.py <project> <events file>...
+    KEEP_ONLY=Krill-Verify python3 keep.py ...   leave only devices of this kind on
 
 Replays the recorded leases by kind of device, in the order they started and as long as they
 were held. A lease takes a device that is on if there is one (the one given back last), else it
@@ -11,11 +12,12 @@ so the hits are a little too few.
 """
 import collections
 import json
+import os
 import re
 import sys
 from datetime import datetime
 
-project = sys.argv[1]
+project, ONLY = sys.argv[1], os.environ.get("KEEP_ONLY")
 at = lambda s: datetime.fromisoformat(s[:19] + "+00:00").timestamp()
 open_, leases = {}, []
 for name in sys.argv[2:]:
@@ -57,7 +59,8 @@ def replay(minutes, most, room):
                 hits += 1
         else:
             busy -= 1
-            on.append((t, kind))
+            if ONLY in (None, kind):
+                on.append((t, kind))
         while on and (len(on) > most or (room is not None and busy + len(on) > room)):
             idle_s += t - on.pop(0)[0]
         peak = max(peak, len(on))
