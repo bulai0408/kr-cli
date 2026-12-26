@@ -1,0 +1,3 @@
+20:51:35.143 Df pasted[14868:3ceb94a] [com.apple.Pasteboard:Pasteboard] Bundle ID (null) from team (null) is saving pasteboard named com.apple.UIKit.pboard.general
+20:51:35.146 I  pasted[14868:3ceb94a] [com.apple.runningboard:assertion] Acquiring assertion: <RBSAssertionDescriptor| "Prevent the app that promised pasteboard data from suspending if backgrounded" ID:(null) target:14865>
+20:51:35.149 Df runningboardd[14821:3ceb809] [com.apple.runningboard:process] Resolved pid 14865 to [osservice<com.apple.coredevice.dtpasteboardd>:14865]
