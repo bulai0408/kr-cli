@@ -697,7 +697,6 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
- "signal-hook",
  "strsim",
  "syn 2.0.119",
  "tempfile",
@@ -751,7 +750,6 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
- "signal-hook",
  "tempfile",
 ]
 
@@ -776,6 +774,7 @@ version = "0.1.9"
 dependencies = [
  "libc",
  "serde",
+ "signal-hook",
 ]
 
 [[package]]
@@ -825,6 +824,7 @@ dependencies = [
  "kr-exec",
  "kr-machine",
  "kr-process",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",

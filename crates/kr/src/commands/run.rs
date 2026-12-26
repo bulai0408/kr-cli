@@ -29,7 +29,9 @@ use kr_run::rejudge::{self, Saved};
 use kr_run::schedule::{self, Action, Done, Executor, LaneId, Order, WallClock};
 use kr_run::{Attempt, Final, Verdict, judge, longest_first};
 use kr_sim::{DeviceLocks, PoolDevice, Simctl};
-use kr_xcode::{Enumeration, Xcodebuild, only_testing_id, parse_test_results, results_command};
+use kr_xcode::{
+    Enumeration, TestCase, Xcodebuild, only_testing_id, parse_test_results, results_command,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -517,6 +519,7 @@ struct Shared<'a> {
     /// Input hash of each job, recorded again after a rebuild.
     hashes: &'a [Option<String>],
     runner: &'a dyn Runner,
+    simctl: Simctl,
     developer_dir: Option<&'a Path>,
     run_id: RunId,
     /// What the run's items ran with, without the item's own part (see [`identity_of`]).
@@ -929,6 +932,7 @@ fn execute_run(
         jobs: &jobs,
         hashes: &hashes,
         runner: runner.as_ref(),
+        simctl: Simctl::new(Arc::clone(&runner), developer_dir.clone()),
         developer_dir: developer_dir.as_deref(),
         run_id,
         identity,
@@ -1362,8 +1366,8 @@ fn run_work(s: &Shared<'_>, work: Vec<Work>) -> Result<Vec<ItemResult>> {
         run_on_device(s, device, sim, &mut results)?;
         return Ok(results);
     }
-    let simctl = Simctl::new(s.runner, s.developer_dir.map(Path::to_path_buf));
     // Also the devices beyond this worktree's `count` that the pool has (ADR 0034).
+    let simctl = &s.simctl;
     let mut pool =
         kr_sim::existing_and_planned(s.project, &simctl.runtimes()?, &simctl.devices()?)?;
     let one = s.named.and_then(|named| named.device.as_ref());
@@ -1400,7 +1404,6 @@ fn run_work(s: &Shared<'_>, work: Vec<Work>) -> Result<Vec<ItemResult>> {
         let (tx, rx) = mpsc::channel();
         let mut exec = RealLanes {
             s,
-            simctl: &simctl,
             pool,
             locks: &locks,
             estimates: durations(s.loaded),
@@ -1578,7 +1581,6 @@ pub(crate) fn is_ipad(project: &ProjectConfig, kind: &str) -> bool {
 /// [`run_part_or_fail`]. Actions that wait run on their own thread and report back.
 struct RealLanes<'scope, 'env, 'data> {
     s: &'env Shared<'data>,
-    simctl: &'env Simctl<'env>,
     pool: &'env [PoolDevice],
     locks: &'env DeviceLocks,
     /// Expected duration of each item, from history.
@@ -1590,11 +1592,11 @@ struct RealLanes<'scope, 'env, 'data> {
     unneeded: Vec<Arc<AtomicBool>>,
     /// Of `sim`.
     capacity: u32,
-    held: Vec<Held<'env>>,
+    held: Vec<Held>,
     /// The devices lanes are giving back because somebody waits.
     yielding: BTreeMap<LaneId, String>,
-    tx: mpsc::Sender<Report<'env>>,
-    rx: mpsc::Receiver<Report<'env>>,
+    tx: mpsc::Sender<Report>,
+    rx: mpsc::Receiver<Report>,
 }
 
 impl<'scope, 'env, 'data> RealLanes<'scope, 'env, 'data> {
@@ -1610,7 +1612,7 @@ impl<'scope, 'env, 'data> RealLanes<'scope, 'env, 'data> {
 
     /// Runs `f` on its own thread and reports its end; a panic fails the lane instead
     /// of leaving the scheduler waiting.
-    fn spawn(&self, lane: LaneId, f: impl FnOnce() -> Report<'env> + Send + 'scope) {
+    fn spawn(&self, lane: LaneId, f: impl FnOnce() -> Report + Send + 'scope) {
         let tx = self.tx.clone();
         self.scope.spawn(move || {
             let report =
@@ -1632,9 +1634,9 @@ impl<'scope, 'env, 'data> RealLanes<'scope, 'env, 'data> {
 
 /// What a lane holds between its actions.
 #[derive(Default)]
-struct Held<'a> {
+struct Held {
     /// Before the slot, as it goes back first, should this be dropped.
-    leased: Option<Leased<'a>>,
+    leased: Option<Leased>,
     /// Taken with the slot, not booted yet.
     device: Option<Granted>,
     taken: Option<slots::Taken>,
@@ -1642,24 +1644,24 @@ struct Held<'a> {
     items: Vec<String>,
 }
 
-impl<'a> Held<'a> {
+impl Held {
     /// What a lane that runs something has.
-    fn of_its_own(&self) -> (&Leased<'a>, &slots::Taken) {
+    fn of_its_own(&self) -> (&Leased, &slots::Taken) {
         let both = self.leased.as_ref().zip(self.taken.as_ref());
         both.expect("a lane runs leased")
     }
 }
 
 /// An action's end, with what the lane now holds.
-struct Report<'a> {
+struct Report {
     done: Done<Work, ItemResult>,
-    leased: Option<Leased<'a>>,
+    leased: Option<Leased>,
     /// Taken with the slot, not booted yet.
     device: Option<Granted>,
     taken: Option<slots::Taken>,
 }
 
-impl<'a> Report<'a> {
+impl Report {
     fn done(done: Done<Work, ItemResult>) -> Self {
         Self {
             done,
@@ -1723,7 +1725,7 @@ impl<'scope, 'env, 'data> Executor for RealLanes<'scope, 'env, 'data> {
                 let (locks, pool) = (self.locks, self.pool);
                 let (kind, unneeded) = (self.kinds[lane].clone(), self.unneeded[lane].clone());
                 self.spawn(lane, move || {
-                    let look = || -> Result<Report<'env>> {
+                    let look = || -> Result<Report> {
                         let request = Request::new(&kind, None, pool, locks)?;
                         loop {
                             // Also set after a stop signal.
@@ -1749,8 +1751,7 @@ impl<'scope, 'env, 'data> Executor for RealLanes<'scope, 'env, 'data> {
             Action::Lease(lane) => {
                 let held = std::mem::take(&mut self.held[lane]);
                 let (taken, device) = held.taken.zip(held.device).expect("a lane took both");
-                let simctl = self.simctl;
-                self.spawn(lane, move || boot(s, simctl, lane, taken, device));
+                self.spawn(lane, move || boot(s, lane, taken, device));
             }
             Action::Run(lane, work) => {
                 let (leased, taken) = self.held[lane].of_its_own();
@@ -1859,7 +1860,7 @@ impl<'scope, 'env, 'data> Executor for RealLanes<'scope, 'env, 'data> {
         let coming: Vec<String> = self.yielding.values().cloned().collect();
         let pool = self.s.loaded.pool();
         let look = || {
-            let is_free = |udid: &str| self.locks.is_free(udid);
+            let is_free = |udid: &str| crate::lease::is_free(self.locks, udid);
             let (sim, capacity) = (Resource::Sim, self.capacity);
             let wanted = pool.is_wanted(sim, capacity, leased.udid(), &coming, is_free);
             wanted.unwrap_or_else(|e| {
@@ -1910,14 +1911,14 @@ impl<'scope, 'env, 'data> Executor for RealLanes<'scope, 'env, 'data> {
 }
 
 /// Boots the device a lane took with its slot; gives both back if that fails.
-fn boot<'a>(
-    s: &Shared<'_>,
-    simctl: &'a Simctl<'a>,
-    lane: LaneId,
-    taken: slots::Taken,
-    device: Granted,
-) -> Report<'a> {
-    let leased = device.boot(s.loaded, s.run_id, simctl, &taken.task, taken.slot.index());
+fn boot(s: &Shared<'_>, lane: LaneId, taken: slots::Taken, device: Granted) -> Report {
+    let leased = device.boot(
+        s.loaded,
+        s.run_id,
+        &s.simctl,
+        &taken.task,
+        taken.slot.index(),
+    );
     match leased {
         Ok(leased) => Report {
             done: Done::Leased(lane),
@@ -1942,7 +1943,7 @@ enum Why {
 }
 
 /// Shuts the lane's device down and gives it and the slot back.
-fn release(s: &Shared<'_>, lane: LaneId, held: Held<'_>, why: Why) -> Done<Work, ItemResult> {
+fn release(s: &Shared<'_>, lane: LaneId, held: Held, why: Why) -> Done<Work, ItemResult> {
     let end = match why {
         Why::Done | Why::Failed => End::ok(why == Why::Done),
         Why::Yielded => End::ok(true).with("yielded", json!(true)),
@@ -2744,9 +2745,23 @@ fn run_part_once(
             .xcodebuild()
             .args(extra)
             .args(["-resultBundlePath".to_owned(), bundle.display().to_string()]);
+        // Whoever judges the bundle alone later must not take it for one of a clean exit.
+        let write_status = |status: &rejudge::Status| {
+            let file = rejudge::Status::path(&cwd.join(&bundle));
+            std::fs::write(&file, serde_json::to_vec(status)?)
+                .with_context(|| format!("failed to write {}", file.display()))
+        };
+        write_status(&rejudge::Status::default())?;
         let start = || run.run(cmd, &run_log(name));
         let out = s.starting(&item.name, part.of, start)?;
         let changed = s.given.as_ref().and_then(|given| given.check().err());
+        let changed =
+            changed.map(|what| format!("the test products changed while this part ran: {what}"));
+        write_status(&rejudge::Status {
+            exit: out.status,
+            timed_out: out.timed_out,
+            products_changed: changed.clone(),
+        })?;
         let read = s
             .runner
             .run(&with_xcode(results_command(&bundle), s.developer_dir).current_dir(cwd))?;
@@ -2760,8 +2775,7 @@ fn run_part_once(
                 timed_out: out.timed_out,
                 results,
                 bundle: Some(cwd.join(&bundle)),
-                products_changed: changed
-                    .map(|what| format!("the test products changed while this part ran: {what}")),
+                products_changed: changed,
             },
             bundle,
         ))
@@ -2847,10 +2861,10 @@ fn run_part_once(
                 persistent_failure =
                     Some(json!({ "test": test, "load": load, "load_state": load_state }));
             }
-            let passed = again.results.as_ref().is_some_and(|r| {
-                r.iter()
-                    .any(|c| &c.id == test && c.outcome != kr_xcode::TestOutcome::Failed)
-            });
+            let has_passed =
+                |c: &TestCase| &c.id == test && c.outcome != kr_xcode::TestOutcome::Failed;
+            let passed =
+                again.problem().is_none() && again.results.iter().flatten().any(has_passed);
             s.loaded.events().append(&Event::now(
                 s.run_id,
                 s.loaded.project(),

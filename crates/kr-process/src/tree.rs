@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Identity, Machine, Sent, System};
+use crate::{Identity, Machine, System};
 
 /// One reading of a process tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,7 +52,7 @@ impl Member {
             let Some(now) = self.now(system).filter(|_| self.pid > 1) else {
                 return;
             };
-            if system.signal(self.pid, now.version, signal) != Sent::NotThere {
+            if system.signal(self.pid, now.version, signal) {
                 return;
             }
         }

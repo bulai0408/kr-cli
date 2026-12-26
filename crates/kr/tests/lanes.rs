@@ -698,6 +698,8 @@ fn a_lane_that_cannot_end_its_command_keeps_its_simulator_and_the_others_do_the_
     mac.go(1);
     mac.remember(&tests);
     let ran = finish(mac.command("repo", &recs, &tests.args()).spawn().unwrap());
+    // The results are all there and true. What kr cannot give back is worth a warning only.
+    assert_eq!(ran.code, Some(0), "{}{}", ran.out, ran.err);
     assert!(ran.err.contains("lane failed"), "{}", ran.err);
     assert!(ran.err.contains("after SIGKILL"), "{}", ran.err);
     // Every test ran, and only one part on that device.

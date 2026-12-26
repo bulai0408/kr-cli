@@ -11,9 +11,14 @@ pub use results::{
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use kr_exec::Command;
+
+/// How long a command may take that only reads a project or a package, but may have to download
+/// packages for that.
+pub const PACKAGES_LIMIT: Duration = Duration::from_secs(15 * 60);
 
 /// Builds an `xcodebuild` command line. Flags kr always adds (pitfalls B3, B4, T3):
 /// `-quiet -skipMacroValidation`, and for test actions

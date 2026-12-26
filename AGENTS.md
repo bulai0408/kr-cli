@@ -10,7 +10,7 @@
 - stable 最新版，edition 2024。workspace：`crates/kr`（命令行入口）加按职责拆分的库 crate。
 - clap derive、figment、tracing、miette（配置错误）、anyhow（其余错误）、serde。依赖要有理由，优先成熟、维护活跃的 crate。
 - 测试先行。外部命令一律经过可替换的命令执行器；单元测试回放录制的真实输出（ADR 0008）。
-- 提交前：`scripts/check.sh` 通过（fmt、clippy、test，CI 跑的也是它）。它先经已安装的 kr 拿一个 `light` 名额；不要直接跑 `cargo test`、`cargo clippy`：kr 看不见它们，会继续往外放名额。
+- 提交前：`scripts/check.sh` 通过（fmt、clippy、test；没有开 CI，只在本机跑）。它先经已安装的 kr 拿一个 `light` 名额；不要直接跑 `cargo test`、`cargo clippy`：kr 看不见它们，会继续往外放名额。
 - 只跑一部分：`scripts/check.sh test -p kr --test lock <用例名>`，`test` 后面的参数原样交给 `cargo test`；`fmt`、`clippy` 也能单独跑。
 - 起 kr 的测试先 `env_clear`，再给它自己的 `HOME` 和 `KR_STATE_DIR`：测试可能在 kr 的名额或模拟器租约里跑，外层的 `KR_*` 不能传进去（`KR_INNER` 会把 15 秒的时限变成 5 秒，要用就明确设上）。
 
@@ -26,7 +26,7 @@
 - 在 macOS 上，`cargo test`、`cargo run` 起的程序都在沙箱里（`.cargo/config.toml` 的 `runner`，即 `scripts/sandbox.sh`），只能给沙箱内的进程发信号，起不了沙箱就不跑。cargo 按当前目录找这个配置，所以要站在仓库里跑，不要从外面用 `--manifest-path`。不要绕过它；直接执行编出来的测试程序时，前面加 `scripts/sandbox.sh`。测试和变异检查仍只经 `scripts/check.sh` 跑，因为要排队。原因：2026-12-26 一次变异去掉了收回前的检查，而测试里的记录指向 1 号进程，结果结束了运营者账号下几乎所有程序。
 - 沙箱里不能再起沙箱，SwiftPM 会失败。要用开发中的 kr 编真实项目，先 `cargo build`，再直接执行 `target/debug/kr`。
 - 测试里的记录不许指向自己没起过的进程去走收回。要「别的用户的进程」或「SIGKILL 也结束不了的进程」时用假的 `System`（`kr-process`）。
-- 起进程、发信号只在 `crates/kr-process`（ADR 0036），别处由 `clippy.toml` 禁止。例外：`Runner::run`（从不发信号，到 0036 第 3 步为止）；测试，但只对自己起的进程发信号。
+- 起进程、发信号只在 `crates/kr-process`（ADR 0036），别处由 `clippy.toml` 禁止。例外：测试，但只对自己起的进程发信号。
 - 凭证只从配置里声明的位置读取，不出现在代码、日志、测试素材和提交里。
 
 ## 交付

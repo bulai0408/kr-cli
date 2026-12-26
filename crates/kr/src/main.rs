@@ -178,10 +178,12 @@ fn main() -> ExitCode {
         Ok(code) => (code, None),
         Err(err) => {
             output::report_error(&err, ctx.json);
+            // As the shell says it of a command that a signal ended.
+            let stopped = kr_exec::stop_signal().and_then(|s| u8::try_from(128 + s).ok());
             let code = if err.downcast_ref::<output::BadArguments>().is_some() {
                 ExitCode::from(output::BAD_ARGUMENTS)
             } else {
-                ExitCode::FAILURE
+                stopped.map_or(ExitCode::FAILURE, ExitCode::from)
             };
             (code, Some(format!("{err:#}")))
         }

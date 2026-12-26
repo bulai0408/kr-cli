@@ -210,7 +210,7 @@ impl Named {
             return Ok(());
         };
         let runner = ctx.runner()?;
-        let simctl = Simctl::new(runner.as_ref(), loaded.developer_dir(ctx)?);
+        let simctl = Simctl::new(runner, loaded.developer_dir(ctx)?);
         let pool = existing_and_planned(project, &simctl.runtimes()?, &simctl.devices()?)?;
         let Some(device) = pool.iter().find(|d| d.name == *name) else {
             return Err(pool::no_such_device("name", name).into());

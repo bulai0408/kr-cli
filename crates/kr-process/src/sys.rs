@@ -5,7 +5,7 @@ pub use other::*;
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use crate::{Identity, Sent};
+    use crate::Identity;
 
     const PROC_PGRP_ONLY: u32 = 2;
     const PROC_PPID_ONLY: u32 = 6;
@@ -68,17 +68,13 @@ mod mac {
 
     /// The kernel finds the process by ID and version and signals that very one
     /// (`psignal_by_audit_token` in `bsd/kern/proc_info.c`).
-    pub fn signal(pid: u32, version: i32, signal: libc::c_int) -> Sent {
+    pub fn signal(pid: u32, version: i32, signal: libc::c_int) -> bool {
         let Some(send) = signal_with_token() else {
-            return Sent::Refused;
+            return true;
         };
         let mut token: AuditToken = [0, 0, 0, 0, 0, pid, 0, version as u32];
         // SAFETY: the token is readable and of the right size.
-        match unsafe { send(&mut token, signal) } {
-            0 => Sent::Yes,
-            libc::EPERM => Sent::Refused,
-            _ => Sent::NotThere,
-        }
+        matches!(unsafe { send(&mut token, signal) }, 0 | libc::EPERM)
     }
 
     fn list(kind: u32, arg: u32) -> Vec<u32> {
@@ -204,7 +200,7 @@ mod mac {
 mod other {
     //! /proc on Linux, enough to read there.
 
-    use crate::{Identity, Sent};
+    use crate::Identity;
 
     fn stat(pid: u32) -> Option<Vec<String>> {
         let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -253,8 +249,8 @@ mod other {
     }
 
     /// Not written for Linux, where nothing depends on it.
-    pub fn signal(_pid: u32, _version: i32, _signal: libc::c_int) -> Sent {
-        Sent::Refused
+    pub fn signal(_pid: u32, _version: i32, _signal: libc::c_int) -> bool {
+        true
     }
 
     /// utime + stime, clock ticks converted to nanoseconds.

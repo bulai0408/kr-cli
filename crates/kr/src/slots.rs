@@ -8,7 +8,7 @@ use anyhow::{Result, bail};
 use jiff::Timestamp;
 use kr_events::{Event, EventKind, RunId};
 use kr_exec::Runner;
-use kr_resource::{Holder, Resource, Slot, Ticket, Turn};
+use kr_resource::{Free, Holder, Resource, Slot, Ticket, Turn};
 use kr_sim::HeldDevice;
 use serde_json::json;
 
@@ -155,8 +155,11 @@ fn spare_device(
     if status.holders.len() >= capacity as usize {
         return Ok(None);
     }
-    let wants = request.wants().any_of;
-    for udid in wants.into_iter().filter(|udid| request.is_free(udid)) {
+    let wants = request.wants().any_of.into_iter();
+    let free = wants.map(|udid| (request.is_free(&udid), udid));
+    let mut free: Vec<_> = free.filter(|(free, _)| *free != Free::No).collect();
+    free.sort_by_key(|(free, _)| *free);
+    for (_, udid) in free {
         if is_unclaimed(pool, capacity, &udid)? {
             return Ok(Some(udid));
         }
@@ -306,7 +309,7 @@ impl Drop for Place {
 static KEPT: Mutex<Vec<(Resource, u32)>> = Mutex::new(Vec::new());
 
 /// Fails if a waiter should leave the queue: a stop signal, its work is done, or this kr itself
-/// has all the slots for good. Only commands that catch stop signals (see kr_exec) see one here.
+/// has all the slots for good.
 pub(crate) fn check_still_waiting(
     res: Resource,
     capacity: u32,
@@ -337,6 +340,8 @@ fn take_in(
     task: &str,
     mut request: Option<&mut Request<'_>>,
 ) -> Result<(Taken, Option<Granted>)> {
+    // Before there is anything to give back.
+    kr_exec::catch_stop_signals()?;
     let log = loaded.events();
     let project = loaded.project();
     let holder = Holder {
@@ -532,7 +537,7 @@ pub fn give_back(
     loaded: &Loaded,
     run_id: RunId,
     taken: Taken,
-    leased: Option<Leased<'_>>,
+    leased: Option<Leased>,
     end: End,
 ) -> Result<()> {
     let (res, index) = (taken.slot.resource(), taken.slot.index());
@@ -898,7 +903,10 @@ mod tests {
             .collect();
         let wanted = |capacity, coming: &[&str], free: &[&str]| {
             let coming: Vec<String> = coming.iter().map(|u| (*u).to_owned()).collect();
-            let is_free = |u: &str| free.contains(&u);
+            let is_free = |u: &str| match free.contains(&u) {
+                true => Free::Yes,
+                false => Free::No,
+            };
             let wanted = pool.is_wanted(sim, capacity, "udid-1", &coming, is_free);
             wanted.unwrap()
         };

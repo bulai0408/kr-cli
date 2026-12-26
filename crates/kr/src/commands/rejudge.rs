@@ -16,7 +16,7 @@ use jiff::Timestamp;
 use kr_events::{Event, EventKind, RunId};
 use kr_exec::Runner;
 use kr_run::decision::{suggest, unseen};
-use kr_run::rejudge::{Change, Evidence, SCHEMA_VERSION, Saved, parse_enabled_tests};
+use kr_run::rejudge::{Change, Evidence, SCHEMA_VERSION, Saved, Status, parse_enabled_tests};
 use kr_run::{Verdict, judge};
 use kr_xcode::results_command;
 use serde::Serialize;
@@ -339,6 +339,7 @@ fn evidence(bundle: &Path, cache: &Path, runner: &dyn Runner) -> Result<(Evidenc
     let dir = bundle.parent().unwrap_or(Path::new(""));
     let mut evidence = Evidence {
         schema_version: SCHEMA_VERSION,
+        status: status(&bundle)?,
         exit: std::fs::read_to_string(dir.join("status"))
             .ok()
             .and_then(|s| s.trim().parse().ok()),
@@ -354,6 +355,17 @@ fn evidence(bundle: &Path, cache: &Path, runner: &dyn Runner) -> Result<(Evidenc
     std::fs::write(&file, serde_json::to_vec(&evidence)?)
         .with_context(|| format!("failed to write {}", file.display()))?;
     Ok((evidence, true))
+}
+
+/// What kr wrote about the bundle. Only without such a file is it one from before kr.
+fn status(bundle: &Path) -> Result<Option<Status>> {
+    let file = Status::path(bundle);
+    let text = match std::fs::read(&file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        text => text.with_context(|| format!("cannot read {}", file.display()))?,
+    };
+    // Cut short is as good as never finished.
+    Ok(Some(serde_json::from_slice(&text).unwrap_or_default()))
 }
 
 /// xcresulttool's test results of a copy of `bundle`; `None` if it cannot read them.

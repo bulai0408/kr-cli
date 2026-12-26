@@ -4,7 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
-use crate::{Identity, Sent, System};
+use crate::{Identity, System};
 
 type Hook = Box<dyn FnOnce(&Kernel)>;
 
@@ -200,19 +200,19 @@ impl System for Kernel {
         Some(0)
     }
 
-    fn signal(&self, pid: u32, version: i32, signal: i32) -> Sent {
+    fn signal(&self, pid: u32, version: i32, signal: i32) -> bool {
         let hook = self.before_signal.take();
         if let Some(hook) = hook {
             hook(self);
         }
         let Some(unique) = self.unique(pid) else {
-            return Sent::NotThere;
+            return false;
         };
         let process = self.processes.borrow()[&unique].clone();
         if process.identity.version != version {
-            return Sent::NotThere;
+            return false;
         }
         self.deliver(unique, signal);
-        Sent::Yes
+        true
     }
 }

@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use kr_run::rejudge::{Evidence, SCHEMA_VERSION, Saved, TestChange, parse_enabled_tests};
+use kr_run::rejudge::{Evidence, SCHEMA_VERSION, Saved, Status, TestChange, parse_enabled_tests};
 use kr_run::{Attempt, Final, judge};
 use kr_xcode::{Enumeration, NotPassed, TestCase, TestOutcome};
 
@@ -109,6 +109,7 @@ fn evidence(enumeration: Option<Enumeration>, exit: Option<i32>) -> Evidence {
         schema_version: SCHEMA_VERSION,
         bundle: "batch6-gate/e2e/1/results.xcresult".into(),
         exit,
+        status: None,
         enumeration,
         results: Some(sample_results()),
         verdict: Default::default(),
@@ -160,4 +161,46 @@ fn tests_named_one_by_one_are_judged_again_by_their_own_rule() {
     assert!(!saved.rejudge(&judge).unwrap().after.passed);
     saved.verdict = saved.judge(&judge);
     assert_eq!(saved.rejudge(&judge), None);
+}
+
+#[test]
+fn a_bundle_on_its_own_is_judged_like_the_run_that_made_it() {
+    let results = sample_results();
+    let first = |status: &Status| Attempt {
+        exit: status.exit,
+        timed_out: status.timed_out,
+        results: Some(kr_xcode::parse_test_results(&results).unwrap()),
+        bundle: None,
+        products_changed: status.products_changed.clone(),
+    };
+    let status = |exit, timed_out, changed: Option<&str>| Status {
+        exit,
+        timed_out,
+        products_changed: changed.map(str::to_owned),
+    };
+    for status in [
+        status(Some(65), false, None),
+        status(Some(0), false, None),
+        status(None, false, None),
+        status(Some(137), false, None),
+        status(Some(143), true, None),
+        status(Some(0), false, Some("App was written again")),
+        Status::default(),
+    ] {
+        let mut later = evidence(None, None);
+        later.status = Some(status.clone());
+        let now = first(&status);
+        let ran = now.results.iter().flatten().map(|t| t.id.clone());
+        let enumeration = Enumeration {
+            enabled: ran.collect(),
+            ..Enumeration::default()
+        };
+        let now = judge(&enumeration, &now, &[]);
+        assert_eq!(later.judge(&judge).reasons, now.reasons, "{status:?}");
+        assert_eq!(
+            now.reasons.is_empty(),
+            matches!(status.exit, Some(0 | 65)) && status.products_changed.is_none(),
+            "{status:?}"
+        );
+    }
 }

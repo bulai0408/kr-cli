@@ -4,11 +4,12 @@ use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use kr_config::{DEFAULT_DEVICE, ProjectConfig};
 use kr_events::RunId;
+use kr_process::{Machine, System};
 use kr_resource::Resource;
 use kr_sim::{DeviceLocks, Simctl};
 use serde_json::json;
 
-use super::lock::{HELD_VAR, parse_held, run_command};
+use super::lock::{HELD_VAR, parse_held, run_command_on};
 use crate::lease::Request;
 use crate::output::BadArguments;
 use crate::slots::End;
@@ -78,7 +79,7 @@ pub fn run(ctx: &Ctx, args: PoolArgs) -> Result<ExitCode> {
             "no .kr.toml found from here up to the repo root; run `kr init` in the project root, then read `kr skill --reference config`",
         )?;
     let runner = ctx.runner()?;
-    let simctl = Simctl::new(runner.as_ref(), loaded.developer_dir(ctx)?);
+    let simctl = Simctl::new(runner.clone(), loaded.developer_dir(ctx)?);
     match args.command.unwrap_or(PoolCommand::Status) {
         PoolCommand::Status => status(ctx, &loaded, project, &simctl),
         PoolCommand::Sync(sync_args) => {
@@ -95,7 +96,7 @@ fn status(
     ctx: &Ctx,
     loaded: &Loaded,
     project: &ProjectConfig,
-    simctl: &Simctl<'_>,
+    simctl: &Simctl,
 ) -> Result<ExitCode> {
     let devices = kr_sim::existing_and_planned(project, &simctl.runtimes()?, &simctl.devices()?)?;
     let locks = DeviceLocks::new(kr_sim::locks_dir(&loaded.state_dir));
@@ -186,12 +187,7 @@ pub(crate) fn only_kinds(project: &ProjectConfig, kinds: &[String]) -> Result<Pr
     Ok(only)
 }
 
-fn sync(
-    ctx: &Ctx,
-    project: &ProjectConfig,
-    limited: bool,
-    simctl: &Simctl<'_>,
-) -> Result<ExitCode> {
+fn sync(ctx: &Ctx, project: &ProjectConfig, limited: bool, simctl: &Simctl) -> Result<ExitCode> {
     let report = kr_sim::sync(simctl, project)?;
     let kinds: Vec<&String> = project.simulators.devices.keys().collect();
     if ctx.json {
@@ -237,7 +233,19 @@ fn lease_and_run(
     ctx: &Ctx,
     loaded: &Loaded,
     project: &ProjectConfig,
-    simctl: &Simctl<'_>,
+    simctl: &Simctl,
+    runner: &dyn kr_exec::Runner,
+    args: LeaseArgs,
+) -> Result<ExitCode> {
+    lease_and_run_on(&Machine, ctx, loaded, project, simctl, runner, args)
+}
+
+fn lease_and_run_on(
+    system: &'static (dyn System + Sync),
+    ctx: &Ctx,
+    loaded: &Loaded,
+    project: &ProjectConfig,
+    simctl: &Simctl,
     runner: &dyn kr_exec::Runner,
     args: LeaseArgs,
 ) -> Result<ExitCode> {
@@ -317,7 +325,8 @@ fn lease_and_run(
     held.retain(|(r, _)| *r != Resource::Sim);
     held.push((Resource::Sim, taken.slot.index()));
     let locks = [taken.slot.lock().clone(), leased.lock().clone()];
-    let result = run_command(
+    let result = run_command_on(
+        system,
         &args.command,
         None,
         &locks,
@@ -330,4 +339,108 @@ fn lease_and_run(
     );
     slots::give_back(ctx, loaded, run_id, taken, Some(leased), End::of(&result))?;
     result.map(|f| ExitCode::from(u8::try_from(f.code).unwrap_or(1)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use kr_exec::{Recording, ReplayRunner};
+    use kr_process::OneStays;
+
+    use super::*;
+
+    const CONFIG: &str = r#"
+[project]
+name = "Krill"
+
+[simulators]
+runtime = "iOS 18.6"
+
+[simulators.devices.default]
+device_type = "iPhone 16 Pro"
+"#;
+    /// The device that is in the recorded list, and the one the other calls were recorded with.
+    const DEVICE: &str = "6BFDF46B-1778-4C7E-B901-4E825CB78C4D";
+    const RECORDED: &str = "2A3B86EB-E206-4C43-9C35-0F8124258FB6";
+
+    fn recording(name: &str) -> Recording {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/simctl");
+        let mut recording = kr_exec::read_recording(&dir.join(name)).unwrap();
+        for arg in &mut recording.args {
+            *arg = arg.replace(RECORDED, DEVICE);
+        }
+        recording
+    }
+
+    #[test]
+    fn a_lease_whose_command_cannot_be_ended_gives_neither_device_nor_slot_back() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = home.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".kr.toml"), CONFIG).unwrap();
+        let env = [
+            ("HOME", home.path().to_str().unwrap()),
+            // Nobody else in this test program takes one: it stays taken until that ends.
+            ("KR_RESOURCES__SIM", "1"),
+        ];
+        let ctx = Ctx {
+            cwd: repo,
+            env: env.map(|(k, v)| (k.to_owned(), v.to_owned())).to_vec(),
+            json: false,
+        };
+        let loaded = ctx.load().unwrap();
+        let runner = Arc::new(ReplayRunner::new(
+            [
+                "list-runtimes.json",
+                "list-devices.json",
+                "shutdown-already-shutdown.json",
+                "bootstatus.json",
+                "shutdown.json",
+            ]
+            .map(recording)
+            .to_vec(),
+        ));
+        let simctl = Simctl::new(runner.clone(), None);
+        let args = LeaseArgs {
+            kind: None,
+            name: None,
+            udid: None,
+            task: Some("mine".into()),
+            max_hold: Some("1s".into()),
+            command: ["sleep", "40"].map(str::to_owned).to_vec(),
+        };
+        let project = loaded.config.project.as_ref().unwrap();
+        let kept = lease_and_run_on(
+            &OneStays,
+            &ctx,
+            &loaded,
+            project,
+            &simctl,
+            runner.as_ref(),
+            args,
+        );
+        let kept = format!("{:#}", kept.unwrap_err());
+        assert!(
+            kept.contains("cannot give Krill-Verify-1 and sim slot 1 back while it runs"),
+            "{kept}"
+        );
+        assert!(kept.contains("still there after SIGKILL"), "{kept}");
+
+        let locks = DeviceLocks::new(kr_sim::locks_dir(&loaded.state_dir));
+        assert!(!locks.is_free(DEVICE));
+        assert_eq!(locks.holder(DEVICE).unwrap().task, "mine");
+        let status = loaded.pool().status(Resource::Sim, 1).unwrap();
+        assert_eq!(status.holders.len(), 1);
+        // It is shut down as far as kr can, but no event says that anything went back.
+        let last = runner.calls().pop().unwrap();
+        assert_eq!(last, format!("xcrun simctl shutdown {DEVICE}"));
+        let files = std::fs::read_dir(loaded.state_dir.join("events")).unwrap();
+        let events: String = files
+            .map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap())
+            .collect();
+        assert!(events.contains("sim_leased"), "{events}");
+        assert!(!events.contains("released"), "{events}");
+    }
 }

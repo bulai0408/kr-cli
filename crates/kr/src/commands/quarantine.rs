@@ -277,7 +277,7 @@ pub(crate) fn complete_reruns(saved: &kr_run::rejudge::Saved) -> bool {
                 .get(i)
                 .and_then(Option::as_ref)
                 .is_some_and(|a| {
-                    !a.timed_out
+                    a.problem().is_none()
                         && a.results.as_ref().is_some_and(|r| {
                             r.iter().any(|c| {
                                 &c.id == test && c.outcome != kr_xcode::TestOutcome::Skipped

@@ -19,6 +19,7 @@
 mod fake;
 mod lock;
 mod own;
+pub mod stop;
 mod sys;
 mod tree;
 
@@ -38,17 +39,6 @@ pub struct Identity {
     pub version: i32,
 }
 
-/// What came of a signal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Sent {
-    Yes,
-    /// Nobody has this ID and version any more.
-    NotThere,
-    /// It is another user's process, or this system cannot send a signal to an identity (macOS
-    /// before 14.4).
-    Refused,
-}
-
 /// What kr asks the system about processes. There is no way to signal a mere ID.
 pub trait System {
     /// `None` if no process has the ID, or it runs nothing any more: it is exiting, or waits for
@@ -59,8 +49,10 @@ pub trait System {
     /// CPU time in nanoseconds.
     fn cpu(&self, pid: u32) -> Option<u64>;
     /// Signals process `pid` if it is still the one with `version`. The system must compare and
-    /// send in one step.
-    fn signal(&self, pid: u32, version: i32, signal: i32) -> Sent;
+    /// send in one step. False if nobody has this ID and version any more. True also if the
+    /// signal was refused: it is another user's process, or this system cannot signal an identity
+    /// (macOS before 14.4).
+    fn signal(&self, pid: u32, version: i32, signal: i32) -> bool;
 }
 
 /// This machine.
@@ -80,7 +72,7 @@ impl System for Machine {
     fn cpu(&self, pid: u32) -> Option<u64> {
         sys::cpu(pid)
     }
-    fn signal(&self, pid: u32, version: i32, signal: i32) -> Sent {
+    fn signal(&self, pid: u32, version: i32, signal: i32) -> bool {
         sys::signal(pid, version, signal)
     }
 }
@@ -120,9 +112,9 @@ impl System for OneStays {
     fn cpu(&self, pid: u32) -> Option<u64> {
         Machine.cpu(pid)
     }
-    fn signal(&self, pid: u32, version: i32, signal: i32) -> Sent {
+    fn signal(&self, pid: u32, version: i32, signal: i32) -> bool {
         match pid {
-            Self::PID => Sent::Yes,
+            Self::PID => true,
             _ => Machine.signal(pid, version, signal),
         }
     }

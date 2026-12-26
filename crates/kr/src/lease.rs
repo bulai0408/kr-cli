@@ -10,7 +10,7 @@ use anyhow::{Result, bail};
 use jiff::Timestamp;
 use kr_events::{Event, EventKind, RunId};
 use kr_process::Lock;
-use kr_resource::Wants;
+use kr_resource::{Free, Wants};
 use kr_sim::{DeviceLocks, HeldDevice, Lease, LeaseHolder, PoolDevice, Released, Simctl};
 use serde_json::{Value, json};
 
@@ -27,6 +27,16 @@ impl std::fmt::Display for Unneeded {
 }
 
 impl std::error::Error for Unneeded {}
+
+/// Whether a task can have the device `udid` now. One that lately did not shut down is the last
+/// choice (ADR 0036 §3).
+pub fn is_free(locks: &DeviceLocks, udid: &str) -> Free {
+    match (locks.is_free(udid), locks.failed_lately(udid)) {
+        (false, _) => Free::No,
+        (true, true) => Free::LastChoice,
+        (true, false) => Free::Yes,
+    }
+}
 
 /// What a task asks of the pool: any device of a kind, or one device.
 pub struct Request<'a> {
@@ -93,8 +103,9 @@ impl<'a> Request<'a> {
         }
     }
 
-    pub fn is_free(&self, udid: &str) -> bool {
-        self.locks.is_free(udid)
+    /// Looked up each time: a device can turn out to be bad while the task waits.
+    pub fn is_free(&self, udid: &str) -> Free {
+        is_free(self.locks, udid)
     }
 
     pub fn is_unneeded(&self) -> bool {
@@ -270,14 +281,14 @@ impl Granted {
     }
 
     /// Boots the device for `task` in `slot` and records the lease.
-    pub fn boot<'s>(
+    pub fn boot(
         self,
         loaded: &Loaded,
         run_id: RunId,
-        simctl: &'s Simctl<'s>,
+        simctl: &Simctl,
         task: &str,
         slot: u32,
-    ) -> Result<Leased<'s>> {
+    ) -> Result<Leased> {
         let lease = self.held.boot(simctl)?;
         let mut fields = json!({
             "device": lease.name(), "udid": lease.udid(), "kind": self.kind, "task": task,
@@ -304,13 +315,13 @@ impl Granted {
 
 /// A booted device of a task, until [`crate::slots::give_back`]. Dropping it shuts the device
 /// down and frees it.
-pub struct Leased<'a> {
-    lease: Lease<'a>,
+pub struct Leased {
+    lease: Lease,
     since: Instant,
     selection: Option<Value>,
 }
 
-impl Leased<'_> {
+impl Leased {
     pub fn name(&self) -> &str {
         self.lease.name()
     }

@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use kr_exec::{RealRunner, ReplayRunner, Runner};
@@ -23,22 +24,22 @@ impl Ctx {
 
     /// Runs external commands for real, or replays recordings listed in `KR_REPLAY`
     /// (colon-separated files; for kr's own tests).
-    pub fn runner(&self) -> Result<Box<dyn Runner>> {
+    pub fn runner(&self) -> Result<Arc<dyn Runner>> {
         // KR_RECORD=<dir>: run for real and save every call as a fixture (developers only).
         if let Some(dir) = self.env_var("KR_RECORD") {
             let sanitizer = kr_exec::Sanitizer::new(
                 self.env_var("HOME").unwrap_or(""),
                 self.env_var("USER").unwrap_or(""),
             );
-            return Ok(Box::new(kr_exec::RecordingRunner::new(
+            return Ok(Arc::new(kr_exec::RecordingRunner::new(
                 RealRunner, dir, sanitizer,
             )));
         }
         match self.env_var("KR_REPLAY") {
-            Some(list) => Ok(Box::new(ReplayRunner::from_files(
+            Some(list) => Ok(Arc::new(ReplayRunner::from_files(
                 list.split(':').filter(|p| !p.is_empty()),
             )?)),
-            None => Ok(Box::new(RealRunner)),
+            None => Ok(Arc::new(RealRunner)),
         }
     }
 
