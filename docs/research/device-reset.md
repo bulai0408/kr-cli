@@ -69,4 +69,4 @@ SIGTERM 中途停的一份：复位报告成功，Krill 却还在运行。下一
 
 ## 文件
 
-[evidence/device-reset](evidence/device-reset/)：`step0.py` 是运行脚本，`device.py` 是**这一轮用的、有上述缺陷的**复位，`lost_terminate.py` 重做那个缺陷并试改法，`analyse.py share.ndjson` 算出上面的数。数据去掉了设备 ID 和路径。
+[evidence/device-reset](evidence/device-reset/)：`step0.py` 是运行脚本，`device.py` 是复位；两个都已改成第二轮的，第一轮用的、有上述缺陷的在提交 `3e664ed` 里。`lost_terminate.py` 重做那个缺陷并试改法，`analyse.py share.ndjson` 算出上面的数。数据去掉了设备 ID 和路径。

@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Step 0 of ADR 0037: real tests on a device that was reset instead of shut down.
+"""Step 0 of ADR 0037: real tests on a device that was reset instead of shut down. As of round 2.
 
-    python3 step0.py plan <dir> screen|control|share    write the jobs
+    python3 step0.py plan <dir> screen|control|try|round2    write the jobs
     python3 step0.py lane <dir> <kr-exp device>         do them, one kr lease after the other
 
 Jobs: `cold` shuts down, boots and runs a real test. `control` makes a mess and runs the test with
-nothing in between. `share` makes a mess, resets, reads the device back and runs the test. When a
-share fails, 10 cold runs of the same test (and 3 more after a reset) go to the front at once.
-Every job adds one line to <dir>/rows.ndjson.
+nothing in between. `share` makes a mess, resets, reads the device back and runs the test. Right
+before the reset it asks what kr would ask: at most 5 devices in use with this one, and normal
+memory pressure. If not, it shuts down, which is no try of the reset. A share that did not come to
+its test on a reset device is queued again. When a test fails, 10 cold runs of the same test (and 3
+more after a reset) go to the front at once; if all 10 pass, everything stops.
+Every job adds one line to <dir>/rows.ndjson. Nothing new starts after the time in <dir>/deadline.
 """
 import json
 import os
@@ -19,6 +22,7 @@ import signal
 import subprocess
 import sys
 import time
+import traceback
 
 from device import CLEAN, Device
 import lane
@@ -29,6 +33,7 @@ OWN = "KrExpUITests/"
 UPRIGHT = "PlayerControlLayerUITests/testAWidePictureFillsTheWidthAndTheControlsKeepTheirPlaces"
 MESSES = ("landscape", "sigterm", "sigkill", "alert", "frozen", "settings")
 FOR_LEASE = 8 * 60  # no new job after this; kr ends the lease at 14 minutes
+ROOM = 5  # devices in use and left on together: what kr's formula suggests for this machine
 
 
 def queue():
@@ -44,6 +49,12 @@ def pressure():
     return int(subprocess.run(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"], capture_output=True, text=True).stdout)
 
 
+def machine():
+    """What decides whether kr would leave a device on, and the load for the record."""
+    row = {"busy": queue()[2], "pressure": pressure(), "load": round(os.getloadavg()[0])}
+    return row, row["busy"] <= ROOM and row["pressure"] == 1
+
+
 def claim(root):
     """The next job nobody has, the urgent ones first."""
     for path in sorted((root / "urgent").glob("*.json")) + sorted((root / "jobs").glob("*.json")):
@@ -53,6 +64,11 @@ def claim(root):
             continue
         return json.loads(path.read_text())
     return None
+
+
+def over(root):
+    """Whether no new job may start."""
+    return (root / "stop").exists() or time.time() > float((root / "deadline").read_text())
 
 
 class Batch:
@@ -118,21 +134,31 @@ class Batch:
 
     def do(self, job):
         d, kind, mess = self.d, job["kind"], job.get("mess", "none")
-        row = dict(job) | {"t": round(time.time()), "device": d.name, "load": round(os.getloadavg()[0]), "others": queue()[0], "busy": queue()[2]}
+        now, eligible = machine()
+        row = self.row = dict(job) | {"t": round(time.time()), "device": d.name} | now
+        if kind == "cold" and not job.get("again") and not eligible:  # compared with the others, so under the same terms
+            row["how"] = "not eligible"
+            return self.again(job, row)
         if kind in ("cold", "control"):
-            d.off()
+            row["off_s"] = d.off()
             row["boot_s"] = d.boot(300)
         if kind != "cold":
             row["made"], frozen = self.make(mess, job["id"])
             try:
                 if kind == "share":
-                    row["pressure"] = pressure()
-                    row["reset_s"], row["how"], row["ended"] = d.reset()
-                    row["boot_s"] = d.boot(10)
-                    if row["boot_s"] is None:
-                        row["how"] = "no answer after the reset"
-                        d.off()
-                        d.boot(300)
+                    now, eligible = machine()
+                    row |= now
+                    if not eligible or os.environ.get("WARM_FULL"):  # WARM_FULL: to try the "no"
+                        row["how"], row["off_s"] = "not eligible", d.off()
+                    else:
+                        row["reset_s"], row["how"], row["did"] = d.reset()
+                        row["busy_after"] = queue()[2]
+                    if row["how"] == "reset":
+                        row["boot_s"] = d.boot(10)
+                        if row["boot_s"] is None:
+                            row["how"] = "no answer after the reset"
+                    if row["how"] != "reset" or not row["made"]:
+                        return self.again(job, row)
                 if not (frozen and kind == "control"):
                     row["read"] = {k: v for k, v in d.read().items() if v != CLEAN[k]}
                     row["left"] = {k: v for k, v in d.leftovers().items() if v}
@@ -144,24 +170,43 @@ class Batch:
                     d.thaw(frozen)
         else:
             row["real"] = self.test(job["test"], job["id"])
-        with open(self.root / "rows.ndjson", "a", encoding="utf-8") as f:
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        self.write(row)
+        if job.get("again") and kind == "cold":
+            same = [r for r in map(json.loads, open(self.root / "rows.ndjson")) if r.get("again") == job["again"] and r["kind"] == "cold"]
+            if len(same) == 10 and all(r["real"]["exit"] == 0 for r in same):
+                (self.root / "stop").write_text(job["again"])
         if kind == "share" and row["real"]["exit"] != 0 and not job.get("again"):
             for i in range(13):
                 again = {"id": f"{job['id']}-{'cold' if i < 10 else 'again'}{i:02}", "test": job["test"], "again": job["id"],
                          "kind": "cold" if i < 10 else "share"} | ({} if i < 10 else {"mess": mess})
                 (self.root / "urgent" / f"{again['id']}.json").write_text(json.dumps(again))
 
+    def write(self, row):
+        with open(self.root / "rows.ndjson", "a", encoding="utf-8") as f:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    def again(self, job, row):
+        """No test ran on a reset device: the same job once more, right after. Ends the lease."""
+        self.write(row)
+        folder = self.root / ("urgent" if job.get("again") else "jobs")
+        (folder / f"{job['id']}x.json").write_text(json.dumps(job | {"id": job["id"] + "x"}))
+        return "end"
+
     def run(self):
         began, first = time.time(), True
-        while time.time() - began < FOR_LEASE and queue()[1] == 0:
+        while time.time() - began < FOR_LEASE and queue()[1] == 0 and not over(self.root) and machine()[1]:
             job = claim(self.root)
             if job is None:
                 return
             if first and job["kind"] == "share":  # so that no share follows a cold boot directly
                 self.test(OWN + "testProbe", job["id"] + "-first")
             first = False
-            self.do(job)
+            try:
+                end = self.do(job) == "end"
+            except Exception:  # nothing gets lost: a line that says so, and the same job again
+                end = self.again(job, self.row | {"how": "script error", "error": traceback.format_exc()[-400:]})
+            if end:  # kr shuts the device down now and boots it for the next lease
+                return
 
 
 def left(root):
@@ -177,14 +222,19 @@ def plan(root, what):
     elif what == "control":
         jobs = [{"kind": k, "mess": m, "test": UPRIGHT if m in MESSES[:3] else tests[i]}
                 for k in ("control", "share") for i, m in enumerate(MESSES)]
-    else:
-        messes = [m for m in MESSES for _ in range(29)] + ["none"] * 146
+    elif what == "try":
+        jobs = [{"kind": "share", "mess": m, "test": UPRIGHT if m in MESSES[:3] else tests[i]} for i, m in enumerate((*MESSES, "none"))]
+        jobs.append({"kind": "cold", "test": tests[0]})
+    else:  # round2: 26 of each mess and 144 without, and 72 cold ones among them to compare the time with
         jobs = [{"kind": "share", "mess": m, "test": UPRIGHT if m in MESSES[:3] else tests[i % len(tests)]}
-                for i, m in enumerate(messes)]
-        random.Random(37).shuffle(jobs)
+                for m in MESSES for i in range(26)]
+        jobs += [{"kind": "share", "mess": "none", "test": t} for t in tests for _ in range(6)]
+        jobs += [{"kind": "cold", "test": t} for t in tests for _ in range(3)]
+        random.Random(42).shuffle(jobs)
     for i, job in enumerate(jobs):
         job = {"id": f"{what}-{i:03}"} | job
         (root / "jobs" / f"{job['id']}.json").write_text(json.dumps(job))
+    (root / "deadline").write_text(str(time.time() + 4 * 3600))
     print(len(jobs), "jobs")
 
 
@@ -196,10 +246,10 @@ def main():
         Batch(root).run()
     elif what == "lane":
         pool = lane.ROOT / "pool"
-        while left(root):
-            if queue()[1]:  # somebody waits for a simulator
-                print(time.strftime("%H:%M:%S"), "others wait", flush=True)
-                time.sleep(60)
+        while left(root) and not over(root):
+            if queue()[1] or queue()[2] >= ROOM or pressure() != 1:  # others wait, or this one would not be reset
+                print(time.strftime("%H:%M:%S"), "not now", queue(), pressure(), flush=True)
+                time.sleep(30)
                 continue
             code = subprocess.run(["kr", "pool", "lease", "--name", sys.argv[3], "--task", "kr-exp step 0", "--max-hold", "14m", "--",
                                    sys.executable, "-B", __file__, "batch", str(root)], cwd=pool).returncode

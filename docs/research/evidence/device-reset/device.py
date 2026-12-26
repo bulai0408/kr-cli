@@ -53,12 +53,14 @@ class Device:
     def sim(self, *args, text=None, limit=30):
         return self.finish(self.start(*args, text=text), limit)
 
-    def together(self, *commands):
+    def together(self, *commands, codes=False):
+        """Runs them at the same time; their outputs, or their exit codes."""
         children = [self.start(*c) if isinstance(c, tuple) else self.start(*c["args"], text=c["text"]) for c in commands]
         late, out = False, []
         for c in children:
             try:
-                out.append(self.finish(c))
+                text = self.finish(c)
+                out.append(c.returncode if codes else text)
             except TooSlow:
                 late = True
         if late:
@@ -88,45 +90,54 @@ class Device:
         return kids
 
     def reset(self):
-        """(seconds, "reset" or "shut down instead", what it ended)"""
+        """(seconds, how, what it did). `how` is "reset", or why the device was shut down instead:
+        "over the limit", "apps left" or "command failed"."""
         began = time.time()
-        self.end, ended = began + LIMIT, {}
+        self.end, did = began + LIMIT, {}
+        mark = lambda name: did.update({name: round(time.time() - began, 2)})
+        ours = lambda jobs: [x for x in jobs if x.startswith(("UIKitApplication:", ONESHOT))]
         try:
             jobs = self.jobs()
             old = jobs.get("com.apple.SpringBoard")
-            ended["list_s"] = round(time.time() - began, 2)
-            ended["left"] = sorted(x.split(".", 6)[-1] for x in jobs if x.startswith(ONESHOT))
-            # First SpringBoard: while it does not answer, `simctl terminate` and `ui` do not either.
-            self.sim("spawn", self.udid, "launchctl", "kickstart", "-k", SPRINGBOARD)
-            ended["kickstart_s"] = round(time.time() - began, 2)
-            while True:
-                jobs = self.jobs()
-                ended["now"] = [old, jobs.get("com.apple.SpringBoard")]
-                if jobs.get("com.apple.SpringBoard", old) != old:
-                    break
+            mark("list_s")
+            did["ended"] = [x for x in ours(jobs) if not x.startswith("UIKitApplication:com.apple.")]
+            # 1. The device's launchd ends the apps. A new SpringBoard would take them over, and the
+            # first `simctl terminate` after it goes to the old one and is lost (lost_terminate.py).
+            # A job that ended by itself meanwhile makes `kill` fail: step 4 is what counts.
+            self.together(*(("spawn", self.udid, "launchctl", "kill", "SIGKILL", f"user/foreground/{x}") for x in ours(jobs)))
+            mark("apps_s")
+            # 2. A new SpringBoard.
+            codes = self.together(("spawn", self.udid, "launchctl", "kickstart", "-k", SPRINGBOARD), codes=True)
+            mark("kickstart_s")
+            while self.jobs().get("com.apple.SpringBoard", old) == old:
                 time.sleep(0.1)
-            ended["springboard_s"] = round(time.time() - began, 2)
-            u = self.udid
-            apps = [re.sub(r"^UIKitApplication:|\[.*", "", x) for x in jobs if x.startswith("UIKitApplication:")]
-            ended["apps"] = [a for a in apps if not a.startswith("com.apple.")]
-            self.together(
-                *(("terminate", u, a) for a in apps),
-                *(("spawn", u, "launchctl", "kill", "SIGKILL", f"user/foreground/{x}") for x in jobs if x.startswith(ONESHOT)),
-                ("status_bar", u, "clear"),
-                *(("ui", u, k, CLEAN[k]) for k in ("appearance", "increase_contrast", "content_size")),
-                {"args": ("pbcopy", u), "text": ""})
-            how = "reset"
+            mark("springboard_s")
+            # 3. What a shutdown would not clear, and the status bar.
+            codes += self.together(
+                ("status_bar", self.udid, "clear"),
+                *(("ui", self.udid, k, CLEAN[k]) for k in ("appearance", "increase_contrast", "content_size")),
+                {"args": ("pbcopy", self.udid), "text": ""}, codes=True)
+            mark("settings_s")
+            # 4. Nothing of the task before may still run.
+            did["still"] = [x for x in ours(self.jobs()) if not x.startswith("UIKitApplication:com.apple.")]
+            did["codes"] = codes
+            how = "apps left" if did["still"] else "command failed" if any(codes) else "reset"
         except TooSlow:
-            how = "shut down instead"
+            how = "over the limit"
         self.end = None
         took = round(time.time() - began, 2)
         if how != "reset":
-            self.off()
-            self.boot(300)
-        return took, how, ended
+            did["off_s"] = self.off()
+        return took, how, did
 
     def off(self):
-        self.sim("shutdown", self.udid, limit=90)
+        """Seconds it took, or about 90 when it did not end by then: kr shuts the device down after the lease anyway."""
+        began = time.time()
+        try:
+            self.sim("shutdown", self.udid, limit=90)
+        except TooSlow:
+            pass
+        return round(time.time() - began, 2)
 
     def boot(self, limit):
         """Seconds until the device answers, or None when it did not within the limit."""
