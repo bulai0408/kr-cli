@@ -8,9 +8,12 @@
 //! frees the device; the next holder shuts it down before booting it again. The device is
 //! freed only when every command started for it is collected ([`kr_process::Lock`], ADR 0036).
 
+mod shutdown;
+
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -21,14 +24,22 @@ use kr_machine::{Runtime, SimDevices, parse_runtimes};
 use kr_process::{Lock, Uncollected};
 use serde::{Deserialize, Serialize};
 
+use crate::shutdown::Switch;
+
+/// How long a boot may take. The longest of 377 took 27 s.
+const BOOT_LIMIT: Duration = Duration::from_secs(10 * 60);
+/// How long a device that did not shut down is the last choice.
+const FAILED_LATELY: Duration = Duration::from_secs(10 * 60);
+
 /// `simctl` through the runner, with the project's Xcode.
-pub struct Simctl<'a> {
-    runner: &'a dyn Runner,
+#[derive(Clone)]
+pub struct Simctl {
+    runner: Arc<dyn Runner>,
     developer_dir: Option<PathBuf>,
 }
 
-impl<'a> Simctl<'a> {
-    pub fn new(runner: &'a dyn Runner, developer_dir: Option<PathBuf>) -> Self {
+impl Simctl {
+    pub fn new(runner: Arc<dyn Runner>, developer_dir: Option<PathBuf>) -> Self {
         Self {
             runner,
             developer_dir,
@@ -55,6 +66,17 @@ impl<'a> Simctl<'a> {
         self.runner.run(&self.command(args))
     }
 
+    /// Goes on after a stop signal, for `most` at most.
+    fn clean_up<I, S>(&self, args: I, most: Duration) -> Result<Output>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut command = self.command(args).timeout(most);
+        command.cleanup = true;
+        self.runner.run(&command)
+    }
+
     pub fn runtimes(&self) -> Result<Vec<Runtime>> {
         let out = self.run(["list", "runtimes", "-j"])?;
         ensure_ok(&out, "simctl list runtimes")?;
@@ -62,9 +84,7 @@ impl<'a> Simctl<'a> {
     }
 
     pub fn devices(&self) -> Result<SimDevices> {
-        let out = self.run(["list", "devices", "-j"])?;
-        ensure_ok(&out, "simctl list devices")?;
-        SimDevices::parse(&out.stdout)
+        devices_in(&self.run(["list", "devices", "-j"])?)
     }
 
     fn create(&self, name: &str, device_type: &str, runtime_id: &str) -> Result<String> {
@@ -74,19 +94,16 @@ impl<'a> Simctl<'a> {
     }
 
     /// Boots the device if needed and waits until it has finished booting.
-    pub fn boot(&self, udid: &str) -> Result<()> {
-        let out = self.run(["bootstatus", udid, "-b"])?;
+    fn boot(&self, udid: &str) -> Result<()> {
+        let boot = self.command(["bootstatus", udid, "-b"]);
+        let out = self.runner.run(&boot.timeout(BOOT_LIMIT))?;
         ensure_ok(&out, &format!("simctl bootstatus {udid} -b"))
     }
+}
 
-    /// Shuts the device down; a device that is already shut down is fine.
-    pub fn shutdown(&self, udid: &str) -> Result<()> {
-        let out = self.run(["shutdown", udid])?;
-        if out.success() || out.stderr.contains("current state: Shutdown") {
-            return Ok(());
-        }
-        ensure_ok(&out, &format!("simctl shutdown {udid}"))
-    }
+fn devices_in(list: &Output) -> Result<SimDevices> {
+    ensure_ok(list, "simctl list devices")?;
+    SimDevices::parse(&list.stdout)
 }
 
 fn ensure_ok(out: &Output, what: &str) -> Result<()> {
@@ -241,7 +258,7 @@ pub struct SyncReport {
 }
 
 /// Creates the pool devices that do not exist. Never deletes or changes others.
-pub fn sync(simctl: &Simctl<'_>, project: &ProjectConfig) -> Result<SyncReport> {
+pub fn sync(simctl: &Simctl, project: &ProjectConfig) -> Result<SyncReport> {
     let runtimes = simctl.runtimes()?;
     let devices = simctl.devices()?;
     let mut report = SyncReport::default();
@@ -278,7 +295,7 @@ pub struct LeaseHolder {
     pub started: Timestamp,
 }
 
-/// Per-device lock files.
+/// Per-device lock files, and next to them what kr has to remember of a device.
 #[derive(Debug, Clone)]
 pub struct DeviceLocks {
     dir: PathBuf,
@@ -293,6 +310,19 @@ impl DeviceLocks {
         self.dir.join(format!("{udid}.lock"))
     }
 
+    fn failed_path(&self, udid: &str) -> PathBuf {
+        self.dir.join(format!("{udid}.failed"))
+    }
+
+    /// True if the device did not shut down when kr last asked it to, within the last 10
+    /// minutes. It is the last one to take: with one that hangs, one lease after the other would
+    /// fail (ADR 0036 §3).
+    pub fn failed_lately(&self, udid: &str) -> bool {
+        let noted = std::fs::metadata(self.failed_path(udid)).and_then(|m| m.modified());
+        let ago = noted.ok().and_then(|noted| noted.elapsed().ok());
+        ago.is_some_and(|ago| ago < FAILED_LATELY)
+    }
+
     /// Reserves `device`, which must exist, if nobody else has it. Never waits.
     pub fn try_hold(
         &self,
@@ -305,6 +335,7 @@ impl DeviceLocks {
             .with_context(|| format!("{} does not exist; run `kr pool sync`", device.name))?;
         Ok(self.try_lock(&udid, holder)?.map(|lock| HeldDevice {
             device: device.clone(),
+            failed: self.failed_path(&udid),
             udid,
             lock,
         }))
@@ -378,49 +409,58 @@ impl Drop for DeviceLock {
 pub struct HeldDevice {
     device: PoolDevice,
     udid: String,
+    failed: PathBuf,
     lock: DeviceLock,
 }
 
 impl HeldDevice {
     /// Shuts the device down (a crashed holder may have left it running), then boots it.
-    /// If that fails, the device is shut down and freed.
-    pub fn boot<'a>(self, simctl: &'a Simctl<'a>) -> Result<Lease<'a>> {
+    /// If that fails, the device is shut down and freed. After a stop signal it is only freed.
+    pub fn boot(self, simctl: &Simctl) -> Result<Lease> {
+        if let Some(signal) = kr_exec::stop_signal() {
+            bail!(
+                "stopped by signal {signal} before {} was booted",
+                self.device.name
+            );
+        }
         let booting = Instant::now();
+        let switch = Switch::new(simctl.clone(), self.udid.clone(), self.failed)?;
         let mut lease = Lease {
-            simctl,
             device: self.device,
             udid: self.udid,
+            switch: Some(switch),
             lock: self.lock,
             boot: Duration::ZERO,
-            is_released: false,
         };
-        simctl.shutdown(&lease.udid)?;
+        lease.switch.as_mut().expect("just set").reset()?;
         simctl.boot(&lease.udid)?;
         lease.boot = booting.elapsed();
         Ok(lease)
     }
 }
 
-/// A booted pool device reserved for one task. Shut down and freed on release or drop.
-pub struct Lease<'a> {
-    simctl: &'a Simctl<'a>,
+/// A booted pool device reserved for one task. Shut down and freed on release or drop, and shut
+/// down before that once kr gets a stop signal (ADR 0036 §3).
+pub struct Lease {
     device: PoolDevice,
     udid: String,
+    /// Until it is released.
+    switch: Option<Switch>,
     lock: DeviceLock,
     boot: Duration,
-    is_released: bool,
 }
 
 /// What came of giving a device back. One can fail without the other.
 #[derive(Debug)]
 pub struct Released {
+    /// Whether the device is shut down, as far as kr asked after the last command was over.
     pub shutdown: Result<()>,
     /// When the device was freed. It stays held until this kr ends if a command started for
     /// it is not collected.
     pub freed: Result<Timestamp, Uncollected>,
 }
 
-impl Lease<'_> {
+impl Lease {
     /// How long the shutdown and the boot took, without any wait.
     pub fn boot(&self) -> Duration {
         self.boot
@@ -445,22 +485,22 @@ impl Lease<'_> {
 
     /// Shuts the device down and frees it.
     pub fn release(mut self) -> Released {
-        self.shut_down_and_free()
+        let switch = self.switch.take().expect("released once");
+        self.shut_down_and_free(switch)
     }
 
-    fn shut_down_and_free(&mut self) -> Released {
-        self.is_released = true;
+    fn shut_down_and_free(&self, switch: Switch) -> Released {
         Released {
-            shutdown: self.simctl.shutdown(&self.udid),
+            shutdown: switch.off(),
             freed: self.lock.free(),
         }
     }
 }
 
-impl Drop for Lease<'_> {
+impl Drop for Lease {
     fn drop(&mut self) {
-        if !self.is_released {
-            self.shut_down_and_free();
+        if let Some(switch) = self.switch.take() {
+            self.shut_down_and_free(switch);
         }
     }
 }

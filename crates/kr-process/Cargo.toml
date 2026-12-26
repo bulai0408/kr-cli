@@ -9,3 +9,4 @@ publish = false
 [dependencies]
 libc.workspace = true
 serde.workspace = true
+signal-hook.workspace = true

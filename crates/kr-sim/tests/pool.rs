@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use kr_config::ProjectConfig;
 use kr_exec::{Recording, ReplayRunner};
@@ -69,13 +70,12 @@ fn holder(task: &str) -> LeaseHolder {
     }
 }
 
+fn replay(recordings: Vec<Recording>) -> Arc<ReplayRunner> {
+    Arc::new(ReplayRunner::new(recordings))
+}
+
 /// Leases the first free device, as a task that is next in line does.
-fn lease<'a>(
-    simctl: &'a Simctl<'a>,
-    locks: &DeviceLocks,
-    pool: &[PoolDevice],
-    task: &str,
-) -> Option<Lease<'a>> {
+fn lease(simctl: &Simctl, locks: &DeviceLocks, pool: &[PoolDevice], task: &str) -> Option<Lease> {
     let held = candidates(pool, "default")
         .into_iter()
         .find_map(|d| locks.try_hold(d, &holder(task)).unwrap())?;
@@ -120,12 +120,12 @@ fn plan_flags_a_pool_name_with_the_wrong_device_type() {
 
 #[test]
 fn sync_creates_only_missing_pool_devices() {
-    let runner = ReplayRunner::new(vec![
+    let runner = replay(vec![
         rec("simctl/list-runtimes.json"),
         rec("simctl/list-devices.json"),
         rec_for("simctl/create.json", "KrTest-Verify-2", "Krill-Verify-3"),
     ]);
-    let report = sync(&Simctl::new(&runner, None), &krill(3)).unwrap();
+    let report = sync(&Simctl::new(runner.clone(), None), &krill(3)).unwrap();
 
     assert_eq!(report.created, ["Krill-Verify-3"]);
     assert_eq!(report.existing.len(), 3);
@@ -149,13 +149,13 @@ fn sync_reports_a_failed_create_with_simctls_reason() {
     ]
     .map(String::from)
     .to_vec();
-    let runner = ReplayRunner::new(vec![
+    let runner = replay(vec![
         rec("simctl/list-runtimes.json"),
         rec("simctl/list-devices.json"),
         refused,
     ]);
 
-    let report = sync(&Simctl::new(&runner, None), &krill(3)).unwrap();
+    let report = sync(&Simctl::new(runner.clone(), None), &krill(3)).unwrap();
 
     assert!(report.created.is_empty());
     assert!(
@@ -167,11 +167,11 @@ fn sync_reports_a_failed_create_with_simctls_reason() {
 
 #[test]
 fn sync_never_touches_devices_outside_the_pool() {
-    let runner = ReplayRunner::new(vec![
+    let runner = replay(vec![
         rec("simctl/list-runtimes.json"),
         rec("simctl/list-devices.json"),
     ]);
-    sync(&Simctl::new(&runner, None), &krill(2)).unwrap();
+    sync(&Simctl::new(runner.clone(), None), &krill(2)).unwrap();
     assert_eq!(
         runner.calls(),
         [
@@ -186,7 +186,7 @@ fn a_lease_boots_the_first_free_device_and_shuts_it_down_on_release() {
     let dir = tempfile::tempdir().unwrap();
     let locks = DeviceLocks::new(dir.path());
     let pool = plan(&krill(2), &runtimes(), &devices()).unwrap();
-    let runner = ReplayRunner::new(vec![
+    let runner = replay(vec![
         rec_for(
             "simctl/shutdown-already-shutdown.json",
             RECORDED_UDID,
@@ -195,7 +195,7 @@ fn a_lease_boots_the_first_free_device_and_shuts_it_down_on_release() {
         rec_for("simctl/bootstatus.json", RECORDED_UDID, KRILL_1),
         rec_for("simctl/shutdown.json", RECORDED_UDID, KRILL_1),
     ]);
-    let simctl = Simctl::new(&runner, None);
+    let simctl = Simctl::new(runner.clone(), None);
 
     let lease = lease(&simctl, &locks, &pool, "ratings").unwrap();
     assert_eq!((lease.name(), lease.udid()), ("Krill-Verify-1", KRILL_1));
@@ -220,7 +220,7 @@ fn a_second_lease_gets_the_next_device_and_a_third_gets_none() {
     let dir = tempfile::tempdir().unwrap();
     let locks = DeviceLocks::new(dir.path());
     let pool = plan(&krill(2), &runtimes(), &devices()).unwrap();
-    let runner = ReplayRunner::new(vec![
+    let runner = replay(vec![
         rec_for(
             "simctl/shutdown-already-shutdown.json",
             RECORDED_UDID,
@@ -236,7 +236,7 @@ fn a_second_lease_gets_the_next_device_and_a_third_gets_none() {
         rec_for("simctl/shutdown.json", RECORDED_UDID, KRILL_1),
         rec_for("simctl/shutdown.json", RECORDED_UDID, KRILL_2),
     ]);
-    let simctl = Simctl::new(&runner, None);
+    let simctl = Simctl::new(runner.clone(), None);
     let a = lease(&simctl, &locks, &pool, "a").unwrap();
     let b = lease(&simctl, &locks, &pool, "b").unwrap();
     assert_eq!(b.name(), "Krill-Verify-2");
@@ -253,12 +253,12 @@ fn a_device_left_booted_by_a_crashed_holder_is_shut_down_before_reuse() {
     let locks = DeviceLocks::new(dir.path());
     let pool = plan(&krill(2), &runtimes(), &devices()).unwrap();
     // The previous holder died: its lock is gone, the device still runs.
-    let runner = ReplayRunner::new(vec![
+    let runner = replay(vec![
         rec_for("simctl/shutdown.json", RECORDED_UDID, KRILL_1),
         rec_for("simctl/bootstatus.json", RECORDED_UDID, KRILL_1),
         rec_for("simctl/shutdown.json", RECORDED_UDID, KRILL_1),
     ]);
-    let simctl = Simctl::new(&runner, None);
+    let simctl = Simctl::new(runner.clone(), None);
     let lease = lease(&simctl, &locks, &pool, "x").unwrap();
     let released = lease.release();
     released.shutdown.unwrap();
@@ -276,8 +276,8 @@ fn a_device_is_shut_down_and_freed_as_far_as_each_is_possible() {
     let boot = || rec_for("simctl/bootstatus.json", RECORDED_UDID, KRILL_1);
     let mut stuck = down();
     (stuck.status, stuck.stderr) = (Some(1), "cannot shut down".into());
-    let runner = ReplayRunner::new(vec![down(), boot(), stuck, down(), boot(), down()]);
-    let simctl = Simctl::new(&runner, None);
+    let runner = replay(vec![down(), boot(), stuck, down(), boot(), down()]);
+    let simctl = Simctl::new(runner.clone(), None);
 
     let released = lease(&simctl, &locks, &pool, "a").unwrap().release();
     assert!(released.shutdown.is_err() && released.freed.is_ok());
@@ -299,9 +299,9 @@ fn a_device_is_shut_down_and_freed_as_far_as_each_is_possible() {
 
 #[test]
 fn simctl_runs_with_the_projects_developer_dir() {
-    let runner = ReplayRunner::new(vec![]);
+    let runner = replay(vec![]);
     let simctl = Simctl::new(
-        &runner,
+        runner,
         Some(PathBuf::from(
             "/Applications/Xcode_26.6.app/Contents/Developer",
         )),

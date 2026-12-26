@@ -1,5 +1,5 @@
 #!/bin/bash
-# 提交前的检查。本机和 CI 都跑这一份：
+# 提交前的检查。没有开 CI，只在本机跑：
 #   scripts/check.sh                                  依次跑 fmt、clippy、test
 #   scripts/check.sh fmt | clippy | test              只跑一项
 #   scripts/check.sh test -p kr --test lock <用例名>  test 后面的参数原样交给 cargo test
@@ -16,7 +16,7 @@ case "${1-all} $#" in
 esac
 
 # 编译和测试能占满机器：先经已安装的 kr 拿一个 light 名额，拿到后 kr 再起一遍这个脚本。
-# 外层已经拿着 light 时，kr 不再排队，直接跑。没有 kr 的机器（CI）也直接跑。
+# 外层已经拿着 light 时，kr 不再排队，直接跑。没有 kr 的机器也直接跑。
 if [[ -z "${CHECK_SH_QUEUED:-}" ]]; then
     if command -v kr >/dev/null; then
         export CHECK_SH_QUEUED=1

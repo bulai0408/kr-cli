@@ -307,3 +307,62 @@ fn a_named_test_that_simply_failed_keeps_its_message() {
     let v = judge(&enumeration(&[A]), &first, &[]).with_every_test_required(&first);
     assert_eq!(v.summary(), [format!("{A}: {A} broke")]);
 }
+
+/// A run in which every selected test passed, as far as its results say.
+fn all_passed(exit: Option<i32>, timed_out: bool) -> Attempt {
+    Attempt {
+        exit,
+        timed_out,
+        ..attempt(0, vec![case(A, TestOutcome::Passed)])
+    }
+}
+
+#[test]
+fn a_run_that_did_not_exit_properly_is_no_pass_whatever_its_results_say() {
+    for (exit, timed_out, why) in [
+        (None, false, "xcodebuild did not exit"),
+        (Some(137), false, "signal 9 ended xcodebuild"),
+        (
+            Some(1),
+            false,
+            "xcodebuild exited 1 although no test failed",
+        ),
+        // Once is enough.
+        (None, true, "timed out"),
+        (Some(143), true, "timed out"),
+        (Some(0), true, "timed out"),
+    ] {
+        let v = judge(&enumeration(&[A]), &all_passed(exit, timed_out), &[]);
+        assert!(!v.passed(), "{exit:?}");
+        assert_eq!(v.reasons, [why], "{exit:?}");
+    }
+    // A signal is told although a test failed too: the rest may not have run.
+    let killed = attempt(137, vec![case(A, TestOutcome::Failed)]);
+    let v = judge(&enumeration(&[A]), &killed, &[None]);
+    assert_eq!(v.reasons, ["signal 9 ended xcodebuild"]);
+}
+
+#[test]
+fn a_rerun_counts_as_a_pass_only_if_it_exited_properly() {
+    let first = attempt(65, vec![case(A, TestOutcome::Failed)]);
+    let changed = Attempt {
+        products_changed: Some("App was written again".into()),
+        ..all_passed(Some(0), false)
+    };
+    for (rerun, why) in [
+        (all_passed(None, false), "xcodebuild did not exit"),
+        (all_passed(Some(137), false), "signal 9 ended xcodebuild"),
+        (
+            all_passed(Some(65), false),
+            "xcodebuild exited 65 although no test failed",
+        ),
+        (all_passed(Some(0), true), "timed out"),
+        (changed, "App was written again"),
+    ] {
+        let v = judge(&enumeration(&[A]), &first, &[Some(rerun)]);
+        assert!(!v.passed(), "{why}");
+        assert_eq!((v.count(Final::Flaky), v.count(Final::Failed)), (0, 1));
+        let reason = format!("{A} passed when run again, but {why}");
+        assert_eq!(v.reasons, [reason]);
+    }
+}

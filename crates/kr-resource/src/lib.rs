@@ -52,7 +52,7 @@
 pub mod hold;
 mod step;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
@@ -404,7 +404,7 @@ impl Pool {
         capacity: u32,
         thing: &str,
         coming: &[String],
-        is_free: impl Fn(&str) -> bool,
+        is_free: impl Fn(&str) -> Free,
     ) -> Result<bool> {
         // As in `claimants`: a ticket can move meanwhile.
         let status = self.status(res, capacity)?;
@@ -415,8 +415,8 @@ impl Pool {
         let waiters: Vec<&Holder> = waiters.iter().map(|w| &w.holder).collect();
         let wanted = waiters.iter().filter_map(|w| w.wants.as_ref());
         let wanted = wanted.flat_map(|w| &w.any_of).map(String::as_str);
-        let free = wanted.filter(|t| *t != thing && is_free(t));
-        let free: BTreeSet<&str> = free.chain(coming.iter().map(String::as_str)).collect();
+        let mut free = to_be_had(wanted.filter(|t| *t != thing), is_free);
+        free.extend(coming.iter().map(|t| (t.as_str(), Free::Yes)));
         // Those that are coming still count as held.
         let slots = (capacity as usize + coming.len()).saturating_sub(status.holders.len());
         Ok(would_help(&waiters, slots, &free, thing))
@@ -505,10 +505,27 @@ fn live_waiters(paths: Vec<PathBuf>) -> Result<Vec<Waiter>> {
     Ok(waiters)
 }
 
+/// Whether a thing that waiters want besides a slot can be had now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Free {
+    Yes,
+    /// Yes, but only for whoever finds nothing better: there is something wrong with it.
+    LastChoice,
+    No,
+}
+
+fn to_be_had<'t>(
+    things: impl Iterator<Item = &'t str>,
+    is_free: impl Fn(&str) -> Free,
+) -> BTreeMap<&'t str, Free> {
+    let things = things.map(|t| (t, is_free(t)));
+    things.filter(|(_, free)| *free != Free::No).collect()
+}
+
 /// Gives each waiter, first come first served, one of the `free` things it wants. A
-/// waiter with a choice leaves the things alone that a later waiter needs and can get
-/// nowhere else.
-fn assign(wants: &[&[String]], free: &BTreeSet<&str>) -> Vec<Option<String>> {
+/// waiter with a choice leaves the last choices alone, and then the things that a later
+/// waiter needs and can get nowhere else.
+fn assign(wants: &[&[String]], free: &BTreeMap<&str, Free>) -> Vec<Option<String>> {
     let mut given = BTreeSet::new();
     let mut out = Vec::new();
     for (i, any_of) in wants.iter().enumerate() {
@@ -521,8 +538,8 @@ fn assign(wants: &[&[String]], free: &BTreeSet<&str>) -> Vec<Option<String>> {
         let pick = any_of
             .iter()
             .map(String::as_str)
-            .filter(|t| free.contains(t) && !given.contains(t))
-            .min_by_key(|t| only_choice_later(t));
+            .filter(|t| free.contains_key(t) && !given.contains(t))
+            .min_by_key(|t| (free[t], only_choice_later(t)));
         given.extend(pick);
         out.push(pick.map(str::to_owned));
     }
@@ -531,19 +548,19 @@ fn assign(wants: &[&[String]], free: &BTreeSet<&str>) -> Vec<Option<String>> {
 
 /// Whether one more slot together with `thing` would let one more of the `waiters`, in queue
 /// order, go on than the `slots` and the `free` things do.
-fn would_help(waiters: &[&Holder], slots: usize, free: &BTreeSet<&str>, thing: &str) -> bool {
+fn would_help(waiters: &[&Holder], slots: usize, free: &BTreeMap<&str, Free>, thing: &str) -> bool {
     let wants: Vec<&[String]> = waiters
         .iter()
         .map(|w| w.wants.as_ref().map_or(&[][..], |w| w.any_of.as_slice()))
         .collect();
-    let go_on = |slots: usize, free: &BTreeSet<&str>| {
+    let go_on = |slots: usize, free: &BTreeMap<&str, Free>| {
         let given = assign(&wants, free);
         let ready = waiters.iter().zip(&given);
         let ready = ready.filter(|(w, given)| w.wants.is_none() || given.is_some());
         ready.count().min(slots)
     };
     let mut more = free.clone();
-    more.insert(thing);
+    more.insert(thing, Free::Yes);
     go_on(slots + 1, &more) > go_on(slots, free)
 }
 
@@ -865,13 +882,13 @@ impl Ticket {
 
     /// Which of the things this waiter wants it may take now, if any: a free one that no
     /// earlier waiter claims.
-    pub fn pick(&self, is_free: impl Fn(&str) -> bool) -> Result<Option<String>> {
+    pub fn pick(&self, is_free: impl Fn(&str) -> Free) -> Result<Option<String>> {
         self.touch()?;
         Ok(self.claims(is_free)?.0)
     }
 
     /// Whether it is this waiter's turn for a slot together with something it wants.
-    pub fn turn(&self, capacity: u32, is_free: impl Fn(&str) -> bool) -> Result<Turn> {
+    pub fn turn(&self, capacity: u32, is_free: impl Fn(&str) -> Free) -> Result<Turn> {
         self.touch()?;
         let (position, free) = self.position_and_free(capacity)?;
         if position >= free {
@@ -888,7 +905,7 @@ impl Ticket {
 
     /// What this waiter may take, and how many earlier waiters in `aside` may take
     /// something too.
-    fn claims(&self, is_free: impl Fn(&str) -> bool) -> Result<(Option<String>, usize)> {
+    fn claims(&self, is_free: impl Fn(&str) -> Free) -> Result<(Option<String>, usize)> {
         let mut claimants = self.pool.claimants(self.resource)?;
         let Some(me) = claimants.iter().position(|w| w.path == self.path) else {
             return Ok((None, 0));
@@ -904,7 +921,7 @@ impl Ticket {
             .flat_map(|w| w.iter())
             .map(String::as_str)
             .collect();
-        let free = wanted.into_iter().filter(|t| is_free(t)).collect();
+        let free = to_be_had(wanted.into_iter(), is_free);
         let mut given = assign(&wants, &free);
         given.truncate(me + 1);
         claimants.truncate(me);
@@ -1031,7 +1048,12 @@ mod tests {
         let given = |wants: &[&str], free: &str| {
             let wants: Vec<Vec<String>> = wants.iter().map(|w| list(w)).collect();
             let wants: Vec<&[String]> = wants.iter().map(Vec::as_slice).collect();
-            let free = free.split_whitespace().collect();
+            // "a?" is the last choice.
+            let free = free.split_whitespace().map(|t| match t.strip_suffix('?') {
+                Some(t) => (t, Free::LastChoice),
+                None => (t, Free::Yes),
+            });
+            let free = free.collect();
             assign(&wants, &free)
                 .into_iter()
                 .map(|given| given.unwrap_or_else(|| "-".to_owned()))
@@ -1047,6 +1069,10 @@ mod tests {
         assert_eq!(given(&["a b", "a"], "a"), "a -");
         // Nobody holds back what the earlier waiter cannot use.
         assert_eq!(given(&["x", "a b"], "a"), "- a");
+        // The last choice is for whoever finds nothing else, also if somebody later has to wait.
+        assert_eq!(given(&["a b", "a b"], "a? b"), "b a");
+        assert_eq!(given(&["a b", "b"], "a? b"), "b -");
+        assert_eq!(given(&["a b", "a"], "a?"), "a -");
     }
 
     #[test]
@@ -1071,7 +1097,12 @@ mod tests {
         let wanted = |waiters: &[&[&str]], slots: usize, free: &[&str]| {
             let waiters: Vec<Holder> = waiters.iter().map(|w| waiter(w)).collect();
             let waiters: Vec<&Holder> = waiters.iter().collect();
-            would_help(&waiters, slots, &free.iter().copied().collect(), "a")
+            would_help(
+                &waiters,
+                slots,
+                &free.iter().map(|t| (*t, Free::Yes)).collect(),
+                "a",
+            )
         };
         assert!(!wanted(&[], 0, &[]), "nobody waits");
         // Just a slot.

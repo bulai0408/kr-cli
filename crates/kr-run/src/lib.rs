@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 /// One `test-without-building` run and what it left behind.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Attempt {
+    /// 128 + signal number if a signal ended it. `None` if it could not be ended.
     pub exit: Option<i32>,
     pub timed_out: bool,
     /// Test cases from the result bundle; `None` if it is missing or unreadable.
@@ -30,6 +31,27 @@ pub struct Attempt {
     /// the ones the run started with: nobody can say which of them it ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub products_changed: Option<String>,
+}
+
+impl Attempt {
+    /// Why this run says nothing, whatever its results are.
+    pub fn problem(&self) -> Option<String> {
+        let changed = self.products_changed.clone();
+        let timed_out = || self.timed_out.then(|| "timed out".to_owned());
+        changed.or_else(timed_out).or_else(|| self.exit_problem())
+    }
+
+    /// `xcodebuild` exits 0 if all tests passed and with another code if one did not.
+    fn exit_problem(&self) -> Option<String> {
+        let has_failed = |t: &TestCase| t.outcome == TestOutcome::Failed;
+        match self.exit {
+            Some(0) => None,
+            None => Some("xcodebuild did not exit".to_owned()),
+            Some(code @ 129..) => Some(format!("signal {} ended xcodebuild", code - 128)),
+            Some(_) if self.results.iter().flatten().any(has_failed) => None,
+            Some(code) => Some(format!("xcodebuild exited {code} although no test failed")),
+        }
+    }
 }
 
 /// The four results a test can end with.
@@ -184,15 +206,8 @@ pub fn judge(enumeration: &Enumeration, first: &Attempt, reruns: &[Option<Attemp
             extra.join(", ")
         ));
     }
-    let failed_first = results
-        .iter()
-        .filter(|t| t.outcome == TestOutcome::Failed)
-        .count();
-    if failed_first == 0 && !first.timed_out && first.exit.is_some_and(|c| c != 0) {
-        v.reasons.push(format!(
-            "xcodebuild exited {} although no test failed",
-            first.exit.unwrap_or_default()
-        ));
+    if !first.timed_out {
+        v.reasons.extend(first.exit_problem());
     }
 
     let mut rerun_index = 0;
@@ -208,7 +223,15 @@ pub fn judge(enumeration: &Enumeration, first: &Attempt, reruns: &[Option<Attemp
                     .and_then(|r| r.iter().find(|c| c.id == t.id));
                 match again {
                     Some(c) if matches!(c.outcome, TestOutcome::Passed | TestOutcome::Other) => {
-                        (Final::Flaky, t.failure.clone())
+                        match rerun.and_then(Attempt::problem) {
+                            None => (Final::Flaky, t.failure.clone()),
+                            Some(why) => {
+                                let id = &t.id;
+                                v.reasons
+                                    .push(format!("{id} passed when run again, but {why}"));
+                                (Final::Failed, t.failure.clone())
+                            }
+                        }
                     }
                     Some(c) => (
                         Final::Failed,

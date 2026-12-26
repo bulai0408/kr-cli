@@ -1,14 +1,12 @@
 use std::os::unix::process::ExitStatusExt;
 use std::process::{ExitCode, ExitStatus};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use clap::Args;
 use jiff::Timestamp;
 use kr_events::{Event, EventKind, RunId};
-use kr_process::{Lock, Look, Machine, OwnChild, System};
+use kr_process::{Lock, Look, Machine, OwnChild, System, Uncollected};
 use kr_resource::hold::{self as tree, Limits, Progress};
 use kr_resource::{Resource, Slot};
 use serde_json::json;
@@ -101,9 +99,7 @@ pub fn run(ctx: &Ctx, args: LockArgs) -> Result<ExitCode> {
             // slot that this command uses.
             let command = &args.command;
             let ended = run_command(command, None, &[], &held, &env, Limits::default())?;
-            if !ended.left.is_empty() {
-                bail!("processes {:?} are still there after SIGKILL", ended.left);
-            }
+            ended.collected?;
             return Ok(exit_code(ended.code));
         }
         log.append(&Event::now(
@@ -172,8 +168,8 @@ pub(crate) struct Finished {
     /// if kr took the slot back.
     pub code: i32,
     pub reclaimed: Option<Reclaim>,
-    /// Its processes that outlived SIGKILL. The locks it was started with stay held.
-    pub left: Vec<u32>,
+    /// If not, the locks it was started with stay held.
+    pub collected: Result<(), Uncollected>,
 }
 
 /// How often kr samples the command's process tree.
@@ -205,10 +201,10 @@ impl Recording {
     }
 }
 
-/// Runs the command in its own process group and returns how it ended. SIGINT, SIGTERM
-/// and SIGHUP sent to kr are passed on to all of it. Every second kr samples the
-/// command's process tree; past a limit it asks the tree to stop (ADR 0030). Whatever is
-/// left [`kr_process::grace`] after either gets SIGKILL. With a slot, the limits and the last
+/// Runs the command in its own process group and returns how it ended. A stop signal to kr is
+/// passed on to all of it, and a second one means SIGKILL ([`OwnChild`]). Every second kr
+/// samples the command's process tree; past a limit it asks the tree to stop (ADR 0030).
+/// Whatever is left [`kr_process::grace`] after either gets SIGKILL. With a slot, the limits and the last
 /// progress go into the slot record, for `kr queue`. Once the command runs, nothing but its
 /// end makes this return, and `locks` are not given back before (ADR 0036).
 pub(crate) fn run_command(
@@ -222,7 +218,8 @@ pub(crate) fn run_command(
     run_command_on(&Machine, command, slot, locks, held, extra_env, limits)
 }
 
-fn run_command_on(
+/// [`run_command`] on a `system` that is [`Machine`], but for tests.
+pub(crate) fn run_command_on(
     system: &'static (dyn System + Sync),
     command: &[String],
     mut slot: Option<&mut Slot>,
@@ -235,18 +232,10 @@ fn run_command_on(
         return Ok(Finished {
             code: 128 + signal,
             reclaimed: None,
-            left: Vec::new(),
+            collected: Ok(()),
         });
     }
     let (program, args) = command.split_first().context("missing command")?;
-    let pending = Arc::new(AtomicUsize::new(0));
-    for signal in [
-        signal_hook::consts::SIGINT,
-        signal_hook::consts::SIGTERM,
-        signal_hook::consts::SIGHUP,
-    ] {
-        signal_hook::flag::register_usize(signal, Arc::clone(&pending), signal as usize)?;
-    }
     // Before the command runs, so that whoever sees the command knows its limits.
     if let Some(slot) = slot.as_deref_mut() {
         slot.set_limits(limits)?;
@@ -261,9 +250,9 @@ fn run_command_on(
     #[cfg(test)]
     tests::started();
     // Record the command's process group right away, so the slot counts as held
-    // ("orphan") if kr dies. The signal handlers above keep SIGINT/TERM/HUP from
-    // killing kr in between; only a SIGKILL during the microseconds between spawn and
-    // this write, or a write that fails, leaves the command unrecorded.
+    // ("orphan") if kr dies. Stop signals no longer kill kr; only a SIGKILL during the
+    // microseconds between spawn and this write, or a write that fails, leaves the command
+    // unrecorded.
     let mut recording = Recording::default();
     let started = match slot.as_deref_mut() {
         Some(slot) => {
@@ -276,13 +265,13 @@ fn run_command_on(
     let mut sampled = Instant::now();
     let mut recorded: Option<Instant> = None;
     let mut dirty = false;
-    let mut stopping = false;
     let mut reclaimed = None;
     loop {
         // Fails only when the command is gone and something else collected it. Nothing in kr
         // does; on Linux the system does if kr was started with SIGCHLD ignored.
         let look = child.look()?;
         if let Look::Over(ended) = look {
+            let collected = ended.collected();
             let code = |status: ExitStatus| {
                 let signal = || 128 + status.signal().unwrap_or(0);
                 status.code().unwrap_or_else(signal)
@@ -291,17 +280,14 @@ fn run_command_on(
             return Ok(Finished {
                 code: reclaimed.map_or(code, |_| hold::EXIT_RECLAIMED),
                 reclaimed,
-                left: ended.left,
+                collected,
             });
-        }
-        let signal = pending.swap(0, Ordering::SeqCst);
-        if signal != 0 {
-            child.stop(signal as i32)?;
-            stopping = true;
         }
         // If it exited, what it left may still be over a limit.
         let exited = look == Look::Exited;
-        if !stopping && (exited || progress.is_none() || sampled.elapsed() >= SAMPLE_EVERY) {
+        if look != Look::Stopping
+            && (exited || progress.is_none() || sampled.elapsed() >= SAMPLE_EVERY)
+        {
             sampled = Instant::now();
             let mut moving = false;
             if let Some(sample) = child.sample() {
@@ -310,7 +296,6 @@ fn run_command_on(
                 moving = progress.as_ref() != Some(&next);
                 dirty |= moving;
                 if let Some(over) = tree::check(&limits, started, &next, now) {
-                    stopping = true;
                     let processes = next.sample.pids.len();
                     reclaimed = child
                         .stop(libc::SIGTERM)?
@@ -335,7 +320,7 @@ fn run_command_on(
                 dirty = false;
             }
         }
-        if exited && !stopping {
+        if exited {
             child.leave()?;
             continue;
         }
@@ -490,7 +475,7 @@ mod tests {
         let system = &kr_process::OneStays;
         let ended = run_command_on(system, &command, slot, &locks, &[], &[], limits).unwrap();
         assert_eq!(ended.code, hold::EXIT_RECLAIMED);
-        assert_eq!(ended.left.len(), 1);
+        assert_eq!(ended.collected.as_ref().unwrap_err().left.len(), 1);
 
         assert!(slots::check_still_waiting(RES, 1, None).is_ok());
         let end = End::of(&Ok(ended));

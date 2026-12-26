@@ -24,7 +24,7 @@ device_type = "iPhone 16 Pro"
     .unwrap()
 }
 
-fn state_of(simctl: &Simctl<'_>, udid: &str) -> String {
+fn state_of(simctl: &Simctl, udid: &str) -> String {
     let devices = simctl.devices().unwrap();
     devices
         .devices
@@ -40,7 +40,7 @@ struct Cleanup;
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        let simctl = Simctl::new(&RealRunner, None);
+        let simctl = Simctl::new(std::sync::Arc::new(RealRunner), None);
         if let Ok(devices) = simctl.devices() {
             for d in devices.devices.values().flatten() {
                 if d.name.starts_with("KrIntegration-Verify-") {
@@ -62,7 +62,7 @@ fn real_pool_sync_lease_and_release() {
         return;
     }
     let _cleanup = Cleanup;
-    let simctl = Simctl::new(&RealRunner, None);
+    let simctl = Simctl::new(std::sync::Arc::new(RealRunner), None);
     let project = project();
 
     let report = sync(&simctl, &project).unwrap();

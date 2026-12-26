@@ -304,6 +304,87 @@ fn an_unknown_gate_lists_the_gates() {
     assert_eq!(code, Some(1));
 }
 
+/// What `kr run` says of a part whose results are fine, and what `kr rejudge` says of the same
+/// bundle later, when all it has is what is on the disk.
+fn judged_now_and_later(
+    end: impl Fn(&mut Recording),
+    meanwhile: impl Fn(&Path),
+) -> (bool, serde_json::Value) {
+    let recs = edited("SettingsUITests/testLaunchesTwice", |r| {
+        if r.args.iter().any(|a| a.ends_with("settings/run.xcresult")) && r.program == "xcodebuild"
+        {
+            end(r);
+        }
+    });
+    let s = Sample::new();
+    let (code, _) = s.kr(&recs, &["run", "settings"]);
+    let results = s.home.path().join("repo/build/kr/results/settings");
+    std::fs::create_dir(results.join("run.xcresult")).unwrap();
+    meanwhile(&results.join("run.status.json"));
+    let is_results = |r: &&Recording| r.args.iter().any(|a| a == "xcresulttool");
+    let mut read = recs.iter().filter(is_results).find(|r| {
+        let mut args = r.args.iter();
+        args.any(|a| a.ends_with("settings/run.xcresult"))
+    });
+    let mut read = read.take().unwrap().clone();
+    for a in read.args.iter_mut().filter(|a| a.ends_with(".xcresult")) {
+        *a = "bundle.xcresult".into();
+    }
+    let dir = results.display().to_string();
+    let (rejudged, out) = s.kr(&[read], &["--json", "rejudge", "--evidence", &dir]);
+    assert_eq!(rejudged, Some(0), "{out}");
+    let cache = s.state().join("rejudge/evidence");
+    let file = std::fs::read_dir(cache).unwrap().next().unwrap().unwrap();
+    let evidence = std::fs::read(file.path()).unwrap();
+    let evidence: serde_json::Value = serde_json::from_slice(&evidence).unwrap();
+    (code == Some(0), evidence["verdict"].clone())
+}
+
+#[test]
+fn a_bundle_is_judged_later_as_it_was_when_its_run_ended() {
+    let untouched = |_: &Path| {};
+    for (status, timed_out, why) in [
+        (Some(0), false, None),
+        (None, false, Some("xcodebuild did not exit")),
+        (Some(137), false, Some("signal 9 ended xcodebuild")),
+        (Some(143), true, Some("timed out")),
+    ] {
+        let end = |r: &mut Recording| (r.status, r.timed_out) = (status, timed_out);
+        let (passed, later) = judged_now_and_later(end, untouched);
+        assert_eq!(passed, why.is_none(), "{status:?}");
+        let why: Vec<&str> = why.into_iter().collect();
+        assert_eq!(later["reasons"], serde_json::json!(why), "{status:?}");
+    }
+    // kr was killed before it could say how that ended, or while it did.
+    let started = |file: &Path| std::fs::write(file, r#"{"exit":nu"#).unwrap();
+    let (passed, later) = judged_now_and_later(|_| {}, started);
+    assert!(passed);
+    assert_eq!(later["reasons"][0], "xcodebuild did not exit");
+    // Only without the file is it a bundle from before kr wrote one, of which nothing is known.
+    let old = |file: &Path| std::fs::remove_file(file).unwrap();
+    let (_, later) = judged_now_and_later(|r| r.status = None, old);
+    assert_eq!(later["reasons"], serde_json::json!([]));
+}
+
+#[test]
+fn a_run_that_was_never_finished_has_said_so_from_the_start() {
+    // As when kr is killed while the tests run: a crash of kr there is the same to the file.
+    let recs = edited("SettingsUITests/testLaunchesTwice", |r| {
+        r.panics = r.program == "xcodebuild"
+            && r.args.iter().any(|a| a.ends_with("settings/run.xcresult"));
+    });
+    let s = Sample::new();
+    let (code, _) = s.kr(&recs, &["run", "settings"]);
+    assert_ne!(code, Some(0));
+    let status = s
+        .home
+        .path()
+        .join("repo/build/kr/results/settings/run.status.json");
+    let status: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(status).unwrap()).unwrap();
+    assert!(status["exit"].is_null(), "{status}");
+}
+
 /// The recorded sysctl answer with a 1-minute load of `load`.
 fn sysctl_with_load(load: f64) -> Recording {
     let mut r =
@@ -457,12 +538,12 @@ fn a_timeout_with_successful_solo_reruns_still_reruns_the_whole_item() {
         if r.program == "xcodebuild" && r.args.iter().any(|a| a.ends_with("broken/run.xcresult")) {
             r.timed_out = true;
         }
-        if r.program == "xcrun"
-            && r.args
-                .iter()
-                .any(|a| a.ends_with("broken/rerun-1.xcresult"))
+        if r.args
+            .iter()
+            .any(|a| a.ends_with("broken/rerun-1.xcresult"))
         {
             r.stdout = r.stdout.replace("\"Failed\"", "\"Passed\"");
+            r.status = Some(0);
         }
         r
     }));

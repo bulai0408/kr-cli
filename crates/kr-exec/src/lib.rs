@@ -3,6 +3,8 @@
 //! Production code takes a `&dyn Runner`; tests pass a [`ReplayRunner`] loaded with
 //! real outputs recorded from xcodebuild, simctl and friends.
 
+mod pipes;
+
 use std::collections::VecDeque;
 use std::fmt;
 use std::fs::File;
@@ -10,13 +12,16 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+pub use kr_process::stop::{catch as catch_stop_signals, signal as stop_signal};
 use kr_process::{Lock, Look, Machine, OneStays, OwnChild, System, grace};
 use serde::{Deserialize, Serialize};
+
+use crate::pipes::Pipes;
 
 /// An external command to run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,12 +30,13 @@ pub struct Command {
     pub args: Vec<String>,
     pub cwd: Option<PathBuf>,
     pub env: Vec<(String, String)>,
-    /// Hard limit for [`Runner::run_logged`]: the command is ended after it.
+    /// The command is ended after it. [`Runner::run`] has one of its own, [`RUN_LIMIT`], if
+    /// there is none here.
     pub timeout: Option<Duration>,
-    /// Cleanup must run even after kr received a stop signal.
+    /// It must run even after kr received a stop signal, which does not end it either.
     pub cleanup: bool,
-    /// What [`Runner::run_logged`] uses: the slots and devices that are not given back before
-    /// the command is collected (ADR 0036).
+    /// What it uses: the slots and devices that are not given back before it is collected
+    /// (ADR 0036).
     pub locks: Vec<Lock>,
 }
 
@@ -95,62 +101,18 @@ impl fmt::Display for Command {
 /// What a finished command produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Output {
-    /// Exit code; `None` when the process was killed by a signal.
+    /// Exit code, or 128 + signal number if it was killed. `None` if it could not be ended.
     pub status: Option<i32>,
     /// For [`Runner::run_logged`] on a real process: the tail of the combined log.
     pub stdout: String,
     pub stderr: String,
-    /// The command ran past its timeout and was killed.
+    /// The command ran past its timeout and was ended, whatever its exit code is then.
     pub timed_out: bool,
 }
 
 impl Output {
     pub fn success(&self) -> bool {
-        self.status == Some(0)
-    }
-}
-
-/// The first stop signal (SIGINT, SIGTERM, SIGHUP) kr received; 0 if none.
-static STOP: AtomicUsize = AtomicUsize::new(0);
-static CATCH: Once = Once::new();
-
-/// From now on, SIGINT, SIGTERM and SIGHUP no longer kill kr: they are recorded, passed
-/// on to the command that is running, and every later logged command fails at once
-/// instead of starting. Callers check [`stop_signal`] to wind down. Idempotent.
-pub fn catch_stop_signals() -> Result<()> {
-    let mut result = Ok(());
-    CATCH.call_once(|| {
-        for signal in [
-            signal_hook::consts::SIGINT,
-            signal_hook::consts::SIGTERM,
-            signal_hook::consts::SIGHUP,
-        ] {
-            // SAFETY: the action only does an atomic compare-and-swap, which is
-            // async-signal-safe.
-            let registered = unsafe {
-                signal_hook::low_level::register(signal, move || {
-                    let _ = STOP.compare_exchange(
-                        0,
-                        signal as usize,
-                        Ordering::SeqCst,
-                        Ordering::SeqCst,
-                    );
-                })
-            };
-            if let Err(e) = registered {
-                result = Err(e.into());
-                return;
-            }
-        }
-    });
-    result
-}
-
-/// The stop signal kr received, if any (see [`catch_stop_signals`]).
-pub fn stop_signal() -> Option<i32> {
-    match STOP.load(Ordering::SeqCst) {
-        0 => None,
-        signal => i32::try_from(signal).ok(),
+        self.status == Some(0) && !self.timed_out
     }
 }
 
@@ -170,8 +132,17 @@ pub const TAIL_BYTES: u64 = 64 * 1024;
 /// How long a background service has: it does not need more, and several end one by one.
 const SERVICE_GRACE: Duration = Duration::from_secs(5);
 
+/// How long a command may take that only reads something and has no timeout of its own.
+pub const RUN_LIMIT: Duration = Duration::from_secs(5 * 60);
+
 /// Runs external commands. Every call to an external tool goes through this trait.
+///
+/// Every command leads a process group of its own, so that a timeout or a stop signal (see
+/// [`catch_stop_signals`]) reaches all it started. A stop signal to kr is passed on, and the
+/// call fails once the command is collected; after one, commands fail instead of starting. Only
+/// those for [`Command::cleanup`] go on (ADR 0036).
 pub trait Runner: Send + Sync {
+    /// Runs a command that prints what kr wants to know, all of which is kept in memory.
     fn run(&self, cmd: &Command) -> Result<Output>;
 
     /// Starts an owned background process group, streaming its output to `log`.
@@ -207,16 +178,8 @@ impl Background for Service {
     }
 
     fn stop(&mut self) -> Result<()> {
-        let ended = self.0.end()?;
-        if !ended.left.is_empty() {
-            bail!("{}", still_there(&ended.left));
-        }
-        Ok(())
+        Ok(self.0.end()?.collected()?)
     }
-}
-
-fn still_there(left: &[u32]) -> String {
-    format!("processes {left:?} are still there after SIGKILL")
 }
 
 struct ReplayedBackground {
@@ -259,107 +222,127 @@ pub struct RealRunner;
 
 impl Runner for RealRunner {
     fn start(&self, cmd: &Command, log: &Path) -> Result<Box<dyn Background>> {
-        catch_stop_signals()?;
-        if let Some(signal) = stop_signal() {
-            return Err(interrupted_err(cmd, signal, Some(log)));
-        }
-        let child = spawn_logged(&Machine, cmd, log, SERVICE_GRACE)?;
-        Ok(Box::new(Service(child)))
+        may_start(cmd)?;
+        // Its user ends it, after whatever needs it.
+        let service = spawn_logged(cmd, log, SERVICE_GRACE)?.outlasting_stop_signals();
+        Ok(Box::new(Service(service)))
     }
 
-    /// Never signals what it starts: neither here nor in the standard library's `output()`,
-    /// whose failures only wait too. It does not see stop signals or `cmd.timeout`.
     fn run(&self, cmd: &Command) -> Result<Output> {
-        let mut command = std::process::Command::new(&cmd.program);
-        command.args(&cmd.args).envs(cmd.env.iter().cloned());
-        if let Some(dir) = &cmd.cwd {
-            command.current_dir(dir);
+        may_start(cmd)?;
+        let (mut pipes, out, err) = Pipes::new()?;
+        let child = spawn(cmd, out, err, grace_of(cmd))?;
+        let limit = cmd.timeout.unwrap_or(RUN_LIMIT);
+        let ended = watch(child, cmd, Some(limit), None, |most| Ok(pipes.read(most)?))?;
+        let [stdout, mut stderr] = pipes.finish()?;
+        if ended.timed_out {
+            // The last line is what callers show.
+            stderr.push_str(&format!("\ntimed out after {}s", limit.as_secs()));
         }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "kr never signals this one. Until step 3 of ADR 0036, when it goes through OwnChild too: a group of its own needs a kr that passes stop signals on"
-        )]
-        let out = command
-            .output()
-            .with_context(|| format!("failed to start `{cmd}`"))?;
         Ok(Output {
-            status: out.status.code(),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-            timed_out: false,
+            stdout,
+            stderr,
+            ..ended
         })
     }
 
-    /// The command leads its own process group, so a timeout or a forwarded signal
-    /// reaches everything it started. A stop signal sent to kr (see
-    /// [`catch_stop_signals`]) is passed on, and the call returns an error once the
-    /// command is collected; after one, logged commands no longer start.
     fn run_logged(&self, cmd: &Command, log: &Path) -> Result<Output> {
-        catch_stop_signals()?;
-        if let Some(signal) = stop_signal().filter(|_| !cmd.cleanup) {
-            return Err(interrupted_err(cmd, signal, None));
-        }
-        // Cleanup has had all its time when it gets to its timeout.
-        let grace = if cmd.cleanup { Duration::ZERO } else { grace() };
-        let child = spawn_logged(&Machine, cmd, log, grace)?;
-        watch(child, cmd, log)
+        may_start(cmd)?;
+        let child = spawn_logged(cmd, log, grace_of(cmd))?;
+        let ended = watch(child, cmd, cmd.timeout, Some(log), |most| {
+            std::thread::sleep(most);
+            Ok(false)
+        })?;
+        Ok(Output {
+            stdout: tail(log)?,
+            ..ended
+        })
     }
 }
 
-fn spawn_logged(
-    system: &'static (dyn System + Sync),
-    cmd: &Command,
-    log: &Path,
-    grace: Duration,
-) -> Result<OwnChild> {
+/// Fails after a stop signal, unless it is for cleanup.
+fn may_start(cmd: &Command) -> Result<()> {
+    match stop_signal().filter(|_| !cmd.cleanup) {
+        Some(signal) => Err(interrupted_err(cmd, signal, None)),
+        None => Ok(()),
+    }
+}
+
+/// Cleanup has had all its time when it gets to its timeout.
+fn grace_of(cmd: &Command) -> Duration {
+    match cmd.cleanup {
+        true => Duration::ZERO,
+        false => grace(),
+    }
+}
+
+fn spawn_logged(cmd: &Command, log: &Path, grace: Duration) -> Result<OwnChild> {
     if let Some(dir) = log.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let file = File::create(log).with_context(|| format!("failed to create {}", log.display()))?;
+    spawn(cmd, file.try_clone()?.into(), file.into(), grace)
+}
+
+fn spawn(cmd: &Command, out: Stdio, err: Stdio, grace: Duration) -> Result<OwnChild> {
     let mut command = std::process::Command::new(&cmd.program);
     command
         .args(&cmd.args)
         .envs(cmd.env.iter().cloned())
         .stdin(Stdio::null())
-        .stdout(file.try_clone()?)
-        .stderr(file);
+        .stdout(out)
+        .stderr(err);
     if let Some(dir) = &cmd.cwd {
         command.current_dir(dir);
     }
-    OwnChild::spawn(system, &mut command, &cmd.locks, grace)
-        .with_context(|| format!("failed to start `{cmd}`"))
+    let child = OwnChild::spawn(&Machine, &mut command, &cmd.locks, grace)
+        .with_context(|| format!("failed to start `{cmd}`"))?;
+    Ok(match cmd.cleanup {
+        true => child.outlasting_stop_signals(),
+        false => child,
+    })
 }
 
-/// Waits until the command is over: by itself, at its timeout, or after a stop signal.
-fn watch(mut child: OwnChild, cmd: &Command, log: &Path) -> Result<Output> {
-    let deadline = cmd.timeout.map(|t| Instant::now() + t);
+/// Waits until the command is over: by itself, after `limit`, or after a stop signal, which is an
+/// error. `pause` waits for at most as long as it is told, and says whether something happened.
+/// The output is still to be filled in.
+fn watch(
+    mut child: OwnChild,
+    cmd: &Command,
+    limit: Option<Duration>,
+    log: Option<&Path>,
+    mut pause: impl FnMut(Duration) -> Result<bool>,
+) -> Result<Output> {
+    const SHORTEST: Duration = Duration::from_millis(1);
+    const LONGEST: Duration = Duration::from_millis(50);
+    let started = Instant::now();
     let mut timed_out = false;
-    let mut interrupted = None;
+    let mut most = SHORTEST;
     let ended = loop {
-        let exited = match child.look()? {
+        match child.look()? {
             Look::Over(ended) => break ended,
-            look => look == Look::Exited,
+            Look::Stopping => {}
+            // Also if it exited: what it left may still be over the limit.
+            Look::Runs | Look::Exited if limit.is_some_and(|l| started.elapsed() >= l) => {
+                timed_out = child.stop(libc::SIGTERM)?;
+            }
+            Look::Exited => {
+                child.leave()?;
+                continue;
+            }
+            Look::Runs => {}
+        }
+        most = match pause(most)? {
+            true => SHORTEST,
+            false => LONGEST.min(most * 2),
         };
-        if let (None, Some(signal)) = (interrupted, stop_signal().filter(|_| !cmd.cleanup)) {
-            child.stop(signal)?;
-            interrupted = Some(signal);
-        }
-        if interrupted.is_none() && !timed_out && deadline.is_some_and(|d| Instant::now() >= d) {
-            timed_out = child.stop(libc::SIGTERM)?;
-        }
-        if exited && interrupted.is_none() && !timed_out {
-            child.leave()?;
-            continue;
-        }
-        std::thread::sleep(Duration::from_millis(50));
     };
-    if !ended.left.is_empty() {
+    if let Err(left) = ended.collected() {
         // Not `eprintln!`: it panics when stderr is gone.
-        let left = still_there(&ended.left);
         let _ = writeln!(std::io::stderr(), "warning: `{}`: {left}", cmd.program);
     }
-    if let Some(signal) = interrupted {
-        return Err(interrupted_err(cmd, signal, Some(log)));
+    if let Some(signal) = ended.stopped_by {
+        return Err(interrupted_err(cmd, signal, log));
     }
     let code = |status: std::process::ExitStatus| {
         let signal = || status.signal().map(|s| 128 + s);
@@ -367,7 +350,7 @@ fn watch(mut child: OwnChild, cmd: &Command, log: &Path) -> Result<Output> {
     };
     Ok(Output {
         status: ended.status.and_then(code),
-        stdout: tail(log)?,
+        stdout: String::new(),
         stderr: String::new(),
         timed_out,
     })
@@ -479,14 +462,13 @@ impl Recording {
         };
         let mut child = OwnChild::spawn(system, &mut command, &cmd.locks, grace)?;
         while self.until.as_ref().is_none_or(|f| !f.exists()) {
-            let look = child.look()?;
-            if let Look::Over(_) = look {
-                return Ok(());
-            }
-            match stop_signal() {
-                Some(signal) => drop(child.stop(signal)?),
-                None if look == Look::Exited => child.leave()?,
-                None => {}
+            match child.look()? {
+                Look::Over(ended) => {
+                    let stopped = ended.stopped_by.map(|s| interrupted_err(cmd, s, None));
+                    return stopped.map_or(Ok(()), Err);
+                }
+                Look::Exited => child.leave()?,
+                Look::Runs | Look::Stopping => {}
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -556,6 +538,13 @@ impl Runner for ReplayRunner {
         }))
     }
     fn run(&self, cmd: &Command) -> Result<Output> {
+        // Like a real one, it does not start after a stop signal, ends early on one, and ends at
+        // its timeout.
+        let stopped = || match stop_signal().filter(|_| !cmd.cleanup) {
+            Some(signal) => Err(interrupted_err(cmd, signal, None)),
+            None => Ok(()),
+        };
+        stopped()?;
         let mut pending = self.pending.lock().unwrap();
         if let Some(i) = pending.iter().position(|r| r.matches(cmd)) {
             let rec = match pending[i].repeats {
@@ -573,12 +562,16 @@ impl Runner for ReplayRunner {
             let until = rec.until.clone();
             self.calls.lock().unwrap().push(cmd.to_string());
             self.used.lock().unwrap().push(rec);
-            // Like a real command, a replayed one ends early on a stop signal.
             let started = Instant::now();
             let duration = duration.unwrap_or_default();
             while started.elapsed() < duration || until.as_ref().is_some_and(|f| !f.exists()) {
-                if let Some(signal) = stop_signal().filter(|_| !cmd.cleanup) {
-                    return Err(interrupted_err(cmd, signal, None));
+                stopped()?;
+                if cmd.timeout.is_some_and(|limit| started.elapsed() >= limit) {
+                    return Ok(Output {
+                        status: Some(128 + libc::SIGTERM),
+                        timed_out: true,
+                        ..out
+                    });
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -744,5 +737,34 @@ impl<R: Runner> Runner for RecordingRunner<R> {
         let full = std::fs::read_to_string(log).unwrap_or_default();
         self.save(cmd, &out, Some(full))?;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_command_over_its_limit_has_timed_out_though_its_leader_exited_by_then() {
+        let dir = tempfile::tempdir().unwrap();
+        let done = dir.path().join("done");
+        // What the leader leaves ignores SIGTERM and goes on for 2 s.
+        let script = format!(
+            "(trap '' TERM; for i in $(seq 20); do sleep 0.1; done; touch '{}') & sleep 0.1",
+            done.display()
+        );
+        let cmd = Command::new("sh").args(["-c", &script]);
+        for (limit, is_over) in [(Duration::from_millis(500), true), (RUN_LIMIT, false)] {
+            let child = spawn(&cmd, Stdio::null(), Stdio::null(), Duration::from_secs(20));
+            // The next look comes when both have happened.
+            let pause = |_| {
+                std::thread::sleep(Duration::from_secs(1));
+                Ok(false)
+            };
+            let out = watch(child.unwrap(), &cmd, Some(limit), None, pause).unwrap();
+            assert_eq!((out.status, out.timed_out), (Some(0), is_over));
+            assert_eq!(done.exists(), is_over, "only then it is waited for");
+            let _ = std::fs::remove_file(&done);
+        }
     }
 }

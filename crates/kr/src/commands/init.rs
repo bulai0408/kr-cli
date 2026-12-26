@@ -271,7 +271,9 @@ fn discover(root: &Path, runner: &dyn Runner, decisions: &mut Vec<Decision>) -> 
     };
     let list = read_json(
         runner,
-        Command::new("xcodebuild").args(["-list", "-json", flag, file]),
+        Command::new("xcodebuild")
+            .args(["-list", "-json", flag, file])
+            .timeout(kr_xcode::PACKAGES_LIMIT),
         root,
     )?;
     let list = &list[if source == "workspace" {
@@ -290,17 +292,19 @@ fn discover(root: &Path, runner: &dyn Runner, decisions: &mut Vec<Decision>) -> 
     for scheme in &schemes {
         let settings = read_json(
             runner,
-            Command::new("xcodebuild").args([
-                "-showBuildSettings",
-                "-json",
-                flag,
-                file,
-                "-scheme",
-                scheme,
-                "-configuration",
-                &configuration,
-                "build-for-testing",
-            ]),
+            Command::new("xcodebuild")
+                .timeout(kr_xcode::PACKAGES_LIMIT)
+                .args([
+                    "-showBuildSettings",
+                    "-json",
+                    flag,
+                    file,
+                    "-scheme",
+                    scheme,
+                    "-configuration",
+                    &configuration,
+                    "build-for-testing",
+                ]),
             root,
         )?;
         candidates.push((scheme.clone(), settings));

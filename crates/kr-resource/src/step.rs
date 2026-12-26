@@ -140,7 +140,7 @@ mod tests {
         pool.aside(SIM).unwrap();
         do_the_rest();
         // It was never given the device, and waited for good.
-        let given = back.take().unwrap().pick(|_| true).unwrap();
+        let given = back.take().unwrap().pick(|_| crate::Free::Yes).unwrap();
         assert_eq!(given.as_deref(), Some("device"));
     }
 

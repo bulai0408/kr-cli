@@ -114,7 +114,8 @@ impl Graph {
                     "--type",
                     "json",
                 ])
-                .current_dir(package_root);
+                .current_dir(package_root)
+                .timeout(kr_xcode::PACKAGES_LIMIT);
             match output(runner, cmd).and_then(|s| Ok(serde_json::from_str::<Value>(&s)?)) {
                 Ok(v) => {
                     if !v["targets"].is_array() {

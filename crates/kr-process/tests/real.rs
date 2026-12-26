@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use kr_process::{Lock, Look, Machine, OneStays, OwnChild, Sent, System, start_time};
+use kr_process::{Lock, Look, Machine, OneStays, OwnChild, System, start_time};
 
 const LONG: Duration = Duration::from_secs(60);
 const SHORT: Duration = Duration::from_millis(300);
@@ -75,11 +75,11 @@ fn the_system_signals_only_the_version_it_is_asked_for() {
     let mut child = sleep();
     let now = Machine.identity(child.id()).unwrap();
     let send = |version| Machine.signal(child.id(), version, libc::SIGTERM);
-    assert_eq!(send(now.version.wrapping_add(1)), Sent::NotThere);
-    assert_eq!(send(now.version.wrapping_sub(1)), Sent::NotThere);
+    assert!(!send(now.version.wrapping_add(1)));
+    assert!(!send(now.version.wrapping_sub(1)));
     std::thread::sleep(Duration::from_millis(100));
     assert!(!child.has_exited().unwrap());
-    assert_eq!(send(now.version), Sent::Yes);
+    assert!(send(now.version));
     soon("it ends", || child.has_exited().unwrap());
     // Neither does a process nobody has reaped yet count.
     assert_eq!(Machine.identity(child.id()), None);
@@ -99,7 +99,7 @@ fn becoming_another_program_changes_the_version_and_not_the_unique_id() {
     soon("exec", || now().version != before.version);
     assert_eq!(now().unique, before.unique);
     let old = Machine.signal(child.id(), before.version, libc::SIGKILL);
-    assert_eq!(old, Sent::NotThere);
+    assert!(!old);
     child.end().unwrap();
 }
 
@@ -169,7 +169,7 @@ fn a_stopped_command_is_over_only_when_its_whole_group_is_gone() {
     soon("it ignores SIGTERM", || ready.0.exists());
     child.stop(libc::SIGTERM).unwrap();
     soon("the leader goes", || child.has_exited().unwrap());
-    assert_eq!(child.look().unwrap(), Look::Runs);
+    assert_eq!(child.look().unwrap(), Look::Stopping);
     assert!(is_there(id, member));
     assert!(lock.release(|_| {}).is_err() && !is_free());
     let ended = child.end().unwrap();
@@ -274,4 +274,27 @@ fn the_start_time_is_the_one_older_records_have() {
     let old = info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec;
     assert_eq!(start_time(me), Some(old));
     assert_eq!(start_time(99_999), None);
+}
+
+#[test]
+fn asking_again_gives_a_command_no_more_time() {
+    let ready = Temp::new("again");
+    let script = r#"trap '' TERM; echo > "$0"; for i in $(seq 100); do sleep 0.1; done"#;
+    let grace = Duration::from_secs(2);
+    let mut child = start(sh(script).arg(&ready.0), grace);
+    soon("it ignores SIGTERM", || ready.0.exists());
+    let begun = Instant::now();
+    assert!(child.stop(libc::SIGTERM).unwrap());
+    while begun.elapsed() < grace * 3 / 4 {
+        assert_eq!(child.look().unwrap(), Look::Stopping);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !child.stop(libc::SIGTERM).unwrap(),
+        "it is stopping already"
+    );
+    child.end().unwrap();
+    assert!(begun.elapsed() >= grace);
+    // With all of its time again it would be 3.5 s.
+    assert!(begun.elapsed() < grace * 3 / 2, "{:?}", begun.elapsed());
 }

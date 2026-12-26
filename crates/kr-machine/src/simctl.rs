@@ -72,6 +72,10 @@ impl SimDevices {
         serde_json::from_str(json).context("cannot read `simctl list devices -j`")
     }
 
+    pub fn has(&self, udid: &str) -> bool {
+        self.devices.values().flatten().any(|d| d.udid == udid)
+    }
+
     /// All devices with this name, with their runtime identifier.
     pub fn named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = (&'a str, &'a SimDevice)> {
         self.devices.iter().flat_map(move |(runtime, devices)| {

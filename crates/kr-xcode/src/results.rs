@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use kr_exec::Command;
@@ -259,16 +260,21 @@ pub fn only_testing_id(id: &str, url: Option<&str>) -> String {
     }
 }
 
+/// Bundles with many recordings are large.
+const READ_LIMIT: Duration = Duration::from_secs(10 * 60);
+
 pub fn results_command(xcresult: &Path) -> Command {
-    Command::new("xcrun").args([
-        "xcresulttool".to_owned(),
-        "get".to_owned(),
-        "test-results".to_owned(),
-        "tests".to_owned(),
-        "--path".to_owned(),
-        xcresult.display().to_string(),
-        "--compact".to_owned(),
-    ])
+    Command::new("xcrun")
+        .args([
+            "xcresulttool".to_owned(),
+            "get".to_owned(),
+            "test-results".to_owned(),
+            "tests".to_owned(),
+            "--path".to_owned(),
+            xcresult.display().to_string(),
+            "--compact".to_owned(),
+        ])
+        .timeout(READ_LIMIT)
 }
 
 /// A file a test attached to its results: a screenshot, a recording of a failed UI test.
@@ -282,15 +288,17 @@ pub struct Attachment {
 
 /// Exports the attachments of a result bundle to a directory, with a `manifest.json`.
 pub fn attachments_command(xcresult: &Path, dir: &Path) -> Command {
-    Command::new("xcrun").args([
-        "xcresulttool".to_owned(),
-        "export".to_owned(),
-        "attachments".to_owned(),
-        "--path".to_owned(),
-        xcresult.display().to_string(),
-        "--output-path".to_owned(),
-        dir.display().to_string(),
-    ])
+    Command::new("xcrun")
+        .args([
+            "xcresulttool".to_owned(),
+            "export".to_owned(),
+            "attachments".to_owned(),
+            "--path".to_owned(),
+            xcresult.display().to_string(),
+            "--output-path".to_owned(),
+            dir.display().to_string(),
+        ])
+        .timeout(READ_LIMIT)
 }
 
 /// `text` of a URL as it was before it was put there. What is no valid escape stays.

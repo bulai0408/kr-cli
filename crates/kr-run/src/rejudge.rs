@@ -1,7 +1,7 @@
 //! Judging saved results again with the current rules (ADR 0010, layer 3): only the
 //! conclusions that change are of interest.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use kr_xcode::{Enumeration, parse_test_results};
 use serde::{Deserialize, Serialize};
@@ -58,14 +58,34 @@ impl Saved {
     }
 }
 
-/// A result bundle from before kr (e.g. Krill's `v0-evidence`), read once with
-/// xcresulttool. The raw output is kept, so changes to parsing count too.
+/// How the `xcodebuild` ended that wrote a result bundle. kr writes it next to the bundle: before
+/// the start as [`Self::default`], which is no pass, and again after the end.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Status {
+    pub exit: Option<i32>,
+    pub timed_out: bool,
+    pub products_changed: Option<String>,
+}
+
+impl Status {
+    /// `run.status.json` for `run.xcresult`.
+    pub fn path(bundle: &Path) -> PathBuf {
+        bundle.with_extension("status.json")
+    }
+}
+
+/// A result bundle on its own: from before kr (e.g. Krill's `v0-evidence`), or one that kr made.
+/// It is read once with xcresulttool. The raw output is kept, so changes to parsing count too.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Evidence {
     pub schema_version: u32,
     pub bundle: PathBuf,
-    /// From a `status` file next to the bundle.
+    /// From a `status` file next to the bundle, if it is from before kr. Without one the exit
+    /// counts as clean, so "exited 65 although no test failed" cannot show.
     pub exit: Option<i32>,
+    /// From the [`Status`] next to the bundle, if kr made it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<Status>,
     /// From an `enabled-tests.txt` next to the bundle; without it the tests that ran
     /// count as selected, so "selected but not run" cannot show.
     pub enumeration: Option<Enumeration>,
@@ -85,12 +105,17 @@ impl Evidence {
             enabled: results.iter().flatten().map(|t| t.id.clone()).collect(),
             ..Enumeration::default()
         });
+        let before_kr = || Status {
+            exit: Some(self.exit.unwrap_or(0)),
+            ..Status::default()
+        };
+        let status = self.status.clone().unwrap_or_else(before_kr);
         let first = Attempt {
-            exit: self.exit,
-            timed_out: false,
+            exit: status.exit,
+            timed_out: status.timed_out,
             results,
             bundle: Some(self.bundle.clone()),
-            products_changed: None,
+            products_changed: status.products_changed,
         };
         rules(&enumeration, &first, &[])
     }

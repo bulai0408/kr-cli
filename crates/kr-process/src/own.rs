@@ -3,9 +3,9 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
 
-use crate::System;
-use crate::lock::{Carried, Lock};
+use crate::lock::{Carried, Lock, Uncollected};
 use crate::tree::{Family, Sample};
+use crate::{System, stop};
 
 /// How long processes may take to go after SIGKILL before kr gives up on them.
 pub const KILL_CONFIRM: Duration = Duration::from_secs(5);
@@ -29,9 +29,12 @@ const POLL: Duration = Duration::from_millis(20);
 ///
 /// - It exited by itself, with an exit code, and kr had no reason to stop it ([`Look::Exited`]).
 ///   What it left in the background is meant to go on.
-/// - It was stopped: by [`Self::stop`], by a signal that killed the leader, or because this
-///   value was dropped. Then its group and the descendants kr has seen get a signal, SIGKILL
-///   after `grace`, and all of them must be gone.
+/// - It was stopped: by [`Self::stop`], by a stop signal to kr ([`stop::catch`]), by a signal
+///   that killed the leader, or because this value was dropped. Then its group and the
+///   descendants kr has seen get a signal, SIGKILL after `grace`, and all of them must be gone.
+///
+/// A stop signal to kr is passed on as it came. A second one, a second or more after the first,
+/// means SIGKILL at once, whatever the command is being stopped for.
 ///
 /// While the leader is not reaped, nobody else gets its ID or its group's (XNU keeps both:
 /// `forkproc` in `bsd/kern/kern_fork.c`), so a signal to the group reaches only what the
@@ -42,6 +45,9 @@ pub struct OwnChild {
     child: Child,
     system: &'static (dyn System + Sync),
     grace: Duration,
+    follows_stop: bool,
+    /// The stop signal to kr that it got.
+    stopped_by: Option<i32>,
     family: Family,
     phase: Phase,
     /// Until it is over.
@@ -61,12 +67,12 @@ enum Phase {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Look {
     Runs,
-    /// The leader exited by itself, and nothing asked the command to stop yet. The caller has to
-    /// say what that means, or it stays so. Was there a reason to stop it, a stop signal or a
-    /// limit? When all of a tree is told to stop, the leader may be gone before kr looks, with
-    /// an ordinary exit code. Then [`OwnChild::stop`] ends what it left too. If there was none:
-    /// [`OwnChild::leave`].
+    /// The leader exited by itself, and nothing asked the command to stop yet, no stop signal
+    /// either. The caller has to say what that means, or it stays so. Is the command over a
+    /// limit? Then [`OwnChild::stop`] ends what it left too. If not: [`OwnChild::leave`].
     Exited,
+    /// It was asked to stop, and something of it is still there.
+    Stopping,
     Over(Ended),
 }
 
@@ -78,6 +84,20 @@ pub struct Ended {
     /// The processes that are still there [`KILL_CONFIRM`] after SIGKILL. If there are any, the
     /// command is not collected and its locks are not given back.
     pub left: Vec<u32>,
+    /// The stop signal to kr that it was passed.
+    pub stopped_by: Option<i32>,
+}
+
+impl Ended {
+    /// Fails if it is not collected.
+    pub fn collected(&self) -> Result<(), Uncollected> {
+        match self.left.is_empty() {
+            true => Ok(()),
+            false => Err(Uncollected {
+                left: self.left.clone(),
+            }),
+        }
+    }
 }
 
 /// What became of the leader, which is not reaped yet.
@@ -89,14 +109,19 @@ enum Leader {
 }
 
 impl OwnChild {
-    /// Starts the command. `locks` are not given back before it is collected. Once it is asked
-    /// to stop, it has `grace` until SIGKILL. `system` is [`crate::Machine`], but for tests.
+    /// Starts the command, which follows the stop signals to kr. `locks` are not given back
+    /// before it is collected. Once it is asked to stop, it has `grace` until SIGKILL. `system`
+    /// is [`crate::Machine`], but for tests.
+    ///
+    /// From here on kr catches these signals: in a group of its own, the command gets none from
+    /// the terminal, and would go on alone if one ended kr.
     pub fn spawn(
         system: &'static (dyn System + Sync),
         command: &mut Command,
         locks: &[Lock],
         grace: Duration,
     ) -> io::Result<Self> {
+        stop::catch()?;
         let carried = Carried::start(locks).map_err(io::Error::other)?;
         #[expect(clippy::disallowed_methods, reason = "this is the place for it")]
         let child = match command.env(INNER_VAR, "1").process_group(0).spawn() {
@@ -111,9 +136,17 @@ impl OwnChild {
             child,
             system,
             grace,
+            follows_stop: true,
+            stopped_by: None,
             phase: Phase::Runs,
             carried: Some(carried),
         })
+    }
+
+    /// A stop signal to kr does not stop it: kr needs it to clean up, or ends it in its turn.
+    pub fn outlasting_stop_signals(mut self) -> Self {
+        self.follows_stop = false;
+        self
     }
 
     /// To show, or to compare.
@@ -139,12 +172,17 @@ impl OwnChild {
             }
             _ => {}
         }
+        Ok(self.pass_on(signal))
+    }
+
+    /// True if that is what asks it to stop.
+    fn pass_on(&mut self, signal: i32) -> bool {
         let is_first = matches!(self.phase, Phase::Runs);
         match is_first {
             true => self.begin_stop(signal),
             false => self.signal(signal),
         }
-        Ok(is_first)
+        is_first
     }
 
     /// Accepts that the command exited by itself: what it left goes on. Does nothing unless it
@@ -175,6 +213,13 @@ impl OwnChild {
                 return Err(e);
             }
         };
+        if let Some(signal) = stop::signal()
+            && self.follows_stop
+            && self.stopped_by.is_none()
+        {
+            self.stopped_by = Some(signal);
+            self.pass_on(signal);
+        }
         if matches!(self.phase, Phase::Runs) {
             match leader {
                 Leader::Runs => return Ok(Look::Runs),
@@ -187,7 +232,7 @@ impl OwnChild {
             return self.collect().map(Look::Over);
         }
         match self.phase {
-            Phase::Stopping(since) if since.elapsed() >= self.grace => {
+            Phase::Stopping(since) if since.elapsed() >= self.grace || stop::again() => {
                 self.signal(libc::SIGKILL);
                 self.phase = Phase::Killed(Instant::now());
             }
@@ -198,7 +243,7 @@ impl OwnChild {
             Phase::Killed(_) => self.signal(libc::SIGKILL),
             _ => {}
         }
-        Ok(Look::Runs)
+        Ok(Look::Stopping)
     }
 
     /// Stops the command, also what its leader left if that exited already, and waits until it
@@ -300,7 +345,11 @@ impl OwnChild {
     }
 
     fn over(&mut self, status: Option<ExitStatus>, left: Vec<u32>) -> Ended {
-        let ended = Ended { status, left };
+        let ended = Ended {
+            status,
+            left,
+            stopped_by: self.stopped_by,
+        };
         self.phase = Phase::Over(ended.clone());
         ended
     }
