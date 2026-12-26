@@ -5,7 +5,8 @@
 //! another runtime (e.g. an old `Krill-Verify-3` on iOS 27.0) is not part of the pool.
 //!
 //! A lease holds `<state>/sims/<udid>.lock` with `File::try_lock`, so a crashed holder
-//! frees the device; the next holder shuts it down before booting it again.
+//! frees the device; the next holder shuts it down before booting it again. The device is
+//! freed only when every command started for it is collected ([`kr_process::Lock`], ADR 0036).
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
@@ -17,6 +18,7 @@ use jiff::Timestamp;
 use kr_config::ProjectConfig;
 use kr_exec::{Command, Output, Runner};
 use kr_machine::{Runtime, SimDevices, parse_runtimes};
+use kr_process::{Lock, Uncollected};
 use serde::{Deserialize, Serialize};
 
 /// `simctl` through the runner, with the project's Xcode.
@@ -304,7 +306,7 @@ impl DeviceLocks {
         Ok(self.try_lock(&udid, holder)?.map(|lock| HeldDevice {
             device: device.clone(),
             udid,
-            lock: Some(lock),
+            lock,
         }))
     }
 
@@ -316,7 +318,7 @@ impl DeviceLocks {
         })
     }
 
-    fn try_lock(&self, udid: &str, holder: &LeaseHolder) -> Result<Option<File>> {
+    fn try_lock(&self, udid: &str, holder: &LeaseHolder) -> Result<Option<DeviceLock>> {
         std::fs::create_dir_all(&self.dir)?;
         let path = self.path(udid);
         let mut file = OpenOptions::new()
@@ -330,7 +332,7 @@ impl DeviceLocks {
             Ok(()) => {
                 file.set_len(0)?;
                 file.write_all(&serde_json::to_vec(holder)?)?;
-                Ok(Some(file))
+                Ok(Some(DeviceLock(Lock::new(file))))
             }
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(e)) => {
@@ -349,25 +351,48 @@ impl DeviceLocks {
     }
 }
 
+/// The lock file of a device kr has. Dropping it frees the device, unless a command started
+/// for it is not collected.
+#[derive(Debug)]
+struct DeviceLock(Lock);
+
+impl DeviceLock {
+    /// Frees the device and says when, just before others could have it.
+    fn free(&self) -> Result<Timestamp, Uncollected> {
+        let at = self.0.release(|file| {
+            let _ = file.set_len(0);
+            Timestamp::now()
+        })?;
+        Ok(at.unwrap_or_else(Timestamp::now))
+    }
+}
+
+impl Drop for DeviceLock {
+    fn drop(&mut self) {
+        let _ = self.free();
+    }
+}
+
 /// A pool device reserved for one task and not touched yet. Dropping it frees the device.
 #[derive(Debug)]
 pub struct HeldDevice {
     device: PoolDevice,
     udid: String,
-    lock: Option<File>,
+    lock: DeviceLock,
 }
 
 impl HeldDevice {
     /// Shuts the device down (a crashed holder may have left it running), then boots it.
     /// If that fails, the device is shut down and freed.
-    pub fn boot<'a>(mut self, simctl: &'a Simctl<'a>) -> Result<Lease<'a>> {
+    pub fn boot<'a>(self, simctl: &'a Simctl<'a>) -> Result<Lease<'a>> {
         let booting = Instant::now();
         let mut lease = Lease {
             simctl,
-            device: self.device.clone(),
-            udid: self.udid.clone(),
-            lock: self.lock.take(),
+            device: self.device,
+            udid: self.udid,
+            lock: self.lock,
             boot: Duration::ZERO,
+            is_released: false,
         };
         simctl.shutdown(&lease.udid)?;
         simctl.boot(&lease.udid)?;
@@ -376,21 +401,23 @@ impl HeldDevice {
     }
 }
 
-impl Drop for HeldDevice {
-    fn drop(&mut self) {
-        if let Some(lock) = self.lock.take() {
-            let _ = lock.set_len(0);
-        }
-    }
-}
-
 /// A booted pool device reserved for one task. Shut down and freed on release or drop.
 pub struct Lease<'a> {
     simctl: &'a Simctl<'a>,
     device: PoolDevice,
     udid: String,
-    lock: Option<File>,
+    lock: DeviceLock,
     boot: Duration,
+    is_released: bool,
+}
+
+/// What came of giving a device back. One can fail without the other.
+#[derive(Debug)]
+pub struct Released {
+    pub shutdown: Result<()>,
+    /// When the device was freed. It stays held until this kr ends if a command started for
+    /// it is not collected.
+    pub freed: Result<Timestamp, Uncollected>,
 }
 
 impl Lease<'_> {
@@ -411,21 +438,29 @@ impl Lease<'_> {
         &self.device.kind
     }
 
+    /// To start commands with that use this device.
+    pub fn lock(&self) -> &Lock {
+        &self.lock.0
+    }
+
     /// Shuts the device down and frees it.
-    pub fn release(mut self) -> Result<()> {
-        let result = self.simctl.shutdown(&self.udid);
-        if let Some(lock) = self.lock.take() {
-            let _ = lock.set_len(0);
+    pub fn release(mut self) -> Released {
+        self.shut_down_and_free()
+    }
+
+    fn shut_down_and_free(&mut self) -> Released {
+        self.is_released = true;
+        Released {
+            shutdown: self.simctl.shutdown(&self.udid),
+            freed: self.lock.free(),
         }
-        result
     }
 }
 
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
-        if let Some(lock) = self.lock.take() {
-            let _ = self.simctl.shutdown(&self.udid);
-            let _ = lock.set_len(0);
+        if !self.is_released {
+            self.shut_down_and_free();
         }
     }
 }

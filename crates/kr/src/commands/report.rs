@@ -152,7 +152,8 @@ struct ReclaimedSlots {
     stall: usize,
     /// Taken back because the holder held the slot for `max_hold`.
     max_hold: usize,
-    /// Of all of them, how many a waiter took back because the holder's kr was gone.
+    /// Of all of them, how many a waiter took back because the holder's kr was gone. Only kr
+    /// 0.1.9 and older did that (ADR 0036).
     by_waiter: usize,
     /// How long the holders had held their slots, in all.
     held_ms: u64,
@@ -1607,11 +1608,10 @@ fn human(r: &Report) -> String {
         line("Reclaimed slots: none (no holder went over its stall or hold limit)".to_owned());
     } else {
         line(format!(
-            "Reclaimed slots: {} taken back from stuck or overlong holders ({} stalled, {} over max hold, {} by a waiter after the holder's kr was gone) · {} held before",
+            "Reclaimed slots: {} taken back from stuck or overlong holders ({} stalled, {} over max hold) · {} held before",
             k.count,
             k.stall,
             k.max_hold,
-            k.by_waiter,
             dur(k.held_ms)
         ));
     }

@@ -24,6 +24,7 @@ const RESERVED_ENV: &[&str] = &[
     "KR_LOG",
     "KR_CONFIG",
     "KR_HELD",
+    "KR_INNER",
     "KR_REPLAY",
     "KR_RECORD",
     "KR_APPLICATIONS",

@@ -603,6 +603,42 @@ fn a_cable_pulled_between_items_leaves_the_next_item_unverified() {
 }
 
 #[test]
+fn nothing_more_runs_on_a_device_where_a_command_cannot_be_ended() {
+    // The cable stays in, and `launch` would pass.
+    let sample = Sample::with(
+        "register_devices = true\n",
+        "[scenarios.slow]\nonly = [\"KrSampleUITests/SlowUITests\"]\ntimeout = \"25m\"\n",
+    );
+    let mut recs = device_recordings("unplugged-between-items");
+    assert!(recs.pop().unwrap().stdout.contains("localNetwork"));
+    let run = recs.iter_mut().find(|r| {
+        let has = |arg: &str| r.args.iter().any(|a| a == arg);
+        has("test-without-building") && has("-resultBundlePath")
+    });
+    let run = run.unwrap();
+    run.really = Some("sleep 20".into());
+    run.stays = true;
+    // It is there: kr ends the command at once.
+    run.until = Some(fixtures());
+    let (code, text) = sample.kr(&recs, &["run", "--device", IPAD, "slow", "launch"]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("PASS: slow ("), "{text}");
+    assert!(text.contains("FAIL: launch"), "{text}");
+    assert!(
+        text.contains("not run: 蔡煜恒的 iPad Mini cannot be used:")
+            && text.contains("after SIGKILL"),
+        "{text}"
+    );
+    let events = sample.events();
+    let device_events = |kind: &str| {
+        let of = |e: &&serde_json::Value| e["type"] == kind && e["fields"]["resource"] == "device";
+        events.iter().filter(of).count()
+    };
+    assert_eq!(device_events("slot_acquired"), 1);
+    assert_eq!(device_events("slot_released"), 0, "{text}");
+}
+
+#[test]
 fn an_end_kr_cannot_record_fails_just_that_item_and_the_device_goes_on() {
     // `slow` as recorded, then `launch` from its own run; the cable stays in.
     let sample = Sample::with(

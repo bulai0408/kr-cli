@@ -1,5 +1,9 @@
 //! `kr gate` / `kr run` on the sample project, replaying real recorded runs
 //! (tests/fixtures/run), one simulator lane.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "a test may start programs, and signal those it started"
+)]
 
 use std::path::{Path, PathBuf};
 
@@ -1272,6 +1276,8 @@ fn tree() -> Recording {
         repeats: false,
         until: None,
         writes: Vec::new(),
+        really: None,
+        stays: false,
     }
 }
 
@@ -2292,6 +2298,8 @@ fn shell_recording(script: &str, status: i32) -> Recording {
         repeats: false,
         until: None,
         writes: Vec::new(),
+        really: None,
+        stays: false,
     }
 }
 
@@ -2771,6 +2779,8 @@ fn changed_run_and_gate_default_efficiency_decisions_continue_and_record_pending
                 repeats: false,
                 until: None,
                 writes: Vec::new(),
+                really: None,
+                stays: false,
             });
         }
         let (code, out) = s.kr(
@@ -2824,6 +2834,8 @@ fn selection_defaults_are_recorded_even_when_the_build_fails() {
             repeats: false,
             until: None,
             writes: Vec::new(),
+            really: None,
+            stays: false,
         });
     }
     let (code, out) = s.kr(&recs, &["--json", "gate", "--changed", "base"]);
@@ -2894,6 +2906,8 @@ fn selection_review_and_a_failure_decision_have_distinct_ids_and_independent_ver
             repeats: false,
             until: None,
             writes: Vec::new(),
+            really: None,
+            stays: false,
         });
     }
     let (code, text) = s.kr(&recs, &["--json", "run", "broken", "--changed", "base"]);
@@ -2956,6 +2970,8 @@ fn changed_runs_keep_selection_and_quarantine_decisions_in_one_namespace() {
             repeats: false,
             until: None,
             writes: Vec::new(),
+            really: None,
+            stays: false,
         });
     }
     let out = s.json(&recs, &["run", "--changed", "base"]);

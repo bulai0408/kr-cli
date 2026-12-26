@@ -1,6 +1,10 @@
 //! `kr run --only` (ADR 0035): tests named on the command line. The recordings under
 //! `tests/fixtures/run/named` are a real run of the sample project (Xcode 27.3, iOS 18.6),
 //! with the simulator's UDID and the `.xctestrun` name of the other fixtures.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "a test may start programs, and signal those it started"
+)]
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};

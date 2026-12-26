@@ -48,7 +48,10 @@ ship: debug info gets /^worktree paths.
 `kr lock` passes through stdout, stderr and the child's exit code, including 4.
 A child killed by signal n returns 128+n. Queue cancellation and kr errors return 1; argument errors
 return 2. Queue notices go to stderr; --json does not wrap the child's output.
-SIGINT/SIGTERM/SIGHUP are forwarded to the child's group; slots return on exit.
+A slot or simulator goes back once the command is done: when it exits by itself, even
+if it leaves programs in the background. SIGINT/SIGTERM/SIGHUP are forwarded to the
+child's group; then kr waits until all of that group is gone, SIGKILL after 15s (5s
+inside another kr). Allow for that before you kill kr itself.
 A waiter killed by a signal before it got a slot (often a tool timeout) keeps its
 place for 10 minutes: run the same --task from the same worktree again and it goes
 back to that place. Its place never holds others back while it is away. When `kr queue`
@@ -61,10 +64,11 @@ ADR 0032) started or ended no process and used less than 1s of CPU per 10m of th
 window. Overlong: held for `--max-hold` (default 1h30m for light, off for build
 and sim). Machine
 defaults live under `[hold.<resource>]`; each flag takes a duration or `off`. kr
-ends the tree (SIGTERM, SIGKILL 5s later), gives the slot back and exits 124 with
+ends the tree (SIGTERM, then SIGKILL as above), gives the slot back and exits 124 with
 the task, how long it was still or held, and how to raise the limit (`--json`:
-`{"reclaimed": {...}}` on stderr). If kr itself was killed and its command is
-stuck, the next waiter ends it the same way. kr only ends commands kr started.
+`{"reclaimed": {...}}` on stderr). Only the kr that started a
+command ends it. If that kr was killed, the slot stays taken until the command ends, and
+no limit applies: `kr queue` shows it as ORPHAN with its process ID; end it if it is stuck.
 A long build or test that computes is never taken for stuck; pass `--stall-after
 off` only for a command that legitimately waits without CPU for that long (e.g. on
 the network). `kr pool lease --max-hold` has no stall limit: the simulator works

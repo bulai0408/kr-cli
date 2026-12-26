@@ -1,17 +1,17 @@
 use std::process::ExitCode;
-use std::time::Instant;
 
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use kr_config::{DEFAULT_DEVICE, ProjectConfig};
-use kr_events::{Event, EventKind, RunId};
+use kr_events::RunId;
 use kr_resource::Resource;
 use kr_sim::{DeviceLocks, Simctl};
 use serde_json::json;
 
-use super::lock::{Finished, parse_held, run_command};
+use super::lock::{HELD_VAR, parse_held, run_command};
 use crate::lease::Request;
 use crate::output::BadArguments;
+use crate::slots::End;
 use crate::{Ctx, Loaded, slots};
 use kr_resource::hold::Limits;
 
@@ -296,69 +296,38 @@ fn lease_and_run(
     };
     let (taken, device) =
         slots::take_with_device(ctx, loaded, runner, run_id, &task, &mut request)?;
-    let lease = match device.boot(loaded, run_id, simctl, &task, taken.slot.index()) {
-        Ok(lease) => lease,
+    let leased = match device.boot(loaded, run_id, simctl, &task, taken.slot.index()) {
+        Ok(leased) => leased,
         Err(e) => {
-            slots::give_back(loaded, run_id, taken, None)?;
+            slots::give_back(ctx, loaded, run_id, taken, None, End::exit(None))?;
             return Err(e);
         }
     };
-    let log = loaded.events();
     if ctx.json {
         eprintln!(
             "{}",
             json!({
                 "schema_version": crate::output::SCHEMA_VERSION,
-                "type": "sim_leased", "device": lease.name(), "udid": lease.udid(),
+                "type": "sim_leased", "device": leased.name(), "udid": leased.udid(),
                 "selection": selection,
             })
         );
     }
-    let held_since = Instant::now();
-    let mut held = parse_held(ctx.env_var("KR_HELD").unwrap_or(""));
+    let mut held = parse_held(ctx.env_var(HELD_VAR).unwrap_or(""));
     held.retain(|(r, _)| *r != Resource::Sim);
     held.push((Resource::Sim, taken.slot.index()));
-    let (name, udid) = (lease.name().to_owned(), lease.udid().to_owned());
+    let locks = [taken.slot.lock().clone(), leased.lock().clone()];
     let result = run_command(
         &args.command,
         None,
+        &locks,
         &held,
         &[
-            ("KR_SIM_UDID", udid.as_str()),
-            ("KR_SIM_NAME", name.as_str()),
+            ("KR_SIM_UDID", leased.udid()),
+            ("KR_SIM_NAME", leased.name()),
         ],
         limits,
     );
-    let released = lease.release();
-    log.append(&Event::now(
-        run_id,
-        loaded.project(),
-        EventKind::SimReleased,
-        json!({ "device": name, "udid": udid, "selection": selection, "held_ms": held_since.elapsed().as_millis() as u64 }),
-    ))?;
-    let mut fields = json!({});
-    if let Ok(Finished {
-        reclaimed: Some(r), ..
-    }) = &result
-    {
-        fields["reclaimed"] = json!(r.over.reason.as_str());
-        let event = crate::hold::fields(
-            Resource::Sim,
-            taken.slot.index(),
-            taken.slot.holder(),
-            &r.over,
-            r.processes,
-            crate::hold::By::Holder,
-        );
-        crate::hold::report(ctx, loaded, run_id, event, loaded.project())?;
-    }
-    slots::give_back_with(
-        loaded,
-        run_id,
-        taken,
-        result.as_ref().ok().map(|f| f.code),
-        fields,
-    )?;
-    released?;
+    slots::give_back(ctx, loaded, run_id, taken, Some(leased), End::of(&result))?;
     result.map(|f| ExitCode::from(u8::try_from(f.code).unwrap_or(1)))
 }

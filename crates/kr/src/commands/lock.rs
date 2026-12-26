@@ -1,20 +1,23 @@
-use std::io::Write;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::process::ExitCode;
+use std::os::unix::process::ExitStatusExt;
+use std::process::{ExitCode, ExitStatus};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::Args;
 use jiff::Timestamp;
 use kr_events::{Event, EventKind, RunId};
-use kr_resource::hold::{self as tree, Limits, Over, Probe, Progress, Sample, SystemProbe};
+use kr_process::{Lock, Look, Machine, OwnChild, System};
+use kr_resource::hold::{self as tree, Limits, Progress};
 use kr_resource::{Resource, Slot};
 use serde_json::json;
 
 use super::resource_parser;
 use crate::compilation_cache::ForCommand;
+use crate::hold::Reclaim;
+use crate::output::warn;
+use crate::slots::End;
 use crate::{Ctx, hold, slots};
 
 #[derive(Debug, Args)]
@@ -50,7 +53,7 @@ pub struct LockArgs {
 }
 
 /// Slots held by ancestors, passed to children as `KR_HELD=build:1,sim:2`.
-const HELD_VAR: &str = "KR_HELD";
+pub(crate) const HELD_VAR: &str = "KR_HELD";
 /// xcodebuild loads this xcconfig for every target, over all other settings.
 const XCCONFIG_VAR: &str = "XCODE_XCCONFIG_FILE";
 
@@ -94,9 +97,14 @@ pub fn run(ctx: &Ctx, args: LockArgs) -> Result<ExitCode> {
                 .is_some_and(|h| kr_resource::is_ancestor(h.pid));
         if owned {
             tracing::info!("{res} slot {index} is held by an ancestor; running without queueing");
-            // The ancestor's kr watches the whole tree, this command included.
-            return run_command(&args.command, None, &held, &env, Limits::default())
-                .map(|f| exit_code(f.code));
+            // The ancestor's kr watches the whole tree, this command included, and has the
+            // slot that this command uses.
+            let command = &args.command;
+            let ended = run_command(command, None, &[], &held, &env, Limits::default())?;
+            if !ended.left.is_empty() {
+                bail!("processes {:?} are still there after SIGKILL", ended.left);
+            }
+            return Ok(exit_code(ended.code));
         }
         log.append(&Event::now(
             run_id,
@@ -120,36 +128,20 @@ pub fn run(ctx: &Ctx, args: LockArgs) -> Result<ExitCode> {
     let mut child_held: Vec<(Resource, u32)> =
         held.into_iter().filter(|(r, _)| *r != res).collect();
     child_held.push((res, taken.slot.index()));
+    let locks = [taken.slot.lock().clone()];
     let result = run_command(
         &args.command,
         Some(&mut taken.slot),
+        &locks,
         &child_held,
         &env,
         limits,
     );
-    let mut fields = cache.map_or_else(|| json!({}), |c| json!({ "compilation_cache": c.event() }));
-    if let Ok(Finished {
-        reclaimed: Some(r), ..
-    }) = &result
-    {
-        fields["reclaimed"] = json!(r.over.reason.as_str());
-        let event = hold::fields(
-            res,
-            taken.slot.index(),
-            taken.slot.holder(),
-            &r.over,
-            r.processes,
-            hold::By::Holder,
-        );
-        hold::report(ctx, &loaded, run_id, event, project)?;
+    let mut end = End::of(&result);
+    if let Some(cache) = cache {
+        end = end.with("compilation_cache", cache.event());
     }
-    slots::give_back_with(
-        &loaded,
-        run_id,
-        taken,
-        result.as_ref().ok().map(|f| f.code),
-        fields,
-    )?;
+    slots::give_back(ctx, &loaded, run_id, taken, None, end)?;
     result.map(|f| exit_code(f.code))
 }
 
@@ -180,23 +172,8 @@ pub(crate) struct Finished {
     /// if kr took the slot back.
     pub code: i32,
     pub reclaimed: Option<Reclaim>,
-}
-
-/// kr ended the command because it went over a limit.
-pub(crate) struct Reclaim {
-    pub over: Over,
-    pub processes: usize,
-}
-
-/// A limit was reached: what was over, the tree then (each process with its start
-/// time) and how many processes it had, and when SIGTERM went.
-struct Ending {
-    over: Over,
-    /// The tree when kr sent SIGTERM.
-    term_sample: Sample,
-    snapshot: Vec<(u32, u64)>,
-    processes: usize,
-    since: Instant,
+    /// Its processes that outlived SIGKILL. The locks it was started with stay held.
+    pub left: Vec<u32>,
 }
 
 /// How often kr samples the command's process tree.
@@ -220,25 +197,36 @@ impl Recording {
             && !self.warned
         {
             self.warned = true;
-            // Not `eprintln!`: it panics when stderr goes to a file on the same full disk.
-            let _ = writeln!(
-                std::io::stderr(),
-                "warning: {e:#}; the command goes on and keeps its slot, and kr tries again every {}s. Until then `kr queue` shows old data for it",
+            warn(format!(
+                "{e:#}; the command goes on and keeps its slot, and kr tries again every {}s. Until then `kr queue` shows old data for it",
                 RECORD_EVERY.as_secs()
-            );
+            ));
         }
     }
 }
 
 /// Runs the command in its own process group and returns how it ended. SIGINT, SIGTERM
-/// and SIGHUP sent to kr are forwarded to the whole group. Every second kr samples the
-/// command's process tree; past a limit it ends the tree, SIGTERM then SIGKILL after
-/// [`hold::GRACE`] (ADR 0030). With a slot, the limits and the last progress go into
-/// the slot record, for `kr queue` and for waiters should kr die. Once the command runs,
-/// nothing but its end makes this return.
+/// and SIGHUP sent to kr are passed on to all of it. Every second kr samples the
+/// command's process tree; past a limit it asks the tree to stop (ADR 0030). Whatever is
+/// left [`kr_process::grace`] after either gets SIGKILL. With a slot, the limits and the last
+/// progress go into the slot record, for `kr queue`. Once the command runs, nothing but its
+/// end makes this return, and `locks` are not given back before (ADR 0036).
 pub(crate) fn run_command(
     command: &[String],
+    slot: Option<&mut Slot>,
+    locks: &[Lock],
+    held: &[(Resource, u32)],
+    extra_env: &[(&str, &str)],
+    limits: Limits,
+) -> Result<Finished> {
+    run_command_on(&Machine, command, slot, locks, held, extra_env, limits)
+}
+
+fn run_command_on(
+    system: &'static (dyn System + Sync),
+    command: &[String],
     mut slot: Option<&mut Slot>,
+    locks: &[Lock],
     held: &[(Resource, u32)],
     extra_env: &[(&str, &str)],
     limits: Limits,
@@ -247,6 +235,7 @@ pub(crate) fn run_command(
         return Ok(Finished {
             code: 128 + signal,
             reclaimed: None,
+            left: Vec::new(),
         });
     }
     let (program, args) = command.split_first().context("missing command")?;
@@ -262,12 +251,12 @@ pub(crate) fn run_command(
     if let Some(slot) = slot.as_deref_mut() {
         slot.set_limits(limits)?;
     }
-    let mut child = std::process::Command::new(program)
+    let mut to_start = std::process::Command::new(program);
+    to_start
         .args(args)
         .env(HELD_VAR, format_held(held))
-        .envs(extra_env.iter().copied())
-        .process_group(0)
-        .spawn()
+        .envs(extra_env.iter().copied());
+    let mut child = OwnChild::spawn(system, &mut to_start, locks, kr_process::grace())
         .with_context(|| format!("failed to start `{}`", command.join(" ")))?;
     #[cfg(test)]
     tests::started();
@@ -283,78 +272,49 @@ pub(crate) fn run_command(
         }
         None => Timestamp::now(),
     };
-    let pgid = libc::pid_t::try_from(child.id()).expect("it was a pid_t");
-    let probe = SystemProbe;
     let mut progress: Option<Progress> = None;
     let mut sampled = Instant::now();
     let mut recorded: Option<Instant> = None;
     let mut dirty = false;
-    let mut ending: Option<Ending> = None;
-    let mut killed = false;
+    let mut stopping = false;
+    let mut reclaimed = None;
     loop {
         // Fails only when the command is gone and something else collected it. Nothing in kr
         // does; on Linux the system does if kr was started with SIGCHLD ignored.
-        if let Some(status) = child.try_wait()? {
-            let code = status
-                .code()
-                .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
-            let Some(Ending {
-                over,
-                term_sample,
-                snapshot,
-                processes,
-                ..
-            }) = ending
-            else {
-                return Ok(Finished {
-                    code,
-                    reclaimed: None,
-                });
+        let look = child.look()?;
+        if let Look::Over(ended) = look {
+            let code = |status: ExitStatus| {
+                let signal = || 128 + status.signal().unwrap_or(0);
+                status.code().unwrap_or_else(signal)
             };
-            // The leader is gone; end what is left of its tree.
-            tree::kill_rest(&probe, child.id(), &term_sample, &snapshot);
+            let code = ended.status.map_or(128 + libc::SIGKILL, code);
             return Ok(Finished {
-                code: hold::EXIT_RECLAIMED,
-                reclaimed: Some(Reclaim { over, processes }),
+                code: reclaimed.map_or(code, |_| hold::EXIT_RECLAIMED),
+                reclaimed,
+                left: ended.left,
             });
         }
         let signal = pending.swap(0, Ordering::SeqCst);
         if signal != 0 {
-            // SAFETY: plain kill(2) on the child's process group.
-            unsafe { libc::kill(-pgid, signal as libc::c_int) };
+            child.stop(signal as i32)?;
+            stopping = true;
         }
-        if let Some(Ending {
-            term_sample,
-            snapshot,
-            since,
-            ..
-        }) = &ending
-        {
-            if !killed && since.elapsed() >= hold::GRACE {
-                killed = true;
-                // Sampled again: a process from the SIGTERM sample may be gone and its
-                // ID given to another.
-                tree::kill_rest(&probe, child.id(), term_sample, snapshot);
-            }
-        } else if progress.is_none() || sampled.elapsed() >= SAMPLE_EVERY {
+        // If it exited, what it left may still be over a limit.
+        let exited = look == Look::Exited;
+        if !stopping && (exited || progress.is_none() || sampled.elapsed() >= SAMPLE_EVERY) {
             sampled = Instant::now();
             let mut moving = false;
-            if let Some(sample) = probe.sample(child.id(), progress.as_ref().map(|p| &p.sample)) {
+            if let Some(sample) = child.sample() {
                 let now = Timestamp::now();
                 let next = tree::observe(progress.as_ref(), sample, now, limits.min_cpu());
                 moving = progress.as_ref() != Some(&next);
                 dirty |= moving;
                 if let Some(over) = tree::check(&limits, started, &next, now) {
-                    let snapshot = tree::snapshot(&next.sample.pids);
-                    // The leader is kr's own unreaped child, so the group is still ours.
-                    tree::signal_tree(Some(child.id()), &next.sample.pids, libc::SIGTERM);
-                    ending = Some(Ending {
-                        over,
-                        term_sample: next.sample.clone(),
-                        snapshot,
-                        processes: next.sample.pids.len(),
-                        since: Instant::now(),
-                    });
+                    stopping = true;
+                    let processes = next.sample.pids.len();
+                    reclaimed = child
+                        .stop(libc::SIGTERM)?
+                        .then_some(Reclaim { over, processes });
                 }
                 progress = Some(next);
             }
@@ -374,6 +334,10 @@ pub(crate) fn run_command(
                 recorded = Some(Instant::now());
                 dirty = false;
             }
+        }
+        if exited && !stopping {
+            child.leave()?;
+            continue;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -411,7 +375,7 @@ mod tests {
         }
     }
 
-    fn take_slot(pool: &Pool) -> Slot {
+    fn take_slot(pool: &Pool, res: Resource) -> Slot {
         let holder = Holder {
             project: None,
             task: "outer".into(),
@@ -424,18 +388,18 @@ mod tests {
             progress: None,
             wants: None,
         };
-        pool.try_acquire(LIGHT, 1, &holder).unwrap().unwrap()
+        pool.try_acquire(res, 1, &holder).unwrap().unwrap()
     }
 
     #[test]
     fn a_command_that_just_started_finds_its_kr_and_its_limits_on_record() {
         let dir = tempfile::tempdir().unwrap();
         let pool = Pool::new(dir.path());
-        let mut slot = take_slot(&pool);
+        let mut slot = take_slot(&pool, LIGHT);
         let seen = Rc::new(RefCell::new(None));
         let record = Rc::clone(&seen);
         when_started(move || *record.borrow_mut() = pool.holder(LIGHT, 1).unwrap());
-        run_command(&["true".into()], Some(&mut slot), &[], &[], LIMITS).unwrap();
+        run_command(&["true".into()], Some(&mut slot), &[], &[], &[], LIMITS).unwrap();
         let seen = seen.take().unwrap();
         assert_eq!((seen.pid, seen.child_pid), (std::process::id(), None));
         assert_eq!(seen.limits, Some(LIMITS));
@@ -445,7 +409,7 @@ mod tests {
     fn a_command_that_could_not_be_recorded_is_once_that_is_possible() {
         let dir = tempfile::tempdir().unwrap();
         let pool = Pool::new(dir.path());
-        let mut slot = take_slot(&pool);
+        let mut slot = take_slot(&pool, LIGHT);
         // Where kr writes a new record is something that cannot be written to.
         let in_the_way = dir.path().join("light/slot-1.json.tmp");
         let done = dir.path().join("done");
@@ -472,11 +436,73 @@ mod tests {
         // after 40 s should this test fail.
         let wait = "for (1..400) { last if -e $ARGV[0]; select undef, undef, undef, 0.1 } exit 7";
         let command = ["perl", "-e", wait, done.to_str().unwrap()].map(str::to_owned);
-        let ended = run_command(&command, Some(&mut slot), &[], &[], LIMITS).unwrap();
+        let ended = run_command(&command, Some(&mut slot), &[], &[], &[], LIMITS).unwrap();
         assert_eq!(ended.code, 7);
         let (before, after) = watcher.take().unwrap().join().unwrap();
         assert_eq!(before, None);
         assert!(after.is_some());
         assert_eq!(after, slot.holder().child_pid);
+    }
+
+    #[test]
+    fn what_a_leader_left_is_ended_if_the_slot_is_over_its_limit_by_then() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut slot = take_slot(&Pool::new(dir.path()), LIGHT);
+        let limits = Limits {
+            stall_after_secs: None,
+            max_hold_secs: Some(1),
+        };
+        // The limit comes 0.5 s after the command started, and the leader exits before kr looks
+        // at limits the next time, 1 s after the first.
+        std::thread::sleep(Duration::from_millis(500));
+        let pid = dir.path().join("pid");
+        let script = format!("sleep 30 & echo $! > '{}'; sleep 0.7", pid.display());
+        let command = ["sh", "-c", &script].map(str::to_owned);
+        let ended = run_command(&command, Some(&mut slot), &[], &[], &[], limits).unwrap();
+        assert_eq!(ended.code, hold::EXIT_RECLAIMED);
+        let left = std::fs::read_to_string(&pid).unwrap().trim().parse();
+        assert_eq!(kr_process::start_time(left.unwrap()), None);
+    }
+
+    #[test]
+    fn a_slot_whose_command_cannot_be_ended_is_not_given_back_and_not_waited_for() {
+        // No other test here takes this one: it stays taken until the program ends.
+        const RES: Resource = Resource::Device;
+        let home = tempfile::tempdir().unwrap();
+        let ctx = Ctx {
+            cwd: home.path().to_owned(),
+            env: vec![("HOME".into(), home.path().display().to_string())],
+            json: false,
+        };
+        let loaded = ctx.load().unwrap();
+        let mut taken = slots::Taken {
+            slot: take_slot(&loaded.pool(), RES),
+            started: Instant::now(),
+            task: "outer".into(),
+        };
+        let limits = Limits {
+            stall_after_secs: None,
+            max_hold_secs: Some(1),
+        };
+        let command = ["sleep", "40"].map(str::to_owned);
+        let locks = [taken.slot.lock().clone()];
+        let slot = Some(&mut taken.slot);
+        let system = &kr_process::OneStays;
+        let ended = run_command_on(system, &command, slot, &locks, &[], &[], limits).unwrap();
+        assert_eq!(ended.code, hold::EXIT_RECLAIMED);
+        assert_eq!(ended.left.len(), 1);
+
+        assert!(slots::check_still_waiting(RES, 1, None).is_ok());
+        let end = End::of(&Ok(ended));
+        let kept = slots::give_back(&ctx, &loaded, RunId::new(), taken, None, end).unwrap_err();
+        let kept = format!("{kept:#}");
+        assert!(kept.contains("cannot give device slot 1 back while it runs"));
+        assert!(kept.contains("still there after SIGKILL"), "{kept}");
+
+        // Its record is still there, no event says that it went back, and nobody gets it.
+        assert!(loaded.pool().holder(RES, 1).unwrap().is_some());
+        assert!(!loaded.state_dir.join("events").exists());
+        assert!(slots::check_still_waiting(RES, 1, None).is_err());
+        assert!(slots::check_still_waiting(RES, 2, None).is_ok());
     }
 }

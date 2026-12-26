@@ -1,5 +1,9 @@
 //! Stop signals (SIGINT, SIGTERM, SIGHUP) end the command that is running and every
 //! later one. Its own test binary: the signal goes to the whole process.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "a test may start programs, and signal those it started"
+)]
 
 use std::time::{Duration, Instant};
 
@@ -21,6 +25,8 @@ fn a_sigterm_stops_a_replayed_command_and_every_later_one() {
         repeats: false,
         until: None,
         writes: Vec::new(),
+        really: None,
+        stays: false,
     }]);
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_millis(200));

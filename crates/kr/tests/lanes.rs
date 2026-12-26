@@ -1,6 +1,10 @@
 //! Extra lanes of `kr run --only` (ADR 0035 §3): real kr processes with real slots, device
 //! locks and queues. Only the commands they run (simctl, xcodebuild, xcresulttool) are
 //! replayed, made up for each part from the recorded ones.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "a test may start programs, and signal those it started"
+)]
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -607,6 +611,140 @@ fn a_crash_on_one_lane_fails_what_ran_there_and_the_others_do_the_rest() {
     let name = crashed[0]["name"].as_str().unwrap();
     let class = tests.classes.iter().find(|c| c.0 == name).unwrap();
     assert_eq!(ids(crashed[0], "not_run"), class.1);
+}
+
+/// Whatever runs tests on device `n` really runs `script` until `until` is there.
+fn really(recs: &mut [Recording], n: usize, script: &str, until: PathBuf) {
+    let on = format!("id={}", udid(n));
+    let runs = |r: &&mut Recording| {
+        r.args.contains(&on) && r.args.iter().any(|a| a == "-resultBundlePath")
+    };
+    for r in recs.iter_mut().filter(runs) {
+        r.really = Some(script.to_owned());
+        r.until = Some(until.clone());
+    }
+}
+
+#[test]
+fn a_lane_that_crashes_gives_back_only_once_its_command_is_gone() {
+    // It ignores SIGTERM and says until when it ran, for 40 s at most.
+    let mut tests = Tests::new(2);
+    tests.takes = Duration::from_millis(500);
+    let mac = Mac::new(4);
+    let ran_until = mac.home.path().join("ran-until");
+    let script = format!(
+        "trap '' TERM; for i in $(seq 400); do : > '{}'; sleep 0.1; done",
+        ran_until.display()
+    );
+    let mut recs = tests.recordings();
+    really(&mut recs, 2, &script, mac.gate(1));
+    for r in recs.iter_mut().filter(|r| r.really.is_some()) {
+        r.panics = true;
+    }
+    mac.remember(&tests);
+    // As in another kr: 5 s until SIGKILL.
+    let child = mac
+        .command("repo", &recs, &tests.args())
+        .env("KR_INNER", "1")
+        .spawn()
+        .unwrap();
+    mac.wait_for("it runs", |_| ran_until.exists());
+    let crashed = jiff::Timestamp::now();
+    mac.go(1);
+    let ran = finish(child);
+    assert_eq!(ran.code, Some(1), "{}{}", ran.out, ran.err);
+    assert!(ran.err.contains("panics"), "{}", ran.err);
+
+    let ran_until = std::fs::metadata(&ran_until).unwrap().modified().unwrap();
+    let ran_until = jiff::Timestamp::try_from(ran_until).unwrap();
+    let after = |t: jiff::Timestamp| t.duration_since(crashed).as_secs_f64();
+    assert!(
+        after(ran_until) > 4.0,
+        "it went on for {}",
+        after(ran_until)
+    );
+    let events = mac.events();
+    let released = |kind: &str| {
+        let is = |e: &&Value| {
+            e["type"] == kind && (e["fields"]["udid"] == udid(2) || kind == "slot_released")
+        };
+        let ends = events.iter().filter(is);
+        ends.map(|e| {
+            e["ts"]
+                .as_str()
+                .unwrap()
+                .parse::<jiff::Timestamp>()
+                .unwrap()
+        })
+        .max()
+        .unwrap()
+    };
+    assert!(released("sim_released") > ran_until);
+    assert!(released("slot_released") > ran_until);
+    nothing_is_held(&mac);
+}
+
+#[test]
+fn a_lane_that_cannot_end_its_command_keeps_its_simulator_and_the_others_do_the_rest() {
+    let mut tests = Tests::of_many_classes(2);
+    // So that there is still something to do when kr gives up on it, after 5 s.
+    tests.takes = Duration::from_secs(1);
+    let mac = Mac::new(4);
+    let mut recs = tests.recordings();
+    really(&mut recs, 2, "sleep 20", mac.gate(1));
+    for r in recs.iter_mut().filter(|r| r.really.is_some()) {
+        r.stays = true;
+    }
+    mac.go(1);
+    mac.remember(&tests);
+    let ran = finish(mac.command("repo", &recs, &tests.args()).spawn().unwrap());
+    assert!(ran.err.contains("lane failed"), "{}", ran.err);
+    assert!(ran.err.contains("after SIGKILL"), "{}", ran.err);
+    // Every test ran, and only one part on that device.
+    let result = mac.result();
+    assert_eq!(result.len(), tests.classes.len());
+    assert!(result.values().all(|i| i["passed"] == true), "{result:?}");
+    let on_two = |e: &Value| e["device"] == device(2);
+    assert_eq!(result.values().filter(|i| on_two(i)).count(), 1);
+
+    // kr asked it to shut down all the same, but never said that it was free.
+    assert_eq!(mac.of("sim_leased").len(), 2);
+    let released = mac.of("sim_released");
+    assert_eq!(released.len(), 1, "{released:?}");
+    assert!(!on_two(&released[0]));
+    assert_eq!(mac.of("slot_released").len(), 1);
+    // The system freed them when kr ended.
+    nothing_is_held(&mac);
+}
+
+#[test]
+fn what_the_only_lane_cannot_run_after_a_command_it_cannot_end_did_not_run() {
+    let mut tests = Tests::new(1);
+    tests.takes = Duration::ZERO;
+    let mac = Mac::new(1);
+    let mut recs = tests.recordings();
+    for n in 1..=DEVICES {
+        really(&mut recs, n, "sleep 20", mac.gate(1));
+    }
+    for r in recs.iter_mut().filter(|r| r.really.is_some()) {
+        r.stays = true;
+    }
+    mac.go(1);
+    mac.remember(&tests);
+    let ran = finish(mac.command("repo", &recs, &tests.args()).spawn().unwrap());
+    assert_eq!(ran.code, Some(1), "{}{}", ran.out, ran.err);
+    assert!(ran.out.contains("run: 1/3 PASS"), "{}", ran.out);
+    assert_eq!(mac.of("schedule_decision").len(), 1, "nothing else started");
+    let result = mac.result();
+    let failed: Vec<&Value> = result.values().filter(|i| i["passed"] == false).collect();
+    assert_eq!(failed.len(), 2);
+    for item in failed {
+        let summary = item["summary"].to_string();
+        assert!(summary.contains("not run: "), "{summary}");
+        assert!(summary.contains("after SIGKILL"), "{summary}");
+    }
+    assert!(mac.of("sim_released").is_empty());
+    assert!(mac.of("slot_released").is_empty());
 }
 
 #[test]

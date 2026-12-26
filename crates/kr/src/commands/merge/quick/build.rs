@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use super::{problem, slots};
 use crate::Ctx;
 use crate::commands::check::{self, BuildJob, Selection};
+use crate::slots::End;
 
 pub(super) fn run(
     ctx: &Ctx,
@@ -140,7 +141,8 @@ pub(super) fn run(
             let log = loaded.run_dir(run).join(format!("merge-build-{i}.log"));
             let remaining = Duration::from_secs(120).saturating_sub(started.elapsed());
             let cmd = check::with_xcode(job.command(project, &ctx.cwd), developer_dir.as_deref())
-                .timeout(remaining);
+                .timeout(remaining)
+                .holding(std::slice::from_ref(taken.slot.lock()));
             let out = runner.run_logged(&cmd, &log)?;
             let ok = out.success() && !out.timed_out;
             loaded.events().append(&Event::now(
@@ -170,15 +172,7 @@ pub(super) fn run(
         }
         Ok(builds)
     })();
-    slots::give_back(
-        &loaded,
-        run,
-        taken,
-        Some(if result.is_ok() && problems.is_empty() {
-            0
-        } else {
-            1
-        }),
-    )?;
+    let ok = result.is_ok() && problems.is_empty();
+    slots::give_back(ctx, &loaded, run, taken, None, End::ok(ok))?;
     result
 }

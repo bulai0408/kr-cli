@@ -63,8 +63,8 @@ pub enum EventKind {
     /// kr took a slot back from a holder that went over a limit and ended its command
     /// (ADR 0030). Fields: resource, slot, task, reason (`stall` or `max_hold`),
     /// `limit_seconds`, `held_seconds`, `no_progress_seconds`, processes (how many were
-    /// ended), by (`holder`: the kr holding the slot; `waiter`: a waiter, because the
-    /// holder's kr was gone), pid and `child_pid` of the holder.
+    /// ended), by (`holder`; kr 0.1.9 and older also had `waiter`, when the holder's kr was
+    /// gone, ADR 0036), pid and `child_pid` of the holder. Written after its `slot_released`.
     SlotReclaimed,
     /// A nested `kr lock` claimed a held slot it could not prove it owns.
     ReentryDenied,

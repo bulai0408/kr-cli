@@ -1,0 +1,8 @@
+# 进程号和组号会被系统再分给别人。发信号只走 kr-process，它保证收到的就是 kr 自己起的那条命令；会被 kr 发信号的命令也只由它的 `OwnChild` 起（ADR 0036）。
+disallowed-methods = [
+    { path = "libc::kill", reason = "an ID may have a new owner; end commands through kr_process::OwnChild (ADR 0036)" },
+    { path = "libc::killpg", reason = "an ID may have a new owner; end commands through kr_process::OwnChild (ADR 0036)" },
+    { path = "std::process::Command::spawn", reason = "start commands with kr_process::OwnChild, which ends all of them (ADR 0036)" },
+    { path = "std::process::Command::output", reason = "run commands through kr_exec::Runner (ADR 0008)" },
+    { path = "std::process::Command::status", reason = "run commands through kr_exec::Runner (ADR 0008)" },
+]

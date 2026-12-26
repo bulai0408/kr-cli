@@ -1,6 +1,10 @@
 //! `kr run --remote` / `kr gate --remote` on Krill's configuration, replaying real
 //! recordings (tests/fixtures/remote): git on a clean, pushed clone; ssh to localhost
 //! (a Mac), to `vps` and `fnos` (Linux) and to a name that does not resolve.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "a test may start programs, and signal those it started"
+)]
 
 use std::path::{Path, PathBuf};
 
@@ -670,6 +674,8 @@ fn trial_sign_on_host(stdout: &str) -> Recording {
         repeats: false,
         until: None,
         writes: Vec::new(),
+        really: None,
+        stays: false,
     }
 }
 
@@ -718,6 +724,8 @@ fn host_run(project: &str, kr_args: &[&str], result: &str, status: i32) -> Recor
         repeats: false,
         until: None,
         writes: Vec::new(),
+        really: None,
+        stays: false,
     }
 }
 
@@ -820,6 +828,8 @@ fn trial_sign_here(stdout: &str) -> Recording {
         repeats: false,
         until: None,
         writes: Vec::new(),
+        really: None,
+        stays: false,
     }
 }
 

@@ -41,9 +41,13 @@
 //! The command kr runs under a slot gets its own process group, recorded in the holder
 //! record. If kr is killed, the lock goes away but the record stays; the slot counts as
 //! held ("orphan") while any process of that group is alive, so killing kr never lets
-//! two heavy jobs run at once. The record also has the limits of the hold and
-//! the command's last CPU progress, so a stuck or overlong hold is taken back, by its kr
-//! or, when that kr is gone, by a waiter ([`hold`], ADR 0030).
+//! two heavy jobs run at once. Nobody else ends such a command: it holds the slot until it
+//! ends or a person ends it (ADR 0036). The record also has the limits of the hold and the
+//! command's last CPU progress, by which its kr takes a stuck or overlong hold back
+//! ([`hold`], ADR 0030) and `kr queue` tells how it is doing.
+//!
+//! A slot is given back only when every command started for it is collected
+//! ([`kr_process::Lock`], ADR 0036).
 
 pub mod hold;
 mod step;
@@ -60,6 +64,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
+use kr_process::{Lock, Uncollected, start_time};
 use serde::{Deserialize, Serialize};
 use step::Step;
 
@@ -118,7 +123,7 @@ pub struct Holder {
     /// The command kr runs while holding the slot. It leads its own process group,
     /// so this is also the group ID.
     pub child_pid: Option<u32>,
-    /// When the command's leader started ([`hold::start_time`]), so that a record left
+    /// When the command's leader started ([`start_time`]), so that a record left
     /// behind is never taken for a later group that got the same ID. Missing in
     /// records of older kr versions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -128,8 +133,8 @@ pub struct Holder {
     /// Where the request came from. With `task`, it names a waiter's reservation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<PathBuf>,
-    /// When kr takes the slot back from this holder (ADR 0030). Missing in records of
-    /// older kr versions, whose orphans are never reclaimed.
+    /// When the holder's kr takes the slot back (ADR 0030), for `kr queue`. Missing in
+    /// records of older kr versions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<hold::Limits>,
     /// The last CPU progress of the command's process tree.
@@ -228,7 +233,7 @@ impl Pool {
                     let slot = Slot {
                         resource: res,
                         index,
-                        _lock: file,
+                        lock: Lock::new(file),
                         record,
                         holder: Holder {
                             started: Timestamp::now(),
@@ -375,72 +380,6 @@ impl Pool {
             holders,
             waiters: self.waiters(res)?,
         })
-    }
-
-    /// Takes slots of `res` back from orphaned commands (kr is gone, the command still
-    /// runs) that went over the limits recorded with them (ADR 0030), and ends those
-    /// commands. Also records the CPU progress of the orphans it checks, since their kr
-    /// no longer does. Records without limits (older kr) are left alone.
-    pub fn reclaim_orphans(
-        &self,
-        res: Resource,
-        probe: &dyn hold::Probe,
-        grace: Duration,
-    ) -> Result<Vec<Reclaimed>> {
-        let mut reclaimed = Vec::new();
-        for index in self.slot_indexes(res)? {
-            let record = self.record_path(res, index);
-            if !record.exists() {
-                continue; // free; not even locked for a look, or it would seem held
-            }
-            let Ok(file) = File::open(self.slot_path(res, index)) else {
-                continue;
-            };
-            // A live kr watches its own command.
-            if file.try_lock().is_err() {
-                continue;
-            }
-            let Some(mut holder) = read_left(&record)? else {
-                // Damaged. Cleared, or whoever sees the lock taken for a look stumbles on it.
-                let _ = std::fs::remove_file(&record);
-                continue;
-            };
-            let pgid = match recorded_command(&holder) {
-                Recorded::Same(pgid) => pgid,
-                Recorded::Reused => {
-                    // Left by a kr that was killed; clear it, so the slot is free.
-                    std::fs::remove_file(&record)?;
-                    continue;
-                }
-                // Only a group kr can prove it started is ever ended.
-                Recorded::Gone | Recorded::Unproven(_) => continue,
-            };
-            let Some(limits) = holder.limits.filter(|l| !l.is_off()) else {
-                continue;
-            };
-            let last = holder.progress.as_ref().map(|p| &p.sample);
-            let Some(sample) = probe.sample(pgid, last) else {
-                continue; // the command is gone, so the slot is free
-            };
-            let now = Timestamp::now();
-            let progress = hold::observe(holder.progress.as_ref(), sample, now, limits.min_cpu());
-            if holder.progress.as_ref() != Some(&progress) {
-                holder.progress = Some(progress.clone());
-                write_record(&record, &holder)?;
-            }
-            let Some(over) = hold::check(&limits, holder.started, &progress, now) else {
-                continue;
-            };
-            hold::end_tree(probe, pgid, &progress.sample, grace);
-            reclaimed.push(Reclaimed {
-                resource: res,
-                slot: index,
-                processes: progress.sample.pids.len(),
-                holder,
-                over,
-            });
-        }
-        Ok(reclaimed)
     }
 
     /// Live waiters in queue order. Removes tickets of waiters that are gone, unless
@@ -703,12 +642,8 @@ fn read_left(path: &Path) -> Result<Option<Holder>> {
 /// True if the record of a slot that nobody else has the lock of names a command group that
 /// still has live processes.
 fn orphan_alive(path: &Path) -> Result<bool> {
-    Ok(read_left(path)?.is_some_and(|h| {
-        matches!(
-            recorded_command(&h),
-            Recorded::Same(_) | Recorded::Unproven(_)
-        )
-    }))
+    Ok(read_left(path)?
+        .is_some_and(|h| matches!(recorded_command(&h), Recorded::Same | Recorded::Unproven)))
 }
 
 /// What has become of the command group a slot record names.
@@ -717,24 +652,24 @@ enum Recorded {
     /// No command, or its group has no processes left.
     Gone,
     /// Its leader still runs: same process ID, same start time.
-    Same(u32),
+    Same,
     /// The group's ID now belongs to a process that started at another time. A group
     /// ID is not reused while the group lives, so kr's group is gone.
     Reused,
     /// The group has processes, but kr cannot prove it is the recorded one: the record
     /// has no start time (older kr), or the leader has exited.
-    Unproven(u32),
+    Unproven,
 }
 
 fn recorded_command(h: &Holder) -> Recorded {
     let Some(pgid) = h.child_pid else {
         return Recorded::Gone;
     };
-    let leader = hold::start_time(pgid);
+    let leader = start_time(pgid);
     match (h.child_started, leader) {
-        (Some(recorded), Some(now)) if recorded == now => Recorded::Same(pgid),
+        (Some(recorded), Some(now)) if recorded == now => Recorded::Same,
         (Some(_), Some(_)) => Recorded::Reused,
-        _ if group_alive(pgid) => Recorded::Unproven(pgid),
+        _ if group_alive(pgid) => Recorded::Unproven,
         _ => Recorded::Gone,
     }
 }
@@ -743,7 +678,11 @@ fn group_alive(pgid: u32) -> bool {
     let Ok(pgid) = libc::pid_t::try_from(pgid) else {
         return false;
     };
-    // SAFETY: signal 0 only checks whether the group exists; nothing is sent.
+    // SAFETY: plain kill(2).
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "signal 0 only checks whether the group exists; nothing is sent"
+    )]
     let rc = unsafe { libc::kill(-pgid, 0) };
     rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
@@ -791,12 +730,13 @@ fn parent_of(pid: u32) -> Option<u32> {
         .ok()
 }
 
-/// A held slot. Dropping it gives the slot back.
+/// A held slot. Dropping it gives the slot back, unless a command started for it is not
+/// collected ([`Lock`]).
 #[derive(Debug)]
 pub struct Slot {
     resource: Resource,
     index: u32,
-    _lock: File,
+    lock: Lock,
     record: PathBuf,
     holder: Holder,
 }
@@ -813,11 +753,33 @@ impl Slot {
     /// Records the PID of the command running under this slot, for `kr queue`.
     pub fn set_child_pid(&mut self, pid: u32) -> Result<()> {
         self.holder.child_pid = Some(pid);
-        self.holder.child_started = hold::start_time(pid);
+        self.holder.child_started = start_time(pid);
         self.write_holder()
     }
 
-    /// Records when kr takes this slot back (ADR 0030), for waiters should kr go away.
+    /// To start commands with that use this slot.
+    pub fn lock(&self) -> &Lock {
+        &self.lock
+    }
+
+    /// Gives the slot back and says when, just before others could have it. Refused while a
+    /// command started for it is not collected: then the slot stays held until this kr ends,
+    /// and its record stays.
+    pub fn give_back(self) -> Result<Timestamp, Uncollected> {
+        self.release()
+    }
+
+    fn release(&self) -> Result<Timestamp, Uncollected> {
+        let at = self.lock.release(|_| {
+            // Before the lock goes: after that, the record is the next holder's.
+            let _ = std::fs::remove_file(&self.record);
+            step::at(Step::RecordRemoved);
+            Timestamp::now()
+        })?;
+        Ok(at.unwrap_or_else(Timestamp::now))
+    }
+
+    /// Records when kr takes this slot back (ADR 0030), for `kr queue`.
     pub fn set_limits(&mut self, limits: hold::Limits) -> Result<()> {
         self.holder.limits = Some(limits);
         self.write_holder()
@@ -828,8 +790,7 @@ impl Slot {
         &self.holder
     }
 
-    /// Records the last CPU progress of the command, for `kr queue` and for waiters
-    /// should kr go away.
+    /// Records the last CPU progress of the command, for `kr queue`.
     pub fn set_progress(&mut self, progress: hold::Progress) -> Result<()> {
         self.holder.progress = Some(progress);
         self.write_holder()
@@ -842,9 +803,7 @@ impl Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        // Before the lock goes: after that, the record is the next holder's.
-        let _ = std::fs::remove_file(&self.record);
-        step::at(Step::RecordRemoved);
+        let _ = self.release();
     }
 }
 
@@ -1008,17 +967,6 @@ pub struct Status {
     pub capacity: u32,
     pub holders: Vec<HeldSlot>,
     pub waiters: Vec<Waiter>,
-}
-
-/// A slot taken back from its holder because it went over a limit (ADR 0030).
-#[derive(Debug, Clone)]
-pub struct Reclaimed {
-    pub resource: Resource,
-    pub slot: u32,
-    pub holder: Holder,
-    pub over: hold::Over,
-    /// How many processes of the tree were ended.
-    pub processes: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]

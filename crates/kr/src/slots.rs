@@ -1,9 +1,10 @@
 //! Taking and giving back resource slots, with queue events, a wait notice and the
 //! load check. Every command that needs a slot goes through here.
 
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use jiff::Timestamp;
 use kr_events::{Event, EventKind, RunId};
 use kr_exec::Runner;
@@ -11,15 +12,16 @@ use kr_resource::{Holder, Resource, Slot, Ticket, Turn};
 use kr_sim::HeldDevice;
 use serde_json::json;
 
+use crate::commands::lock::Finished;
 use crate::commands::{human_duration, queue};
-use crate::lease::{Granted, Request, Unneeded};
+use crate::hold::Reclaim;
+use crate::lease::{Granted, Leased, Request, Unneeded};
+use crate::output::warn;
 use crate::{Ctx, Loaded};
 
 /// How long whoever waits for a slot or a device sleeps between two looks.
 pub const POLL: Duration = Duration::from_millis(500);
 const LOAD_POLL: Duration = Duration::from_secs(15);
-/// How often a waiter checks orphaned holders against their limits.
-const ORPHAN_CHECK: Duration = Duration::from_secs(5);
 /// From this estimated wait on, a waiter is told about a declared remote machine.
 const REMOTE_HINT_AFTER: Duration = Duration::from_secs(5 * 60);
 
@@ -299,11 +301,23 @@ impl Drop for Place {
     }
 }
 
-/// Fails if a waiter should leave the queue: a stop signal, or its work is done. Only
-/// commands that catch stop signals (see kr_exec) see one here.
-fn check_still_waiting(res: Resource, request: Option<&Request<'_>>) -> Result<()> {
+/// Slots this kr could not give back ([`give_back`]). They stay taken until it ends, so waiting
+/// for one of them here would never end either.
+static KEPT: Mutex<Vec<(Resource, u32)>> = Mutex::new(Vec::new());
+
+/// Fails if a waiter should leave the queue: a stop signal, its work is done, or this kr itself
+/// has all the slots for good. Only commands that catch stop signals (see kr_exec) see one here.
+pub(crate) fn check_still_waiting(
+    res: Resource,
+    capacity: u32,
+    request: Option<&Request<'_>>,
+) -> Result<()> {
     if let Some(signal) = kr_exec::stop_signal() {
-        anyhow::bail!("stopped by signal {signal} while waiting for {res}");
+        bail!("stopped by signal {signal} while waiting for {res}");
+    }
+    let kept = KEPT.lock().unwrap().iter().filter(|k| k.0 == res).count();
+    if kept >= capacity as usize {
+        bail!("no {res} slot is left: earlier commands of this kr that used them cannot be ended");
     }
     if request.is_some_and(Request::is_unneeded) {
         return Err(Unneeded.into());
@@ -341,7 +355,6 @@ fn take_in(
     let max_wait = policy.max_wait.get();
     let mut resumed = false;
     let mut announced = false;
-    let mut orphans_checked: Option<Instant> = None;
     let mut device_wait = Duration::ZERO;
     // Kept while the task waits for a device.
     let mut place = Place(None);
@@ -353,7 +366,7 @@ fn take_in(
                 if let Some(ticket) = &mut place.0 {
                     ticket.stop_claiming()?;
                 }
-                check_still_waiting(res, request.as_deref())
+                check_still_waiting(res, capacity, request.as_deref())
             };
             wait_for_load(ctx, loaded, runner, run_id, res, task, &mut held_up)?;
         }
@@ -364,15 +377,10 @@ fn take_in(
         ticket.rejoin()?;
         resumed |= ticket.resumed();
         let got = loop {
-            check_still_waiting(res, request.as_deref())?;
+            check_still_waiting(res, capacity, request.as_deref())?;
             match try_take(pool, ticket, capacity, &holder, request.as_deref())? {
                 Got::NotYet => {}
                 got => break got,
-            }
-            if orphans_checked.is_none_or(|t| t.elapsed() >= ORPHAN_CHECK) {
-                orphans_checked = Some(Instant::now());
-                reclaim_orphans(ctx, loaded, run_id, pool, res)?;
-                continue;
             }
             if !announced {
                 announced = true;
@@ -390,7 +398,7 @@ fn take_in(
             ticket.step_aside()?;
             request.waits(ctx, loaded, run_id, task)?;
             loop {
-                check_still_waiting(res, Some(request))?;
+                check_still_waiting(res, capacity, Some(request))?;
                 if ticket.pick(|udid| request.is_free(udid))?.is_some() {
                     break;
                 }
@@ -473,70 +481,125 @@ fn take_in(
     Ok((taken, granted))
 }
 
-/// Takes slots back from orphaned commands over their limits (ADR 0030). Only waiters
-/// do this: an orphan nobody waits for holds nobody up.
-fn reclaim_orphans(
+/// How the use of a slot ended, for its events.
+pub struct End {
+    exit_code: Option<i32>,
+    /// More for the `slot_released` event (an object).
+    more: serde_json::Value,
+    reclaimed: Option<Reclaim>,
+}
+
+impl End {
+    pub fn exit(code: Option<i32>) -> Self {
+        Self {
+            exit_code: code,
+            more: json!({}),
+            reclaimed: None,
+        }
+    }
+
+    pub fn ok(ok: bool) -> Self {
+        Self::exit(Some(i32::from(!ok)))
+    }
+
+    /// As the command ended, if kr could run it.
+    pub fn of(command: &Result<Finished>) -> Self {
+        let ended = command.as_ref().ok();
+        Self {
+            reclaimed: ended.and_then(|f| f.reclaimed),
+            ..Self::exit(ended.map(|f| f.code))
+        }
+    }
+
+    pub fn with(mut self, field: &str, value: serde_json::Value) -> Self {
+        self.more[field] = value;
+        self
+    }
+}
+
+/// Gives back what a task has: its device, if it leased one, and then its slot. Whatever fails
+/// does not keep the rest from being done (ADR 0036 §2):
+///
+/// 1. The device is shut down and freed. That it could not be shut down is an error.
+/// 2. The slot is given back.
+/// 3. The events are recorded, with the times just before others could have the device and the
+///    slot. If that fails, kr only says so.
+///
+/// Neither goes back while a command that used it is not collected. That is an error too, and
+/// there is no event for what did not happen.
+pub fn give_back(
     ctx: &Ctx,
     loaded: &Loaded,
     run_id: RunId,
-    pool: &kr_resource::Pool,
-    res: Resource,
+    taken: Taken,
+    leased: Option<Leased<'_>>,
+    end: End,
 ) -> Result<()> {
-    let reclaimed =
-        pool.reclaim_orphans(res, &kr_resource::hold::SystemProbe, crate::hold::GRACE)?;
-    for r in reclaimed {
-        let fields = crate::hold::fields(
-            r.resource,
-            r.slot,
-            &r.holder,
-            &r.over,
-            r.processes,
-            crate::hold::By::Waiter,
-        );
-        crate::hold::report(ctx, loaded, run_id, fields, r.holder.project.as_deref())?;
+    let (res, index) = (taken.slot.resource(), taken.slot.index());
+    let holder = taken.slot.holder().clone();
+
+    let device = leased.map(Leased::release);
+    let slot = taken.slot.give_back();
+
+    let event = |at, kind, fields| Event::at(at, run_id, loaded.project(), kind, fields);
+    let record = |event: Event| {
+        if let Err(e) = loaded.events().append(&event) {
+            warn(format!("{e:#}; {:?} is not on record", event.kind));
+        }
+    };
+    let mut kept = Vec::new();
+    let mut shutdown = Ok(());
+    if let Some((released, mut fields, since)) = device {
+        shutdown = released.shutdown;
+        match released.freed {
+            Ok(at) => {
+                fields["held_ms"] = json!(held_ms(since, at));
+                record(event(at, EventKind::SimReleased, fields));
+            }
+            Err(why) => kept.push((fields["device"].as_str().unwrap_or("").to_owned(), why)),
+        }
     }
-    Ok(())
+    match slot {
+        Ok(at) => {
+            let mut fields = end.more;
+            fields["resource"] = json!(res);
+            fields["slot"] = json!(index);
+            fields["task"] = json!(taken.task);
+            fields["held_ms"] = json!(held_ms(taken.started, at));
+            fields["exit_code"] = json!(end.exit_code);
+            if let Some(r) = &end.reclaimed {
+                fields["reclaimed"] = json!(r.over.reason.as_str());
+            }
+            record(event(at, EventKind::SlotReleased, fields));
+            if let Some(r) = &end.reclaimed {
+                let fields = crate::hold::fields(res, index, &holder, r);
+                record(event(
+                    Timestamp::now(),
+                    EventKind::SlotReclaimed,
+                    fields.clone(),
+                ));
+                crate::hold::tell(ctx, fields);
+            }
+        }
+        Err(why) => {
+            KEPT.lock().unwrap().push((res, index));
+            kept.push((format!("{res} slot {index}"), why));
+        }
+    }
+    if let Some((_, why)) = kept.last() {
+        let what: Vec<&str> = kept.iter().map(|k| k.0.as_str()).collect();
+        bail!(
+            "kr cannot give {} back while it runs: {why}",
+            what.join(" and ")
+        );
+    }
+    shutdown
 }
 
-/// Gives the slot back and records slot_released.
-pub fn give_back(
-    loaded: &Loaded,
-    run_id: RunId,
-    taken: Taken,
-    exit_code: Option<i32>,
-) -> Result<()> {
-    give_back_with(loaded, run_id, taken, exit_code, json!({}))
-}
-
-/// [`give_back`], with more fields (an object) in the slot_released event.
-pub fn give_back_with(
-    loaded: &Loaded,
-    run_id: RunId,
-    taken: Taken,
-    exit_code: Option<i32>,
-    mut fields: serde_json::Value,
-) -> Result<()> {
-    fields
-        .as_object_mut()
-        .expect("fields is an object")
-        .extend([
-            ("resource".to_owned(), json!(taken.slot.resource())),
-            ("slot".to_owned(), json!(taken.slot.index())),
-            ("task".to_owned(), json!(taken.task)),
-            (
-                "held_ms".to_owned(),
-                json!(taken.started.elapsed().as_millis() as u64),
-            ),
-            ("exit_code".to_owned(), json!(exit_code)),
-        ]);
-    loaded.events().append(&Event::now(
-        run_id,
-        loaded.project(),
-        EventKind::SlotReleased,
-        fields,
-    ))?;
-    drop(taken.slot);
-    Ok(())
+/// How long something was held that was taken at `since` and went back at `at`, a moment ago.
+fn held_ms(since: Instant, at: Timestamp) -> u64 {
+    let ago = Timestamp::now().duration_since(at).unsigned_abs();
+    since.elapsed().saturating_sub(ago).as_millis() as u64
 }
 
 /// What holds the machine now (ADR 0010): `build` and `sim` slots held by any project.

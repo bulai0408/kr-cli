@@ -32,7 +32,8 @@
   `device_waiters` are the tasks waiting for a pool device: {project, task, pid, kind,
   device, waited_seconds}; `device` is null when any device of the kind will do. They
   hold no slot, are not in `waiters`, and have waited since they joined the queue.
-- `kr report`: `reclaimed_slots` {count, stall, max_hold, by_waiter, held_ms, slots};
+- `kr report`: `reclaimed_slots` {count, stall, max_hold, by_waiter (kr 0.1.9 or
+  older), held_ms, slots};
   `device_waits` {min_wait_ms, leases_without_wait_time, kinds: [{project, kind, device,
   leases, waits, waited_ms, max_waited_ms, unfinished, candidates, suggestion}]}. Its
   `waited_ms` adds up leases. `time` and each run have `device_wait_ms`, the part of

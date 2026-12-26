@@ -91,6 +91,8 @@ fn real_pool_sync_lease_and_release() {
     let udid = lease.udid().to_owned();
     assert_eq!(state_of(&simctl, &udid), "Booted");
 
-    lease.release().unwrap();
+    let released = lease.release();
+    released.shutdown.unwrap();
+    released.freed.unwrap();
     assert_eq!(state_of(&simctl, &udid), "Shutdown");
 }

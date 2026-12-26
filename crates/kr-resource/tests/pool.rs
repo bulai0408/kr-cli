@@ -3,7 +3,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use jiff::Timestamp;
-use kr_resource::hold::{Progress, Sample, SystemProbe};
+use kr_process::Sample;
+use kr_resource::hold::Progress;
 use kr_resource::{Holder, Pool, RESERVATION, Resource, Turn, Wants, estimate_waits};
 
 fn holder(task: &str) -> Holder {
@@ -90,8 +91,6 @@ fn a_record_that_cannot_be_read_is_an_error_and_not_a_free_slot() {
         pool.is_held(Resource::Build, 1).err(),
         pool.status(Resource::Build, 1).err(),
         pool.try_acquire(Resource::Build, 1, &holder("next")).err(),
-        pool.reclaim_orphans(Resource::Build, &SystemProbe, Duration::ZERO)
-            .err(),
     ];
     for e in errors {
         let e = format!("{:#}", e.unwrap());
@@ -126,11 +125,6 @@ fn a_damaged_record_is_no_holder_unless_somebody_has_the_lock() {
             assert!(e.contains("slot-1.json is damaged; delete it"), "{e}");
         }
         drop(slot);
-
-        std::fs::write(&record, damaged).unwrap();
-        let reclaimed = pool.reclaim_orphans(Resource::Build, &SystemProbe, Duration::ZERO);
-        assert!(reclaimed.unwrap().is_empty());
-        assert!(!record.exists(), "cleared");
     }
 }
 

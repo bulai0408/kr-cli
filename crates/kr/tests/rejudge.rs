@@ -38,6 +38,8 @@ fn read(stdout: String) -> Recording {
         repeats: false,
         until: None,
         writes: Vec::new(),
+        really: None,
+        stays: false,
     }
 }
 

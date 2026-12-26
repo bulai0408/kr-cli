@@ -1,4 +1,8 @@
 //! Load wait visibility through the public CLI, with isolated events and processes.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "a test may start programs, and signal those it started"
+)]
 
 use assert_cmd::prelude::*;
 use jiff::{SignedDuration, Timestamp};
