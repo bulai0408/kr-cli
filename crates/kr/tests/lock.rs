@@ -1143,10 +1143,12 @@ fn orphan_pid(m: &Machine) -> i32 {
         .unwrap()
 }
 
-/// Not of one that ended and waits to be collected: kr leaves the leader so until the rest of
-/// its group is gone.
+/// Whether it still runs anything, which is what kr waits for. Not one that ended and waits to be
+/// collected: kr leaves the leader so until the rest of its group is gone. Nor one the system is
+/// not done with yet, although its start time can still be read.
 fn alive(pid: i32) -> bool {
-    kr_process::start_time(pid as u32).is_some()
+    use kr_process::System;
+    kr_process::Machine.identity(pid as u32).is_some()
 }
 
 #[test]
